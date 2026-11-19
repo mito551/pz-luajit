@@ -555,7 +555,7 @@ Moved into Task 1 (Windows first): `scripts/build-luajit.sh windows`, the `objdu
 **Files:**
 - Modify: `scripts/run-server.sh` (add `--wine`)
 
-- [ ] **Step 1: Read the stock `StartServer64.bat`** in `~/pz-server-win` and make `scripts/run-server.sh --wine --dir ~/pz-server-win` run the same `java.exe` command under Wine with `-javaagent:ZombieBuddy.jar` added in the same position as on Linux, `ZombieBuddy.jar` copied next to the jar, and `-Dzomboid.steam=0`. The mod folder is read from the Wine user's `Zomboid\mods`; install it there (`scripts/install-mod.sh --home "$(winepath -u 'C:\users\'"$USER")"`; add the `--home` option).
+- [ ] **Step 1: Read the stock `StartServer64.bat`** in `~/pz-server-win` and make `scripts/run-server.sh --wine --dir ~/pz-server-win` run the same `java.exe` command under Wine with `-javaagent:ZombieBuddy.jar` added in the same position as on Linux, `ZombieBuddy.jar` copied next to the jar, and `-Dzomboid.steam=0`. The agent is delivered by editing the server `.bat` the same way as the client (`-javaagent` first); the Wine-side log is under the Wine user's `Zomboid` folder.
 - [ ] **Step 2: Boot.** Pass: the same rule as Task 12 Step 2, and `pz-luajit.log` shows the library path ending in `lua51.dll`.
 - [ ] **Step 3: Join.** `scripts/run-pz.sh` on Linux; **(user)** connect to `127.0.0.1` and run the Task 14 checklist. Pass: the Task 14 rule.
 - [ ] **Step 4: Commit the notes.**
