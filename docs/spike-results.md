@@ -65,3 +65,11 @@ Endpoint: `POST /lua`, with a UTF-8 Lua body (multipart is also supported). Quer
 - `sandbox=true`
 
 Successful execution returns JSON with HTTP 200; errors return JSON with HTTP 500.
+
+## Step 6: What is loaded at preload (result: preload delivery FAILS, Plan B adopted)
+
+Probe log: `docs/probe-step6.log`. All 9 shadow-set classes (not just `J2SEPlatform`) are already loaded when a preload mod's `premain` runs.
+
+Cause, from the earlier `pzopt-zb` class-load-cause diagnostic (`/home/mitori/Projects/coding/pzopt-zb/progress.md`): `ZombieBuddy Agent.premain:87 -> Exposer.exposeClass -> zombie.Lua.LuaManager.<clinit>` runs before `Loader.preloadMods` and loads the Kahlua VM core. Fact 6 of the plan was too narrow.
+
+Decision (user, 2026-11-19): Plan B. Deliver as a separate `-javaagent:pz-luajit.jar` listed **before** `-javaagent:ZombieBuddy.jar` in the launch options. `pzopt-zb` already proved this order on this machine (agent first, 0 early classes, ZB retransforms later classes). Hazards recorded there: the JVM skips an agent's transformers for classes loaded during one of that agent's own transforms (never load game classes or write to `System.out` inside the transformer; log to a file); and `pzopt` / PZButter AOT args (`-XX:AOTCacheOutput`, `-Dpzoptpreloader.aotManaged`) in the launcher JSON interact with class swapping and must be off while testing.
