@@ -4,26 +4,28 @@
 
 **Goal:** Run all Project Zomboid Build 42 game and mod Lua on LuaJIT instead of Kahlua, 1:1 compatible with Kahlua, on Linux and Windows, in single-player, on dedicated servers and in multiplayer, with no edit to any game class file on disk.
 
-**Architecture:** A ZombieBuddy preload mod registers a `ClassFileTransformer` that swaps the bytes of 8 Kahlua VM-core classes at load time, and redefines 1 more that is already loaded. The other 87 Kahlua classes (exposer, converters, `LuaCaller`, standard-library classes) and all game classes stay stock and run unchanged on top of the 9 replacements. The replacements are backed by one native LuaJIT `lua_State` driven through Panama FFM. Lua tables and functions live in LuaJIT; Java sees them as proxies.
+**Architecture:** A separate `-javaagent:pz-luajit.jar`, listed **before** `-javaagent:ZombieBuddy.jar` (or the equivalent `vmArgs` entry), registers a `ClassFileTransformer` that swaps the bytes of all 9 Kahlua VM-core classes at load time, before ZombieBuddy's own premain loads any of them (Task 0 Step 6 proved a ZombieBuddy preload mod is too late). The other 87 Kahlua classes (exposer, converters, `LuaCaller`, standard-library classes) and all game classes stay stock and run unchanged on top of the 9 replacements. The replacements are backed by one native LuaJIT `lua_State` driven through Panama FFM. Lua tables and functions live in LuaJIT; Java sees them as proxies.
 
 **Tech Stack:** Java 25 (`java.lang.foreign`, `java.lang.instrument`, `java.lang.classfile`), LuaJIT 2.1 built from `LuaJIT/` (commit `ea9eb7edb5eac4a9d175d74523db34fac0fa5180`), plain `javac` + shell scripts, JUnit 5 console launcher, mingw-w64 for the Windows DLL, Wine and Proton for Windows verification. No Gradle, no ByteBuddy, no JNI.
 
 **Spec:** `docs/kahlua-dependency-map.md` (sections 1-8 are the summary; Appendix A = `LuaManager`, B = `GlobalObject`, C = Kahlua signatures, D = exposed classes, E = consumers).
 
-**Prior art to read before Task 8:** `/home/mitori/Projects/coding/pzopt-zb/src/pzoptzb/{PreMain,ClassSwapper}.java` and `/home/mitori/Projects/coding/pzopt-zb/SPEC.md` sections 2.1-2.3. They are a working class-swap agent on this machine and document the ZombieBuddy preload contract and its limits.
+**Prior art to read before Task 8:** `/home/mitori/Projects/coding/pzopt-zb/src/pzoptzb/{PreMain,ClassSwapper}.java` and `/home/mitori/Projects/coding/pzopt-zb/SPEC.md` sections 2.1-2.3 and its `progress.md` entries of 2026-10-14 to 2026-10-19. It is a working agent-first class swapper on this machine. Its hazards apply here: the JVM skips an agent's transformers for classes loaded while one of that agent's transformers runs, so the transformer must never load a game class and never write to `System.out`.
+
+**Platform (user decision, 2026-11-19, "Windows first"):** the only installed game is the Windows build running under Proton. The game JVM is Windows, so it loads `lua51.dll`, not `libluajit.so`. Unit tests run on the Linux host JVM (`/usr/bin/java`) against `libluajit.so` and the game jar. The M4 game gate runs under Proton. The Linux game build is not used.
 
 ## Paths
 
 | Name | Value |
 |---|---|
-| `$PZ_GAME` | `/home/mitori/Sonic/SteamLibrary/steamapps/common/ProjectZomboid/projectzomboid` |
+| `$PZ_GAME` | `/home/mitori/.steam/steam/steamapps/common/ProjectZomboid` (Windows build under Proton) |
 | Game jar | `$PZ_GAME/projectzomboid.jar` (read-only input, never copied into this repo) |
-| Game JVM | `$PZ_GAME/jre64/bin/java` (Zulu 25.0.1) |
+| Game JVM | `$PZ_GAME/jre64/bin/java.exe` (Windows, runs under Proton only). Host tests use `/usr/bin/java` (OpenJDK 25). |
 | Build JDK | `/usr/bin/javac`, `/usr/bin/javap` (OpenJDK 25.0.4) |
-| Client launcher | `$PZ_GAME/../projectzomboid.sh`, which runs `ProjectZomboid64` with `ProjectZomboid64.json` |
-| Steam launch options today | `-Xmx7680m -XX:-UseZGC -XX:+UseG1GC -XX:G1HeapRegionSize=16m -javaagent:ZombieBuddy.jar --` |
+| Client launcher | Steam starts `ProjectZomboid64.exe`, which reads `$PZ_GAME/ProjectZomboid64.json` (`vmArgs`). Game-side paths in `vmArgs` are Windows paths: `Z:\` is the Linux root, `S:\` is `~/.local/share/Steam`. |
+| Steam launch options today | `-Xmx7680m -XX:-UseZGC -XX:+UseG1GC -XX:MaxGCPauseMillis=5`. ZombieBuddy is loaded by `-agentlib:zbNative` in `ProjectZomboid64.json`, not by a launch option. |
 | ZombieBuddy | `$PZ_GAME/ZombieBuddy.jar` (2.3.4), config in `~/.zombie_buddy/config.json` |
-| User dir | `~/Zomboid` (mods in `~/Zomboid/mods`, logs in `~/Zomboid/Logs`) |
+| User dir | `~/Zomboid` is a symlink to `~/.steam/steam/steamapps/compatdata/108600/pfx/drive_c/users/steamuser/Zomboid` (Windows `user.home` = `C:\users\steamuser`). Mods in `~/Zomboid/mods`, logs in `~/Zomboid/Logs`. |
 | Steam branch | `42.21` (`BetaKey` in `appmanifest_108600.acf`) |
 
 ## Verified Facts
@@ -35,7 +37,7 @@ These were measured on 2026-11-10 against the installed game. Do not re-derive t
 3. **Game classes call only 137 Kahlua members in 20 classes** (computed with `javap -v` over the 305 consumers; the command is Task 5 Step 1). The stock `integration` and `converter` classes need 22 more members of the VM core. Nothing else has to be real.
 4. **Consumers cast tables to `KahluaTableImpl` 190 times** and read its public field `delegate` (`java.util.Map`). The table proxy must therefore be the class `se.krka.kahlua.j2se.KahluaTableImpl` itself.
 5. **`LuaManager.init()` builds the VM only through constructors and `J2SEPlatform.newEnvironment()`**: `new J2SEPlatform()`, `platform.newEnvironment()`, `new KahluaThread(platform, env)` twice, `new LuaCaller(converterManager)` twice, `new LuaManager$Exposer(...)`. If the replacements keep those signatures, `LuaManager` needs no patch.
-6. **`LuaManager.<clinit>` runs `new J2SEPlatform()`**, and ZombieBuddy's own premain triggers `LuaManager.<clinit>`. `J2SEPlatform` is therefore already loaded when a ZombieBuddy preload mod starts. Its shape is: field `private static final J2SEPlatform INSTANCE`; methods `<init>()`, `getInstance()`, `pow(double,double)`, `newTable()`, `newEnvironment()`, `setupEnvironment(KahluaTable)`, `private setupWorkerThread(KahluaTable)`, `<clinit>`.
+6. **`LuaManager.<clinit>` runs before any ZombieBuddy preload mod.** ZombieBuddy `Agent.premain:87 -> Exposer.exposeClass -> zombie.Lua.LuaManager.<clinit>:1047` runs before `Loader.preloadMods` and loads the whole Kahlua VM core. Task 0 Step 6 measured it: all 9 shadow classes are loaded when a preload mod starts (`docs/probe-step6.log`). A preload mod cannot swap them. The transformer must be a separate `-javaagent` that is listed before ZombieBuddy; then no Kahlua class is loaded when it starts (0 of them in the Task 0 Step 7 run). `J2SEPlatform` shape, for `ShapeCheck`: field `private static final J2SEPlatform INSTANCE`; methods `<init>()`, `getInstance()`, `pow(double,double)`, `newTable()`, `newEnvironment()`, `setupEnvironment(KahluaTable)`, `private setupWorkerThread(KahluaTable)`, `<clinit>`.
 7. **The game has two own `KahluaTable` implementations**: `zombie.network.PZNetKahluaTableImpl` (constructed in `zombie.core.NetTimedAction`) and `zombie.Lua.LuaBackendClass` (never constructed by a consumer).
 8. **Stock Kahlua runs standalone as a test oracle.** With only the game jar on the classpath and the working directory set to `$PZ_GAME`, `new J2SEPlatform().newEnvironment()` plus `LuaCompiler.loadstring` plus `KahluaThread.pcall` works, provided `thread.debugOwnerThread = Thread.currentThread()` is set first. `pcall` returns `{true, results...}` or `{false, message, luaStackTrace, Throwable}`.
 9. **A fresh stock environment has 135 names** (globals plus library members). Absent in Kahlua: `next`, `xpcall`, `io`, `debug`, `bit`, `newproxy`, `require`, `load`, `dofile`, `loadfile`, `os.clock`, `math.random`. Present and Kahlua-only: `table.pairs`, `table.ipairs`, `table.wipe`, `table.isempty`, `table.newarray`, `string.split`, `string.trim`, `string.contains`, `string.sort`, `newrandom`, `array.*`, `loadstream`, `bytecodeloader`, `debugstacktrace`, `__classmetatables`.
@@ -48,10 +50,10 @@ These were measured on 2026-11-10 against the installed game. Do not re-derive t
 
 ## Decisions (made by the user on 2026-11-10)
 
-- **Delivery:** ZombieBuddy `javaPreload` mod. The same jar also has a `Premain-Class` so the tests, and the fallback, can use plain `-javaagent`.
+- **Delivery:** a separate `-javaagent:pz-luajit.jar` placed before ZombieBuddy (Task 0 Step 6 ruled out a ZombieBuddy preload mod). On this machine the entry goes first in `vmArgs` of `ProjectZomboid64.json`. No `mod.info`, no `preload_mods` entry. The launcher JSON's AOT arguments (`-XX:AOTCacheOutput`, `-Dpzoptpreloader.aotManaged`, `-Xlog:aot`, `-XX:-AOTClassLinking`) and any `pzopt` class swapper conflict and are removed while testing.
 - **Compatibility:** Kahlua-exact wherever it does not cost performance. Rule used in this plan: a shim or fallback is allowed when its fast path is at most 5 % slower than the unshimmed native function in `scripts/bench.sh`. Otherwise the native behaviour stays and the difference becomes a row in `docs/lib-diff.md`.
 - **Multiplayer:** mixed peers must work. A LuaJIT client joins a stock server, and a stock client joins a LuaJIT server.
-- **Windows verification:** unit tests under Wine, game under Proton on this machine.
+- **Windows verification:** the game gate runs under Proton (Task 10); unit tests run on the Linux host, and again under Wine against the Windows JRE (Task 17).
 
 ## Known Divergences
 
@@ -70,7 +72,7 @@ Measured with the oracle. Each one is a row in `docs/lib-diff.md` with its test 
 
 ## Global Constraints
 
-- No file inside `$PZ_GAME` is created, edited or deleted, except by the game itself. The mod lives in `~/Zomboid/mods/PZLuaJIT`.
+- No file inside `$PZ_GAME` is created, edited or deleted, except by the game itself. The only game-side change is the `ProjectZomboid64.json` edit made by `scripts/install-agent.sh` (backup kept, `--remove` restores it); the agent jar lives in this repo's `build/`.
 - The 87 stock Kahlua classes outside the shadow set and all 305 consumers (Appendix E) keep their stock bytes.
 - Shadow set, exactly these 9 internal names: `se/krka/kahlua/vm/KahluaThread`, `se/krka/kahlua/vm/Coroutine`, `se/krka/kahlua/vm/LuaCallFrame`, `se/krka/kahlua/vm/LuaClosure`, `se/krka/kahlua/vm/Prototype`, `se/krka/kahlua/j2se/KahluaTableImpl`, `se/krka/kahlua/j2se/J2SEPlatform`, `se/krka/kahlua/luaj/compiler/LuaCompiler`, and `se/krka/kahlua/vm/KahluaThread$Entry` (kept identical in shape to stock, because `KahluaThread.profileEntries` names it). Adding a class to the set needs a note in `docs/consumed-kahlua-api.md` saying which stock caller forced it.
 - `J2SEPlatform` is stock-shape: the field and method set of fact 6, no lambdas, no nested classes. It is applied with `Instrumentation.redefineClasses`.
@@ -82,7 +84,7 @@ Measured with the oracle. Each one is a row in `docs/lib-diff.md` with its test 
 - The Lua global environment contains exactly the Kahlua names of fact 9 plus what stock game code registers. `io`, `os.execute`, `os.remove`, `os.rename`, `os.exit`, `os.getenv`, `os.tmpname`, `package`, `require` (native), `debug`, `ffi`, `jit`, `bit`, `dofile`, `loadfile`, `load`, `string.dump`, `newproxy`, `next`, `xpcall`, `module`, `gcinfo` are not reachable from game Lua. `loadstring` rejects any chunk whose first byte is `\27`.
 - The transformer and everything it calls log to `~/Zomboid/pz-luajit.log` only, never to `System.out` or `System.err`.
 - Global function names, table layouts, `LuaManager.loaded` / `loadedReturn` / `RunLua` semantics are those of the stock classes, which are not replaced.
-- Do not write mods that work around redundant game entries. Ask first. (The `PZLuaJIT` mod folder is the delivery vehicle of this project, not a workaround.)
+- Do not write mods that work around redundant game entries. Ask first. (The `-javaagent` entry is the delivery vehicle of this project, not a workaround.)
 - System packages are installed with `dnf`.
 - When a stock game method cannot work on top of the shadow classes, stop, write the finding to `docs/boot-log-notes.md`, and ask the user. Do not add a bytecode patch on your own.
 
@@ -116,16 +118,15 @@ Stop after each milestone and report to the user.
 .gitignore                         LuaJIT/, build/, lib/, native/
 native/LUAJIT_COMMIT               the commit hash the build script checks
 scripts/build-luajit.sh            <linux|windows>: clean export of LuaJIT/, make, copy to native/<target>/
-scripts/build.sh                   javac everything, run ShapeCheck, write build/pz-luajit.jar
+scripts/build.sh                   javac everything, run ShapeCheck, write build/pz-luajit.jar (the agent jar)
 scripts/test.sh                    [junit args]: compile tests, run JUnit console launcher, cwd = $PZ_GAME
 scripts/bench.sh                   <file.lua>: ns/op on LuaJIT and on the stock oracle
 scripts/api-diff.sh                writes docs/consumed-kahlua-api.md
-scripts/install-mod.sh             copies dist/PZLuaJIT to ~/Zomboid/mods and approves the preload
-scripts/run-pz.sh                  starts the client through projectzomboid.sh
+scripts/install-agent.sh           [--remove] backs up ProjectZomboid64.json, inserts/removes the -javaagent entry first in vmArgs and strips the AOT args
+scripts/run-pz.sh                  [--stock] sets enabled in pz-luajit.properties, starts the game with `steam -applaunch 108600`, waits for the log, copies logs to build/runs/
 scripts/run-server.sh              starts zombie.network.GameServer with ZombieBuddy
 scripts/test-wine.sh               runs the same JUnit launcher under Wine
-dist/PZLuaJIT/42/mod.info          the ZombieBuddy mod descriptor
-src/main/java/pzluajit/PreMain.java            both entry points; no reference to pzluajit.vm or pzluajit.ffi
+src/main/java/pzluajit/PreMain.java            the `premain(String, Instrumentation)` agent entry; no reference to pzluajit.vm or pzluajit.ffi
 src/main/java/pzluajit/agent/ClassSwapper.java the transformer
 src/main/java/pzluajit/agent/ShadowIndex.java  reads /shadow.idx (internal name + stock SHA-256)
 src/main/java/pzluajit/ffi/NativeLib.java      picks, extracts and loads the native library
@@ -149,7 +150,7 @@ In the jar, the 9 shadow class files are stored as `shadow/<internal name>.class
 
 ---
 
-# Part 1: Single-player on Linux
+# Part 1: Single-player on Windows (Proton), unit tests on the Linux host
 
 ### Task 0: Spike
 
@@ -158,14 +159,14 @@ Proves the mechanisms that the rest of the plan depends on. Each step has a pass
 **Files:**
 - Create: `docs/spike-results.md`, `.gitignore`, `native/LUAJIT_COMMIT`
 
-- [ ] **Step 1: `git init`**, write `.gitignore` (`LuaJIT/`, `build/`, `lib/`, `native/*/`, `spike/`) and `native/LUAJIT_COMMIT` containing `ea9eb7edb5eac4a9d175d74523db34fac0fa5180`. Commit the existing `docs/`.
-- [ ] **Step 2: Panama + LuaJIT.** Build `libluajit.so` by hand (`make -C <copy of LuaJIT> BUILDMODE=dynamic`). A Java `main` on `$PZ_GAME/jre64/bin/java --enable-native-access=ALL-UNNAMED` loads it with `SymbolLookup.libraryLookup(Path, Arena.global())`, runs `luaL_loadbuffer` + `lua_pcall` on `return 1+1`, and reads `2.0` with `lua_tonumber`. Pass: prints `2.0`. On failure: stop and report.
-- [ ] **Step 3: Upcall as `lua_CFunction`.** Register one Panama upcall stub with `lua_pushcclosure` as global `dispatch`. The Java side catches every `Throwable` and returns results as `false, message` or `true, value`. Lua wrapper: `local function finish(ok, ...) if ok then return ... end error((...), 0) end` and `function f(...) return finish(dispatch(...)) end`. Run `for i = 1, 1e6 do local ok = pcall(f, i % 2 == 0) end` where the Java side throws when the argument is true, with the JIT on. Pass: the loop completes, 500,000 calls returned `false`, the JVM is alive. Then run the same loop where the Java side calls back into Lua with `lua_pcall` (nesting depth 3). Pass: completes. On failure: retry with `jit.off()` on the wrapper only and record the cost; if that also fails, stop and report.
-- [ ] **Step 4: Crossing cost.** With the Step 3 setup, measure ns/op over 1e6 iterations, median of 5 runs, for: (a) Java calls a Lua function with 2 number arguments; (b) Lua calls the Java upcall with 2 number arguments and gets a number back; (c) Java reads a string key from a Lua table with `lua_pushlstring` + `lua_rawget`. Measure the same three on stock Kahlua (fact 8): `thread.pcall(closure, args)`, a `JavaFunction` in the environment, `table.rawget("key")`. Record all six numbers. Rule: if (b) on LuaJIT is more than 3 times slower than on Kahlua, stop and report before continuing.
-- [ ] **Step 5: ZombieBuddy preload contract.** Run `javap -cp $PZ_GAME/ZombieBuddy.jar -p -c me.zed_0xff.zombie_buddy.Loader` and read `preloadMods`. Record in `spike-results.md`: the exact entry method name and descriptor it invokes on `<javaPkgName>.PreMain`; the manifest attribute it requires (`ZB-Preload`); the `config.json` key that approves a preload mod (`preload_mods`); whether the mod must also be in the active mod list; which class loader loads the mod jar and what its parent is; whether `me.zed_0xff.zombie_buddy.Loader.g_instrumentation` is non-null at that point. Also record whether ZombieBuddy's `experimental` option is on in `~/.zombie_buddy/config.json`, and the port and request format of its Lua HTTP endpoint (`patches/experimental/http/LuaHandler`), which Task 10 uses.
-- [ ] **Step 6: What is loaded at preload.** Build a probe mod `~/Zomboid/mods/PZLuaJITProbe` per Step 5 whose `PreMain` writes to `~/Zomboid/pz-luajit-probe.log`: every loaded class whose name starts with `se.krka.kahlua.` or `org.luaj.kahluafork.`, and the class loader of `PreMain`. Back up `~/.zombie_buddy/config.json` to `config.json.bak-pre-pzluajit` before approving the probe. Ask the user to start the game to the main menu once and quit. Rule: if the loaded list contains no shadow-set class other than `se.krka.kahlua.j2se.J2SEPlatform`, the preload delivery stands. If it contains any other shadow-set class, stop and report: the fallback is to list `-javaagent:<jar>` before `-javaagent:ZombieBuddy.jar` in the launch options (the jar supports both entries from Task 8 on), and that is the user's call.
-- [ ] **Step 7: Swap by transformer.** Extend the probe: before anything else it calls `appendToSystemClassLoaderSearch` on its own jar, registers a transformer on `Loader.g_instrumentation` that replaces `se/krka/kahlua/vm/Prototype` with a copy that has one extra static field `PZLUAJIT`, calls `Class.forName("se.krka.kahlua.vm.Prototype", false, ClassLoader.getSystemClassLoader())`, and logs whether that class has the field and which loader defined a helper class referenced from the copy. It also redefines `J2SEPlatform` with stock-shape bytes whose `pow` returns `-1` and logs `new J2SEPlatform().pow(2, 2)`. Pass: field present, helper class defined by the system class loader, `pow` logs `-1.0`. On failure: stop and report with the log.
-- [ ] **Step 8: Remove the probe** from `~/Zomboid/mods` and from `config.json`, delete `spike/`, commit `docs/spike-results.md`.
+- [x] **Step 1: `git init`**, write `.gitignore` (`LuaJIT/`, `build/`, `lib/`, `native/*/`, `spike/`) and `native/LUAJIT_COMMIT` containing `ea9eb7edb5eac4a9d175d74523db34fac0fa5180`. Commit the existing `docs/`.
+- [x] **Step 2: Panama + LuaJIT.** Build `libluajit.so` by hand (`make -C <copy of LuaJIT> BUILDMODE=dynamic`). A Java `main` on `$PZ_GAME/jre64/bin/java --enable-native-access=ALL-UNNAMED` loads it with `SymbolLookup.libraryLookup(Path, Arena.global())`, runs `luaL_loadbuffer` + `lua_pcall` on `return 1+1`, and reads `2.0` with `lua_tonumber`. Pass: prints `2.0`. On failure: stop and report.
+- [x] **Step 3: Upcall as `lua_CFunction`.** Register one Panama upcall stub with `lua_pushcclosure` as global `dispatch`. The Java side catches every `Throwable` and returns results as `false, message` or `true, value`. Lua wrapper: `local function finish(ok, ...) if ok then return ... end error((...), 0) end` and `function f(...) return finish(dispatch(...)) end`. Run `for i = 1, 1e6 do local ok = pcall(f, i % 2 == 0) end` where the Java side throws when the argument is true, with the JIT on. Pass: the loop completes, 500,000 calls returned `false`, the JVM is alive. Then run the same loop where the Java side calls back into Lua with `lua_pcall` (nesting depth 3). Pass: completes. On failure: retry with `jit.off()` on the wrapper only and record the cost; if that also fails, stop and report.
+- [x] **Step 4: Crossing cost.** With the Step 3 setup, measure ns/op over 1e6 iterations, median of 5 runs, for: (a) Java calls a Lua function with 2 number arguments; (b) Lua calls the Java upcall with 2 number arguments and gets a number back; (c) Java reads a string key from a Lua table with `lua_pushlstring` + `lua_rawget`. Measure the same three on stock Kahlua (fact 8): `thread.pcall(closure, args)`, a `JavaFunction` in the environment, `table.rawget("key")`. Record all six numbers. Rule: if (b) on LuaJIT is more than 3 times slower than on Kahlua, stop and report before continuing.
+- [x] **Step 5: ZombieBuddy preload contract.** Run `javap -cp $PZ_GAME/ZombieBuddy.jar -p -c me.zed_0xff.zombie_buddy.Loader` and read `preloadMods`. Record in `spike-results.md`: the exact entry method name and descriptor it invokes on `<javaPkgName>.PreMain`; the manifest attribute it requires (`ZB-Preload`); the `config.json` key that approves a preload mod (`preload_mods`); whether the mod must also be in the active mod list; which class loader loads the mod jar and what its parent is; whether `me.zed_0xff.zombie_buddy.Loader.g_instrumentation` is non-null at that point. Also record whether ZombieBuddy's `experimental` option is on in `~/.zombie_buddy/config.json`, and the port and request format of its Lua HTTP endpoint (`patches/experimental/http/LuaHandler`), which Task 10 uses.
+- [x] **Step 6: What is loaded at preload.** Done 2026-11-19, result in `docs/spike-results.md` and `docs/probe-step6.log`: all 9 shadow classes are loaded when a preload mod starts, so the preload delivery is dropped and Plan B (separate `-javaagent` before ZombieBuddy) is used.
+- [ ] **Step 7: Swap by agent (Plan B).** `spike/pz-luajit-spike.jar` is a `Premain-Class` agent whose transformer adds the static field `PZLUAJIT` (type `pzluajitspike.Helper`) to `se/krka/kahlua/vm/Prototype` and makes `J2SEPlatform.pow` return `-1.0`. Back up `$PZ_GAME/ProjectZomboid64.json`, put `-javaagent:Z:\...\pz-luajit-spike.jar` first in `vmArgs`, remove the AOT args, ask the user to start the game to the main menu and quit, then restore the JSON from the backup. Pass, read from `~/Zomboid/pz-luajit-probe-agent.log`: 0 Kahlua classes loaded at agent `premain`; `Prototype.PZLUAJIT` present with the helper type loaded by the system class loader; `J2SEPlatform.pow(2,2)=-1.0`; the game reaches the main menu. Passed on the host JVM against the game jar (2026-11-19). On failure: stop and report with the log.
+- [ ] **Step 8: Clean up.** The preload probe mod is out of `~/Zomboid/mods`. Restore the launcher JSON, delete `spike/`, commit `docs/spike-results.md`.
 
 ---
 
@@ -178,14 +179,15 @@ Proves the mechanisms that the rest of the plan depends on. Each step has a pass
 **Interfaces:**
 - Produces:
   - `scripts/build-luajit.sh linux` writes `native/linux-x86_64/libluajit.so`. It fails if `git -C LuaJIT rev-parse HEAD` differs from `native/LUAJIT_COMMIT`. It builds in `build/luajit-linux/`, a fresh `git -C LuaJIT archive HEAD` export, with `make BUILDMODE=dynamic`. `LUAJIT_ENABLE_LUA52COMPAT` stays off.
+  - `scripts/build-luajit.sh windows` (Windows first: this is the DLL the game loads) builds in `build/luajit-windows/`, a fresh export, with `make HOST_CC=gcc CROSS=x86_64-w64-mingw32- TARGET_SYS=Windows BUILDMODE=dynamic TARGET_LDFLAGS=-static-libgcc`, and copies `src/lua51.dll` to `native/windows-x86_64/lua51.dll`. `x86_64-w64-mingw32-objdump -p` must list only `KERNEL32.dll` and `msvcrt.dll` (or `api-ms-win-crt-*`/`ucrtbase.dll`); if `libgcc_s_seh-1.dll` or `libwinpthread-1.dll` appears, fix the link flags and do not ship extra DLLs.
   - `scripts/build.sh` compiles `src/main/java` to `build/classes` with `javac --release 25 -cp $PZ_GAME/projectzomboid.jar`, copies `src/main/resources` and `native/*/` (as `native/<target>/<file>`) into it. The jar step is added in Task 8.
   - `scripts/test.sh [args]` downloads `junit-platform-console-standalone-1.11.4.jar` from Maven Central into `lib/` if missing, compiles `src/test/java`, then runs from the directory `$PZ_GAME`: `java --enable-native-access=ALL-UNNAMED -cp build/classes:build/test-classes:lib/junit...jar:$PZ_GAME/projectzomboid.jar org.junit.platform.console.ConsoleLauncher execute --scan-classpath build/test-classes "$@"` with absolute paths. `JAVA` defaults to `/usr/bin/java`; `JAVA=$PZ_GAME/jre64/bin/java` must also work.
   - `final class NativeLib { static Path resolve(); }` returns the path in system property `pzluajit.lib` if set. Otherwise it picks `native/linux-x86_64/libluajit.so` or `native/windows-x86_64/lua51.dll` from `os.name`/`os.arch`, extracts that resource to `~/Zomboid/pz-luajit/native/<first 16 hex of SHA-256>/<file>` unless a file of the same length is already there, and returns it. Any other OS or architecture throws `UnsupportedOperationException("pz-luajit: unsupported platform <os.name>/<os.arch>")`.
 
-- [ ] **Step 1: Write tests.** `resolveReturnsExistingFile` (the returned path exists and its size is over 300,000 bytes); `resolveTwiceReturnsSamePath`; `unsupportedPlatformThrows` (set `os.name` to `Mac OS X` for the call; expect the message above).
+- [ ] **Step 1: Write tests.** `resolveReturnsExistingFile` (the returned path exists and its size is over 300,000 bytes); `resolveTwiceReturnsSamePath`; `unsupportedPlatformThrows` (set `os.name` to `Mac OS X` for the call; expect the message above); `windowsLibraryIsPackaged` (the resource `/native/windows-x86_64/lua51.dll` exists in `build/classes` and starts with bytes `4D 5A`).
 - [ ] **Step 2: Run `scripts/test.sh`.** Expected: FAIL, `NativeLib` missing.
-- [ ] **Step 3: Write the three scripts and `NativeLib`.** Run `scripts/build-luajit.sh linux && scripts/build.sh`.
-- [ ] **Step 4: Run `scripts/test.sh`.** Expected: 3 tests pass.
+- [ ] **Step 3: Write the three scripts and `NativeLib`.** Run `scripts/build-luajit.sh linux && scripts/build-luajit.sh windows && scripts/build.sh`, then the `objdump` check.
+- [ ] **Step 4: Run `scripts/test.sh`.** Expected: 4 tests pass.
 - [ ] **Step 5: Commit.**
 
 ---
@@ -358,42 +360,38 @@ No exposer is written. The stock `LuaJavaClassExposer`, `MethodArguments`, `Retu
 
 ---
 
-### Task 8: Delivery through ZombieBuddy
+### Task 8: Delivery as an agent before ZombieBuddy
 
 **Files:**
-- Create: `src/main/java/pzluajit/PreMain.java`, `src/main/java/pzluajit/agent/ClassSwapper.java`, `src/main/java/pzluajit/agent/ShadowIndex.java`, `dist/PZLuaJIT/42/mod.info`, `scripts/install-mod.sh`
+- Create: `src/main/java/pzluajit/PreMain.java`, `src/main/java/pzluajit/agent/ClassSwapper.java`, `src/main/java/pzluajit/agent/ShadowIndex.java`, `scripts/install-agent.sh`
 - Modify: `scripts/build.sh`
 - Test: `src/test/java/pzluajit/PreMainTest.java`
 
 **Interfaces:**
-- Consumes: Task 0's `docs/spike-results.md` (entry descriptor, manifest attribute, config key).
+- Consumes: `docs/spike-results.md` Steps 6-7 (Plan B, hazards) and `/home/mitori/Projects/coding/pzopt-zb/src/pzoptzb/{PreMain,ClassSwapper}.java`.
 - Produces:
-  - `scripts/build.sh` now also writes `build/pz-luajit.jar`: `pzluajit/**` and `native/**` at their normal paths; the 9 shadow class files under `shadow/`; `/shadow.idx` with one line per shadow class, `<internal name> <SHA-256 of the stock class bytes in the game jar>`; manifest `Premain-Class: pzluajit.PreMain`, `Can-Redefine-Classes: true`, `Can-Retransform-Classes: true`, and the ZombieBuddy attribute from Task 0. It copies the jar to `dist/PZLuaJIT/42/media/java/pz-luajit.jar`.
-  - `dist/PZLuaJIT/42/mod.info`: `id=PZLuaJIT`, `name=PZ LuaJIT`, `require=\ZombieBuddy`, `javaJarFile=media/java/pz-luajit.jar`, `javaPkgName=pzluajit`, `javaPreload=true`, `versionMin=42.21`.
-  - `public final class PreMain` with the ZombieBuddy entry recorded in Task 0 (expected `public static void premain(String[] args)`, taking the `Instrumentation` from `me.zed_0xff.zombie_buddy.Loader.g_instrumentation` by reflection) and `public static void premain(String args, Instrumentation inst)`. Both call `static void install(Instrumentation inst)`:
+  - `scripts/build.sh` now also writes `build/pz-luajit.jar`: `pzluajit/**` and `native/**` at their normal paths; the 9 shadow class files under `shadow/`; `/shadow.idx` with one line per shadow class, `<internal name> <SHA-256 of the stock class bytes in the game jar>`; manifest `Premain-Class: pzluajit.PreMain`, `Can-Redefine-Classes: true`, `Can-Retransform-Classes: true`.
+  - `public final class PreMain` with `public static void premain(String args, Instrumentation inst)`, which calls `static void install(Instrumentation inst)`:
     1. If `~/Zomboid/pz-luajit.properties` has `enabled=false`, log `disabled by pz-luajit.properties` and return.
-    2. If any JVM argument starts with `-XX:AOTCache=`, log and return.
-    3. For each `shadow.idx` line, read the stock bytes with `ClassLoader.getSystemResourceAsStream` and compare the hash. On any mismatch log `stock class changed: <name>, game runs stock` and return.
-    4. Collect the loaded shadow-set classes from `inst.getAllLoadedClasses()`. If any is loaded other than `J2SEPlatform`, log `loaded too early: <names>, game runs stock` and return.
-    5. `inst.appendToSystemClassLoaderSearch(new JarFile(<own jar>))`.
-    6. Register `ClassSwapper` with `inst.addTransformer(swapper, false)`.
-    7. `Class.forName(name, false, ClassLoader.getSystemClassLoader())` for the 8 swap-at-load classes.
-    8. If `J2SEPlatform` is loaded, `inst.redefineClasses`; otherwise it was swapped in step 7 together with the others.
-    9. Verify the swap. The 7 classes that are not stock-shape must each have the static field `PZLUAJIT`. The two stock-shape classes (`J2SEPlatform`, `KahluaThread$Entry`) cannot carry it, so verify `J2SEPlatform` by checking that `new J2SEPlatform().newTable()` returns a `KahluaTableImpl` whose class has that field. On failure after step 6 the JVM is in a mixed state: log the reason and call `Runtime.getRuntime().halt(70)`.
-    10. Log `active: 9 classes, LuaJIT <version>`.
-    Steps 1-5 never throw; any `Throwable` there is logged and the game runs stock.
-  - `final class ClassSwapper implements ClassFileTransformer`: returns the stored bytes when `loader == ClassLoader.getSystemClassLoader()`, `classBeingRedefined == null`, and the name is in the index; otherwise `null`. It catches `Throwable` and returns `null`.
-  - Every shadow class except the two stock-shape ones (`J2SEPlatform`, `KahluaThread$Entry`) declares `public static final String PZLUAJIT = "1";`.
-  - `scripts/install-mod.sh` copies `dist/PZLuaJIT` to `~/Zomboid/mods/PZLuaJIT`, backs up `~/.zombie_buddy/config.json` to `config.json.bak-pre-pzluajit` if that backup does not exist, and adds the mod to the approval key from Task 0. `scripts/install-mod.sh --remove` undoes both.
+    2. If any JVM argument starts with `-XX:AOTCache=` or `-XX:AOTCacheOutput=`, log and return.
+    3. For each `shadow.idx` line, read the stock bytes with `ClassLoader.getSystemResourceAsStream` and compare the hash. On any mismatch log `stock class changed: <name>, game runs stock` and return. (Reading resources loads no game class.)
+    4. Collect the loaded shadow-set classes from `inst.getAllLoadedClasses()`. If any is loaded, log `loaded too early: <names>, game runs stock` and return. With the agent listed first this never happens; it fires if the user lists it after ZombieBuddy.
+    5. Register `ClassSwapper` with `inst.addTransformer(swapper, false)`. The jar is already on the system class path as the agent jar, so helper classes resolve from the system class loader.
+    6. Log `registered: 9 classes`. Nothing else happens in `premain`: no class is loaded, nothing is written to `System.out`/`System.err`.
+    7. A daemon thread waits (up to 10 minutes) for `se.krka.kahlua.vm.KahluaThread` to appear in `inst.getAllLoadedClasses()`, then verifies the swap outside any transform: the 7 non-stock-shape classes have the static field `PZLUAJIT`; `new J2SEPlatform().newTable()` returns a `KahluaTableImpl` whose class has that field. It logs `active: 9 classes, LuaJIT <version>`. On failure it logs the reason and calls `Runtime.getRuntime().halt(70)`: a partly swapped VM must not run.
+    Steps 1-4 never throw; any `Throwable` there is logged and the game runs stock.
+  - `final class ClassSwapper implements ClassFileTransformer`: returns the stored bytes when `loader == ClassLoader.getSystemClassLoader()` (or `null` while the application loader is still being set up, as the pzopt-zb swapper handles it), `classBeingRedefined == null`, and the name is in the index; otherwise `null`. It catches `Throwable` and returns `null`. It logs to the file log only, and never loads a class that is not already needed.
+  - Every shadow class except the two stock-shape ones (`J2SEPlatform`, `KahluaThread$Entry`) declares `public static final String PZLUAJIT = "1";`. `J2SEPlatform` is stock-shape and is swapped at load like the rest (no redefinition, because the agent runs first).
+  - `scripts/install-agent.sh` backs up `$PZ_GAME/ProjectZomboid64.json` to `ProjectZomboid64.json.bak-pzluajit` if that backup does not exist, inserts `-javaagent:<Windows path of build/pz-luajit.jar>` (`Z:\...`) as the first `vmArgs` entry, and removes the four AOT args listed in the Decisions section. `scripts/install-agent.sh --remove` restores the backup. The script refuses to run if the game is running (`pgrep -f ProjectZomboid64`).
 
-- [ ] **Step 1: Write `PreMainTest`.** Each test starts a child JVM with `-javaagent:build/pz-luajit.jar`, classpath `$PZ_GAME/projectzomboid.jar`, working directory `$PZ_GAME`, `user.home` pointed at a temp directory, and a small main class.
+- [ ] **Step 1: Write `PreMainTest`.** Each test starts a child JVM on the host with `-javaagent:build/pz-luajit.jar`, classpath `$PZ_GAME/projectzomboid.jar`, working directory `$PZ_GAME`, `user.home` pointed at a temp directory, and a small main class.
   - `swapsAllNine`: the main touches `LuaManager`'s six constructor calls (fact 5) and prints whether `KahluaTableImpl` has field `PZLUAJIT`; expect `true` and a log line starting `active: 9 classes`.
-  - `stockShapeRedefineWorks`: the main first runs `new J2SEPlatform()` from a second agent listed earlier (a 10-line test agent), so that the class is loaded before `PreMain`; expect `active`.
+  - `agentAfterEarlyLoaderLeavesGameStock`: a 10-line test agent listed first loads `KahluaThread`; expect `loaded too early: se/krka/kahlua/vm/KahluaThread` and no swap.
   - `stockHashMismatchLeavesGameStock`: a jar built with one wrong hash in `shadow.idx`; expect the log line `stock class changed` and `KahluaTableImpl` without the field.
-  - `earlyLoadedClassLeavesGameStock`: the earlier test agent loads `KahluaThread`; expect `loaded too early: se/krka/kahlua/vm/KahluaThread`.
   - `killSwitch`: `enabled=false`; expect `disabled by pz-luajit.properties`.
   - `oracleLoaderIsNotSwapped`: a `URLClassLoader` over the game jar still gets the stock `KahluaTableImpl`.
   - `nothingOnStdout`: the child's stdout and stderr contain no line with `pz-luajit`.
+  - `installAgentRoundTrip`: `install-agent.sh` and `--remove` run against a temp copy of `ProjectZomboid64.json` (path through `PZ_JSON`) give back the original bytes; the `-javaagent` entry is first after install and the AOT args are gone.
 - [ ] **Step 2: Run, expect FAIL. Implement. Run, expect PASS.**
 - [ ] **Step 3: Run the whole suite through the agent.** `AGENT=1 scripts/test.sh` adds `-javaagent:build/pz-luajit.jar` and removes `build/classes/se` from the classpath (it keeps `pzluajit` test helpers). Expected: every earlier test passes, which proves the jar layout.
 - [ ] **Step 4: Commit.**
@@ -429,11 +427,11 @@ Stock `LuaManager` builds Lua stack traces by walking `Coroutine`, `LuaCallFrame
 - Create: `scripts/run-pz.sh`, `docs/boot-log-notes.md`
 
 **Interfaces:**
-- `scripts/run-pz.sh [--stock]` sets `enabled=true` or `enabled=false` in `~/Zomboid/pz-luajit.properties`, then runs `$PZ_GAME/../projectzomboid.sh -Xmx7680m -XX:-UseZGC -XX:+UseG1GC -XX:G1HeapRegionSize=16m -javaagent:ZombieBuddy.jar --` and copies `~/Zomboid/projectzomboid.sh.log` and `~/Zomboid/pz-luajit.log` to `build/runs/<timestamp>/`.
+- `scripts/run-pz.sh [--stock]` sets `enabled=true` or `enabled=false` in `~/Zomboid/pz-luajit.properties`, runs `scripts/install-agent.sh`, starts the game with `steam -applaunch 108600` (the user may start it from Steam instead), waits until the game process has exited, and copies `~/Zomboid/console.txt` and `~/Zomboid/pz-luajit.log` to `build/runs/<timestamp>/`. The game runs under Proton with the Windows JVM and `lua51.dll`.
 
 Steps that need a person at the game window are marked **(user)**: ask the user to do the action, then read the logs yourself.
 
-- [ ] **Step 1: Stock baseline.** `scripts/install-mod.sh`, then `scripts/run-pz.sh --stock`. **(user)** reach the main menu, quit. Through the ZombieBuddy Lua endpoint recorded in Task 0 (if it is not available, ask the user to paste the output of the same snippet from the debug console) record: the number of entries in `LuaManager.loaded`, the sorted list of global names, the count of keys of `__classmetatables`. Save to `build/runs/baseline/`.
+- [ ] **Step 1: Stock baseline.** `scripts/install-agent.sh`, then `scripts/run-pz.sh --stock`. **(user)** reach the main menu, quit. Through the ZombieBuddy Lua endpoint recorded in Task 0 (if it is not available, ask the user to paste the output of the same snippet from the debug console) record: the number of entries in `LuaManager.loaded`, the sorted list of global names, the count of keys of `__classmetatables`. Save to `build/runs/baseline/`.
 - [ ] **Step 2: LuaJIT boot.** `scripts/run-pz.sh`. **(user)** reach the main menu. Pass: `pz-luajit.log` ends with `active: 9 classes`; the game log has no `NoSuchMethodError`, `NoSuchFieldError`, `UnsupportedOperationException: pz-luajit`, `IncompatibleClassChangeError`; the three recorded values equal the baseline (global names compared as sets); the count of Lua error lines in the game log is not higher than in the baseline run. For each failure: reproduce it in a unit test in the owning task's test class, fix, re-run.
 - [ ] **Step 3: Play.** **(user)** start a new sandbox game with no mods, play 10 minutes: walk, open the inventory and a container, transfer items, craft one item, enter a vehicle, sleep, save, quit, load the save. Pass: no new error class in the log; the save made on LuaJIT loads on LuaJIT and with `--stock`; a save made with `--stock` loads on LuaJIT. Record average frame time for both from the game's own FPS display in `docs/boot-log-notes.md`.
 - [ ] **Step 4: Leak gate.** Add a debug hook: when `~/Zomboid/pz-luajit.properties` has `stats=true`, `LuaState` appends `Handles.size()`, the live proxy count and `collectgarbage("count")` to `pz-luajit.log` every 10 seconds. **(user)** in a running game, open and close the inventory window 200 times (or hold the key for 2 minutes), then stand still 1 minute. Record the three numbers before and after. Rule: if `Handles.size()` after is more than 1.5 times the value before, stop and report the numbers to the user with the retaining path of one leaked object (from a heap dump with `jcmd <pid> GC.heap_dump`). This is the cross-heap cycle of the Review Focus; its fix is a design decision.
@@ -520,27 +518,18 @@ Three runs on localhost with `-Dzomboid.steam=0`, no mods. The agent starts the 
 **Files:**
 - Create: `README.md` sections "Install (client)", "Install (dedicated server)", "Turning it off", "Known differences from Kahlua"
 
-- [ ] **Step 1: Write the sections** for technical users and mod developers. Client: install ZombieBuddy, copy `PZLuaJIT` to `~/Zomboid/mods`, approve the preload. Server: the `-javaagent:ZombieBuddy.jar` line to add to the start script, with the exact position used in `scripts/run-server.sh`; that clients do not need the mod; that hosted co-op behaves as found in Task 14 Step 2. Turning it off: `enabled=false` in `~/Zomboid/pz-luajit.properties`. Known differences: the divergence table, copied from `docs/lib-diff.md`, each with a two-line Lua example.
+- [ ] **Step 1: Write the sections** for technical users and mod developers. Client: install ZombieBuddy, then run `scripts/install-agent.sh` (or put `-javaagent:<path>\\pz-luajit.jar` before ZombieBuddy's entry yourself). Server: the `-javaagent:ZombieBuddy.jar` line to add to the start script, with the exact position used in `scripts/run-server.sh`; that clients do not need the mod; that hosted co-op behaves as found in Task 14 Step 2. Turning it off: `enabled=false` in `~/Zomboid/pz-luajit.properties`. Known differences: the divergence table, copied from `docs/lib-diff.md`, each with a two-line Lua example.
 - [ ] **Step 2: Commit.**
 
 ---
 
-# Part 3: Windows
+# Part 3: Windows hardening (Wine tests, Windows server)
 
-Start only after M4 passes; it does not depend on Part 2 except Task 18. The Java code is the same. What changes is the native library, how it is loaded, and the C runtime's error unwinding.
+The DLL is built in Task 1 and the client gate runs under Proton in Task 10 (Windows first). What is left here: the Wine unit tests, the Windows dedicated server, and the final README. Start after M4; it does not depend on Part 2 except Task 18.
 
 ### Task 16: Build `lua51.dll`
 
-**Files:**
-- Modify: `scripts/build-luajit.sh`, `scripts/build.sh`
-- Test: `src/test/java/pzluajit/NativeLibTest.java`
-
-**Interfaces:**
-- Produces: `scripts/build-luajit.sh windows` builds in `build/luajit-windows/`, a fresh export, with `make HOST_CC=gcc CROSS=x86_64-w64-mingw32- TARGET_SYS=Windows BUILDMODE=dynamic TARGET_LDFLAGS=-static-libgcc`, and copies `src/lua51.dll` to `native/windows-x86_64/lua51.dll`. `scripts/build.sh` packs both native targets; the jar is the same file for both operating systems.
-
-- [ ] **Step 1: Add test `windowsLibraryIsPackaged`**: the resource `/native/windows-x86_64/lua51.dll` exists in `build/classes` and starts with bytes `4D 5A`. Run, expect FAIL.
-- [ ] **Step 2: Extend the script and build.** Then run `x86_64-w64-mingw32-objdump -p native/windows-x86_64/lua51.dll | grep 'DLL Name'`. Pass: only `KERNEL32.dll` and `msvcrt.dll` (or `api-ms-win-crt-*`/`ucrtbase.dll`). If `libgcc_s_seh-1.dll` or `libwinpthread-1.dll` is listed, fix the link flags; do not ship extra DLLs.
-- [ ] **Step 3: Run the test, expect PASS. Commit.**
+Moved into Task 1 (Windows first): `scripts/build-luajit.sh windows`, the `objdump` import check and `NativeLibTest.windowsLibraryIsPackaged` are Task 1 deliverables. Nothing is left here.
 
 ---
 
@@ -551,10 +540,10 @@ Start only after M4 passes; it does not depend on Part 2 except Task 18. The Jav
 - Test: `src/test/java/pzluajit/WindowsTest.java` (tests guarded by `os.name` starting with `Windows`)
 
 **Interfaces:**
-- Consumes: a Windows game install at `~/pz-server-win`, which supplies both a Windows JRE (`jre64/bin/java.exe`) and the Windows game jar.
-- Produces: `scripts/test-wine.sh [args]` runs the JUnit console launcher with `wine ~/pz-server-win/jre64/bin/java.exe`, working directory the folder of the Windows `projectzomboid.jar`, classpath entries converted with `winepath -w` and joined with `;`, `WINEDEBUG=-all`, and a dedicated `WINEPREFIX=~/.wine-pzluajit`.
+- Consumes: the Windows game install at `$PZ_GAME`, which supplies both a Windows JRE (`jre64/bin/java.exe`) and the Windows game jar (it is the same install the Task 10 gate runs). The Wine tests never write inside it.
+- Produces: `scripts/test-wine.sh [args]` runs the JUnit console launcher with `wine $PZ_GAME/jre64/bin/java.exe`, working directory the folder of the Windows `projectzomboid.jar`, classpath entries converted with `winepath -w` and joined with `;`, `WINEDEBUG=-all`, and a dedicated `WINEPREFIX=~/.wine-pzluajit`.
 
-- [ ] **Step 1: Get the Windows install.** `~/steamcmd/steamcmd.sh +@sSteamCmdForcePlatformType windows +force_install_dir ~/pz-server-win +login anonymous +app_update 380870 -beta 42.21 validate +quit` (install `steamcmd` as in Task 12 Step 4 if needed). Check the 9 stock class hashes of its jar against `shadow.idx`; on mismatch stop and ask the user. Check `wine ~/pz-server-win/jre64/bin/java.exe -version` prints `25`. If Wine cannot run a 64-bit executable, `sudo dnf install wine` and retry; if it still fails, stop and report.
+- [ ] **Step 1: Check the Windows install.** The stock hashes of its jar already match `shadow.idx` (Task 8 builds the index from this jar). Check `wine $PZ_GAME/jre64/bin/java.exe -version` prints `25`. If Wine cannot run a 64-bit executable, `sudo dnf install wine` and retry; if it still fails, stop and report.
 - [ ] **Step 2: Write `WindowsTest`.** `loadsDll` (`NativeLib.resolve()` ends with `lua51.dll` and `LuaState.create()` works); `extractDirWithNonAsciiHome` (`user.home` set to a temp directory named `Имя 名`; `create()` works); `secondProcessReusesExtractedDll` (a child JVM starts while this one holds the DLL loaded); `errorUnwindLoop` (the Task 0 Step 3 loop, 1e6 iterations: Lua `error` inside `pcall` reached from Java, and the Java-throws variant; completes, JVM alive); `nestedCallbackDepth150`; `luaStackOverflowIsCatchable` (`local function f() return 1 + f() end return pcall(f)` gives `false`); `crlfSource` (a chunk with `\r\n` line ends reports the right line in an error on line 3); `bomSource` (a chunk starting with `EF BB BF` behaves as on the oracle).
 - [ ] **Step 3: Run `scripts/test-wine.sh`.** Expected: every test of Parts 1-2 passes, plus `WindowsTest`. `errorUnwindLoop` failing or crashing means LuaJIT's Windows unwinding conflicts with the JVM's exception handlers: stop and report with the crash log; do not work around it by disabling tests.
 - [ ] **Step 4: Run `crlfSource` and `bomSource` on Linux too** (remove their guard); expected PASS. Commit.
@@ -575,14 +564,10 @@ Start only after M4 passes; it does not depend on Part 2 except Task 18. The Jav
 
 ### Task 19: Windows client under Proton (M6 gate)
 
-This step changes the user's Steam install of the game, so ask before starting it.
+Task 10 already is the Proton run (Windows first), so no Steam compatibility setting is changed and nothing needs restoring. What is left:
 
-- [ ] **Step 1: Ask the user** to confirm, then to set Steam > Project Zomboid > Properties > Compatibility > "Force the use of a specific Steam Play compatibility tool" to Proton 11.0 and let Steam download the Windows build. Tell them: this replaces the Linux game files in the same folder until the setting is turned off again; `ZombieBuddy.jar` has to be copied in again if Steam removes it; the launch options stay.
-- [ ] **Step 2: Install the mod** into the Proton prefix's `Zomboid\mods` (`~/.steam/steam/steamapps/compatdata/108600/pfx/drive_c/users/steamuser/Zomboid`), with `scripts/install-mod.sh --home <that users/steamuser path>`, and approve it in that prefix's `.zombie_buddy\config.json`.
-- [ ] **Step 3: Check the stock hashes** of the Windows `projectzomboid.jar` against `shadow.idx`. On mismatch stop and ask.
-- [ ] **Step 4: Gate.** **(user)** start the game from Steam. Repeat Task 10 Steps 2, 3 and 4 with the logs read from the prefix. Pass: the same rules.
-- [ ] **Step 5: Restore.** Ask the user to turn the compatibility setting off and let Steam restore the Linux build; verify `scripts/run-pz.sh` still reaches `active: 9 classes`.
-- [ ] **Step 6: Add a "Windows" paragraph to `README.md`**: same mod folder under `%UserProfile%\Zomboid\mods`, ZombieBuddy's Windows install, and that the gate was run under Proton 11.0, not on native Windows. Commit. **Report M6 to the user.**
+- [ ] **Step 1: Re-run Task 10 Steps 2 and 4** with the final agent jar and `lua51.dll` built by Task 1, from a clean `scripts/install-agent.sh`. Pass: the same rules.
+- [ ] **Step 2: Add a "Windows" paragraph to `README.md`**: the agent entry goes first in the launcher's `vmArgs` (`%UserProfile%\Zomboid` for logs), ZombieBuddy's Windows install, and that the gate was run under Proton 11.0, not on native Windows. Commit. **Report M6 to the user.**
 
 ---
 
@@ -603,4 +588,4 @@ This step changes the user's Steam install of the game, so ask before starting i
 - **Spec coverage.** Section 1-2 (`LuaManager`): unpatched, verified by Task 5 `initSequenceWorks` and Task 10. Section 3 (`GlobalObject`): exposed by the stock exposer, Task 7 and the Task 10 global-name comparison. Section 4 and Appendix D (971 classes): Task 7 Step 3 and Task 10. Section 5 and Appendix C: Task 5's generated surface. Section 6 and Appendix E: input of `scripts/api-diff.sh`; the 43 `zombie.network` classes again in Task 13. Section 7 (annotations): stock classes, untouched. Section 8 rows: VM core Tasks 2-5, tables Task 4, converters stock, exposure Task 7, compiler Task 5, standard libraries Task 6, require stock (`LuaManager`), profiler out of scope, checksum Task 14.
 - **Changes from the previous version of this plan.** Bootstrap shadowing replaced by a load-time swap (fact 1). The Kahlua API re-implementation shrank from "Appendix C" to 9 classes (facts 3-5). The custom exposer was dropped. ByteBuddy patches of `LuaManager` were dropped. `LuaCallFrame` is a real class, not a stub, because it is how every `JavaFunction` receives arguments. Table `save`/`load` moved into Part 1 because save games use it. Gradle replaced by scripts (not installed, and the same launcher has to run under Wine).
 - **Names used across tasks.** `LuaState.create/current/pcall/doString/newTable/globals/drainReleases/lock`; `Handles.put/get/release/size`; `Marshal.push/pop`; `Libs.install`; `PreMain.install`; `ClassSwapper`; `ShadowIndex`; `KahluaOracle.run/stock`; field `PZLUAJIT`; property file `~/Zomboid/pz-luajit.properties` with keys `enabled`, `stats`; log `~/Zomboid/pz-luajit.log`.
-- **Still unverified, each with the task that settles it:** ZombieBuddy's exact preload entry and class loader (Task 0 Steps 5-7); which Kahlua classes are loaded at preload (Task 0 Step 6); upcalls under the JIT (Task 0 Step 3); crossing cost against Kahlua (Task 0 Step 4); whether the co-op child gets the agent (Task 14 Step 2); whether branch `42.21` of app 380870 can be downloaded anonymously (Task 12 Step 4); LuaJIT error unwinding inside a Windows JVM (Task 17 Step 3).
+- **Still unverified, each with the task that settles it:** that an agent listed before ZombieBuddy swaps all 9 classes in the real game (Task 0 Step 7); upcalls under the JIT (Task 0 Step 3); crossing cost against Kahlua (Task 0 Step 4); whether the co-op child gets the agent (Task 14 Step 2); whether branch `42.21` of app 380870 can be downloaded anonymously (Task 12 Step 4); LuaJIT error unwinding inside a Windows JVM (Task 17 Step 3).
