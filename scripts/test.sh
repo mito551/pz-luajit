@@ -23,7 +23,7 @@ if [ ! -f "$STAMP" ] || [ "$STAMP" -ot "$PZ_GAME/projectzomboid.jar" ]; then
 fi
 mkdir -p "$ROOT/build/test-classes"
 find "$ROOT/src/test/java" -name '*.java' > "$ROOT/build/test-sources.txt"
-javac --release 25 -cp "$LIB:$PZ_GAME/projectzomboid.jar:$ROOT/build/classes" \
+javac --release 25 -cp "$ROOT/build/classes:$LIB:$PZ_GAME/projectzomboid.jar" \
   -d "$ROOT/build/test-classes" @"$ROOT/build/test-sources.txt"
 cd "$PZ_GAME"
 exec "$JAVA" --enable-native-access=ALL-UNNAMED \

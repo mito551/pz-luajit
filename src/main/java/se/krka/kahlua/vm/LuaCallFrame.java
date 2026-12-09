@@ -97,7 +97,7 @@ public class LuaCallFrame {
 
     // Stock-consumed members; minimal stubs until Task 9.
     public KahluaThread getThread() { return null; }
-    public int getTop() { return 0; }
+    public int getTop() { return nArguments; }
     public void init() { }
     public boolean isLua() { return false; }
     public int pushNil() { return 0; }

@@ -48,7 +48,12 @@ public final class Marshal {
             return null;
         }
         if (t == LuaJit.LUA_TNUMBER) {
-            return LuaJit.callDouble(LuaJit.lua_tonumber, l, idx);
+            double d = LuaJit.callDouble(LuaJit.lua_tonumber, l, idx);
+            // stock BoxedStaticValues.toDouble caches integer |x|<10000, which normalizes -0.0 to +0.0
+            if (d == 0.0 && Math.abs(d) < 10000.0) {
+                d = 0.0;
+            }
+            return d;
         }
         if (t == LuaJit.LUA_TBOOLEAN) {
             return LuaJit.callInt(LuaJit.lua_toboolean, l, idx) != 0;
