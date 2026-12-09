@@ -62,6 +62,8 @@ public final class LuaState implements AutoCloseable {
     private final Handles handles = new Handles();
     private MemorySegment L;
     private boolean closed;
+
+    public boolean isClosed() { return closed; }
     private final Set<String> loggedThreads = ConcurrentHashMap.newKeySet();
     Throwable lastJavaThrowable;
     int wrapRef;
@@ -112,6 +114,7 @@ public final class LuaState implements AutoCloseable {
         }
         LuaJit.callVoid(LuaJit.luaL_openlibs, s.L);
         STATES.put(s.L.address(), s);
+        Stats.maybeStart();
         s.installBridge();
         CURRENT.set(s);
         return s;
