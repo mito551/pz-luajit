@@ -140,7 +140,7 @@ public final class PreMain {
                     .getMethod("run", java.lang.instrument.Instrumentation.class)
                     .invoke(null, inst);
         } catch (Throwable t) {
-            log("verifier failed: " + t);
+            log("verifier failed: " + t + (t.getCause() != null ? " caused by: " + t.getCause() : ""));
             Runtime.getRuntime().halt(70);
         }
     }

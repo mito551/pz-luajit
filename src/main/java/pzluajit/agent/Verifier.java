@@ -27,7 +27,9 @@ public final class Verifier {
             }
             Class<?> platformClass = Class.forName("se.krka.kahlua.j2se.J2SEPlatform");
             Object platform = platformClass.getConstructor().newInstance();
-            Object table = platformClass.getMethod("newTable").invoke(platform);
+            // newEnvironment() is self-contained: it creates the LuaState it needs.
+            // newTable() depends on LuaState.current(), which may be null at verify time.
+            Object table = platformClass.getMethod("newEnvironment").invoke(platform);
             if (table == null) {
                 PreMain.log("verifier: newTable() returned null");
                 Runtime.getRuntime().halt(70);
@@ -41,7 +43,7 @@ public final class Verifier {
             String version = readVersion();
             PreMain.log("active: 9 classes, LuaJIT " + version);
         } catch (Throwable t) {
-            PreMain.log("verifier failed: " + t);
+            PreMain.log("verifier: " + t + (t.getCause() != null ? " caused by: " + t.getCause() : ""));
             Runtime.getRuntime().halt(70);
         }
     }
