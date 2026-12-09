@@ -65,6 +65,8 @@ public final class LuaState implements AutoCloseable {
     int protofnRef;
     public int tablegetRef;
     public int tablesetRef;
+    int rebuildRef;
+    int slotRef;
 
     // Proxy registry. Everything under lock except proxyReleaseQueue (Cleaner thread).
     int proxyCounter;
@@ -142,6 +144,8 @@ public final class LuaState implements AutoCloseable {
             protofnRef = refMember(bIdx, "protofn");
             tablegetRef = refMember(bIdx, "tableget");
             tablesetRef = refMember(bIdx, "tableset");
+            rebuildRef = refMember(bIdx, "rebuild");
+            slotRef = refMember(bIdx, "slot");
             settop(base);
         } finally {
             lock.unlock();
@@ -356,7 +360,25 @@ public final class LuaState implements AutoCloseable {
     }
 
     /** Loads a chunk with lua_setfenv onto env and returns the proxy closure. */
+    /** The Lua table stored at a registry ref (bridge-exported slots), as a proxy. */
+    public KahluaTableImpl registryTable(int ref) {
+        lock.lock();
+        try {
+            checkOpen();
+            int base = gettop();
+            LuaJit.lua_rawgeti_ptr(L, LuaJit.LUA_REGISTRYINDEX, ref);
+            KahluaTableImpl t = (KahluaTableImpl) Proxies.wrapAt(L, this, -1);
+            settop(base);
+            return t;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public LuaClosure loadAndWrap(byte[] src, String chunkName, se.krka.kahlua.vm.KahluaTable env) {
+        if (src.length > 0 && src[0] == 0x1B) {
+            throw new RuntimeException("bytecode not supported");
+        }
         checkOpen();
         lock.lock();
         try {

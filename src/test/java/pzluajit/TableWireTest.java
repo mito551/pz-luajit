@@ -176,7 +176,10 @@ class TableWireTest {
 
     private static String norm(Object v) throws Exception {
         if (v == null) return "nil";
-        if (v instanceof Double) return "n" + Double.doubleToRawLongBits((Double) v);
+        if (v instanceof Double d) {
+            double x = d == 0.0 ? 0.0 : d; // -0.0 == +0.0 at every crossing (stock BoxedStaticValues)
+            return "n" + Double.doubleToRawLongBits(x);
+        }
         if (v instanceof Boolean) return "b" + v;
         if (v instanceof String) return "s[" + v + "]";
         if (v instanceof Map) { // plain spec maps: recurse directly, no reflection
