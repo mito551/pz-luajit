@@ -206,12 +206,26 @@ local function rebuild()
 	return g
 end
 
+local function classDefaultMt()
+	local mt = {__gc = gcfn}
+	mt.__index = function(o, k)
+		local ok, v = mt.classidx(o, k)
+		if ok then return v end
+		nat.error(v, 0)
+	end
+	mt.__newindex = function(o, k, v)
+		local ok = mt.classset(o, k, v)
+		if not ok then nat.error("attempted index of non-table", 0) end
+	end
+	return mt
+end
+
 return {
 	wrap = wrap,
 	wf = wf,
 	jfids = jfids,
 	udw = udw,
-	defaultMt = {__gc = gcfn},
+	defaultMt = classDefaultMt(),
 	fwd = fwd,
 	protofn = protofn,
 	tableget = tableget,

@@ -132,7 +132,12 @@ public final class Marshal {
             try (Arena arena = Arena.ofConfined()) {
                 ud.reinterpret(4, arena, null).set(ValueLayout.JAVA_INT, 0, id);
             }
-            LuaJit.callVoid(LuaJit.lua_rawgeti, l, LuaJit.LUA_REGISTRYINDEX, s.mtRef);
+            se.krka.kahlua.vm.KahluaTable cmt = s.classMetatableFor(v);
+            if (cmt != null) {
+                push(l, s, cmt);
+            } else {
+                LuaJit.callVoid(LuaJit.lua_rawgeti, l, LuaJit.LUA_REGISTRYINDEX, s.mtRef);
+            }
             LuaJit.callInt(LuaJit.lua_setmetatable, l, -2);
             LuaJit.callVoid(LuaJit.lua_pushvalue, l, -1);
             LuaJit.callVoid(LuaJit.lua_rawseti, l, -3, id); // udw[id] = ud

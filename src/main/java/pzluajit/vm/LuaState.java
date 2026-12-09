@@ -2,6 +2,7 @@ package pzluajit.vm;
 
 import pzluajit.ffi.LuaJit;
 import se.krka.kahlua.vm.JavaFunction;
+import se.krka.kahlua.vm.KahluaTable;
 import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
 
@@ -18,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Map;
@@ -37,6 +39,8 @@ public final class LuaState implements AutoCloseable {
     private static final Map<Long, LuaState> STATES = new ConcurrentHashMap<>();
     private static final MethodHandle DISPATCH_MH;
     private static final MethodHandle GC_MH;
+    private static final MethodHandle CLASSIDX_MH;
+    private static final MethodHandle CLASSSET_MH;
 
     static {
         try {
@@ -44,6 +48,10 @@ public final class LuaState implements AutoCloseable {
             DISPATCH_MH = lookup.findStatic(LuaState.class, "upcallDispatch",
                     MethodType.methodType(int.class, MemorySegment.class));
             GC_MH = lookup.findStatic(LuaState.class, "upcallGc",
+                    MethodType.methodType(int.class, MemorySegment.class));
+            CLASSIDX_MH = lookup.findStatic(LuaState.class, "upcallClassIndex",
+                    MethodType.methodType(int.class, MemorySegment.class));
+            CLASSSET_MH = lookup.findStatic(LuaState.class, "upcallClassSet",
                     MethodType.methodType(int.class, MemorySegment.class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
@@ -67,6 +75,11 @@ public final class LuaState implements AutoCloseable {
     public int tablesetRef;
     int rebuildRef;
     int slotRef;
+
+    /** The exposer's __classmetatables table (set by Libs.install) and per-class cache. */
+    public KahluaTableImpl classCmTable;
+    int classMtGen;
+    final Map<Class<?>, Object[]> classMtCache = new ConcurrentHashMap<>();
 
     // Proxy registry. Everything under lock except proxyReleaseQueue (Cleaner thread).
     int proxyCounter;
@@ -113,6 +126,10 @@ public final class LuaState implements AutoCloseable {
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
         MemorySegment gcFn = LINKER.upcallStub(GC_MH,
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
+        MemorySegment classIdxFn = LINKER.upcallStub(CLASSIDX_MH,
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
+        MemorySegment classSetFn = LINKER.upcallStub(CLASSSET_MH,
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
         lock.lock();
         try (Arena arena = Arena.ofConfined()) {
             int base = gettop();
@@ -146,6 +163,18 @@ public final class LuaState implements AutoCloseable {
             tablesetRef = refMember(bIdx, "tableset");
             rebuildRef = refMember(bIdx, "rebuild");
             slotRef = refMember(bIdx, "slot");
+            // Attach the Java-side class-metatable dispatchers to defaultMt; the Lua
+            // __index/__newindex wrappers in bridge.lua call them through mt.classidx/mt.classset.
+            LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, mtRef);
+            LuaJit.callVoid(LuaJit.lua_pushnumber, L, (double) L.address());
+            LuaJit.callVoid(LuaJit.lua_pushcclosure, L, classIdxFn, 1);
+            try (Arena a2 = Arena.ofConfined()) {
+                LuaJit.callVoid(LuaJit.lua_setfield, L, -2, cstr(a2, "classidx".getBytes(StandardCharsets.UTF_8)));
+                LuaJit.callVoid(LuaJit.lua_pushnumber, L, (double) L.address());
+                LuaJit.callVoid(LuaJit.lua_pushcclosure, L, classSetFn, 1);
+                LuaJit.callVoid(LuaJit.lua_setfield, L, -2, cstr(a2, "classset".getBytes(StandardCharsets.UTF_8)));
+            }
+            LuaJit.lua_settop_ptr(L, -2); // pop defaultMt
             settop(base);
         } finally {
             lock.unlock();
@@ -494,6 +523,168 @@ public final class LuaState implements AutoCloseable {
             }
         }
         return 0;
+    }
+
+    private static int upcallClassIndex(MemorySegment l) {
+        LuaState s = STATES.get((long) LuaJit.callDouble(LuaJit.lua_tonumber, l, LuaJit.LUA_UPVALUEINDEX1));
+        if (s == null) {
+            return 0;
+        }
+        MemorySegment ud = LuaJit.callPtr(LuaJit.lua_touserdata, l, 1);
+        if (ud.address() == 0) {
+            Marshal.push(l, s, Boolean.FALSE);
+            Marshal.push(l, s, "attempt to index a non-userdata value");
+            return 2;
+        }
+        int id;
+        try (Arena arena = Arena.ofConfined()) {
+            id = ud.reinterpret(4, arena, null).get(ValueLayout.JAVA_INT, 0);
+        }
+        Object o = s.handles.get(id);
+        Object k = Marshal.pop(l, s, 2);
+        return s.classIndexInto(l, o, k);
+    }
+
+    private static int upcallClassSet(MemorySegment l) {
+        LuaState s = STATES.get((long) LuaJit.callDouble(LuaJit.lua_tonumber, l, LuaJit.LUA_UPVALUEINDEX1));
+        if (s == null) {
+            return 0;
+        }
+        MemorySegment ud = LuaJit.callPtr(LuaJit.lua_touserdata, l, 1);
+        if (ud.address() == 0) {
+            Marshal.push(l, s, Boolean.FALSE);
+            Marshal.push(l, s, "attempted index of non-table");
+            return 2;
+        }
+        int id;
+        try (Arena arena = Arena.ofConfined()) {
+            id = ud.reinterpret(4, arena, null).get(ValueLayout.JAVA_INT, 0);
+        }
+        Object o = s.handles.get(id);
+        Object k = Marshal.pop(l, s, 2);
+        Object v = Marshal.pop(l, s, 3);
+        return s.classSetInto(l, o, k, v);
+    }
+
+    /** Stock getClassMetatable: BFS over superclass + interfaces of the __classmetatables table. */
+    public void bumpClassMtGen() {
+        classMtGen++;
+        classMtCache.clear();
+    }
+
+    private static final ThreadLocal<Boolean> IN_CM_WALK = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    KahluaTable classMetatableFor(Object o) {
+        // rawget on the cm table pushes the Class key itself; that push must use the default mt
+        if (classCmTable == null || IN_CM_WALK.get()) {
+            return null;
+        }
+        KahluaTableImpl cm = classCmTable;
+        if (cm == null) {
+            return null;
+        }
+        Class<?> cls = o.getClass();
+        Object[] e = classMtCache.get(cls);
+        if (e != null) {
+            return (KahluaTable) e[1];
+        }
+        KahluaTable mt;
+        ArrayDeque<Class<?>> queue = new ArrayDeque<>();
+        queue.add(cls);
+        IN_CM_WALK.set(Boolean.TRUE);
+        try {
+            mt = null;
+            while (!queue.isEmpty()) {
+                Class<?> c = queue.poll();
+                mt = (KahluaTable) cm.rawget(c);
+                if (mt != null) {
+                    break;
+                }
+                Class<?> sup = c.getSuperclass();
+                if (sup != null) {
+                    queue.add(sup);
+                }
+                for (Class<?> i : c.getInterfaces()) {
+                    queue.add(i);
+                }
+            }
+        } finally {
+            IN_CM_WALK.set(Boolean.FALSE);
+        }
+        classMtCache.put(cls, new Object[]{classMtGen, mt});
+        return mt;
+    }
+
+    /** __index through class metatables. Returns [true, v] or [false, msg] on l. */
+    int classIndexInto(MemorySegment l, Object o, Object k) {
+        KahluaTable mt = o == null ? null : classMetatableFor(o);
+        if (mt == null) {
+            Marshal.push(l, this, Boolean.FALSE);
+            Marshal.push(l, this, "attempt to index a userdata value");
+            return 2;
+        }
+        Object op = mt.rawget("__index");
+        while (op instanceof KahluaTableImpl t) {
+            Object v = t.rawget(k);
+            if (v != null) {
+                Marshal.push(l, this, Boolean.TRUE);
+                Marshal.push(l, this, v);
+                return 2;
+            }
+            op = t.rawget("__index");
+        }
+        if (op instanceof JavaFunction fn) {
+            Object[] r = pcall(fn, o, k);
+            if (r[0] == Boolean.FALSE) {
+                Marshal.push(l, this, Boolean.FALSE);
+                Marshal.push(l, this, r[1] == null ? "index metamethod failed" : r[1]);
+                return 2;
+            }
+            Marshal.push(l, this, Boolean.TRUE);
+            Marshal.push(l, this, r.length > 1 ? r[1] : null);
+            return 2;
+        }
+        if (op != null) {
+            Marshal.push(l, this, Boolean.TRUE);
+            Marshal.push(l, this, op);
+            return 2;
+        }
+        Marshal.push(l, this, Boolean.TRUE);
+        Marshal.push(l, this, null);
+        return 2;
+    }
+
+    /** __newindex through class metatables. Returns [true] or [false, msg] on l. */
+    int classSetInto(MemorySegment l, Object o, Object k, Object v) {
+        KahluaTable mt = o == null ? null : classMetatableFor(o);
+        if (mt == null) {
+            Marshal.push(l, this, Boolean.FALSE);
+            Marshal.push(l, this, "attempted index of non-table");
+            return 2;
+        }
+        Object op = mt.rawget("__newindex");
+        while (op instanceof KahluaTableImpl t) {
+            Object ex = t.rawget(k);
+            if (ex != null) {
+                t.rawset(k, v);
+                Marshal.push(l, this, Boolean.TRUE);
+                return 1;
+            }
+            op = t.rawget("__newindex");
+        }
+        if (op instanceof JavaFunction fn) {
+            Object[] r = pcall(fn, o, k, v);
+            if (r[0] == Boolean.FALSE) {
+                Marshal.push(l, this, Boolean.FALSE);
+                Marshal.push(l, this, r[1] == null ? "newindex metamethod failed" : r[1]);
+                return 2;
+            }
+            Marshal.push(l, this, Boolean.TRUE);
+            return 1;
+        }
+        Marshal.push(l, this, Boolean.FALSE);
+        Marshal.push(l, this, "attempted index of non-table");
+        return 2;
     }
 
     private void takeLock() {

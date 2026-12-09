@@ -56,6 +56,7 @@ public final class Libs {
             KahluaTableImpl globals = state.globals();
             globals.wipe();
             state.bridgeCall(state.rebuildRef);
+            state.classCmTable = (KahluaTableImpl) globals.rawget("__classmetatables");
             globals.rawset("_G", globals);
             globals.rawset("_VERSION",
                     "Kahlua kahlua.major.kahlua.minor.kahlua.fix for Lua lua.version (J2SE)");
