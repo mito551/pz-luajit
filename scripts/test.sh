@@ -10,11 +10,22 @@ if [ ! -f "$LIB" ]; then
   mkdir -p "$ROOT/lib"
   curl -fL -o "$LIB" "https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/$JUNIT_VERSION/junit-platform-console-standalone-$JUNIT_VERSION.jar"
 fi
+# The game jar is signed; unsigned shadow classes (build/classes) in the same
+# packages get rejected against its signed classes. Tests use a local,
+# signature-stripped class extraction; it is refreshed when the jar changes.
+GAME_CLASSES="$ROOT/build/game-classes"
+STAMP="$GAME_CLASSES/.stamp"
+if [ ! -f "$STAMP" ] || [ "$STAMP" -ot "$PZ_GAME/projectzomboid.jar" ]; then
+  rm -rf "$GAME_CLASSES"
+  mkdir -p "$GAME_CLASSES"
+  unzip -o -q "$PZ_GAME/projectzomboid.jar" '*.class' -x 'META-INF/*' -d "$GAME_CLASSES"
+  touch "$STAMP"
+fi
 mkdir -p "$ROOT/build/test-classes"
 find "$ROOT/src/test/java" -name '*.java' > "$ROOT/build/test-sources.txt"
 javac --release 25 -cp "$LIB:$PZ_GAME/projectzomboid.jar:$ROOT/build/classes" \
   -d "$ROOT/build/test-classes" @"$ROOT/build/test-sources.txt"
 cd "$PZ_GAME"
 exec "$JAVA" --enable-native-access=ALL-UNNAMED \
-  -cp "$ROOT/build/classes:$ROOT/build/test-classes:$LIB:$PZ_GAME/projectzomboid.jar" \
+  -cp "$ROOT/build/classes:$ROOT/build/test-classes:$LIB:$GAME_CLASSES" \
   org.junit.platform.console.ConsoleLauncher execute --scan-classpath "$ROOT/build/test-classes" "$@"
