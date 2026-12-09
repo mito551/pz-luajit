@@ -25,6 +25,14 @@ public final class Libs {
     }
 
     public static void install(LuaState state, J2SEPlatform platform) {
+        // Stock libs carry static caches (UserdataArray metatable); two envs building
+        // at once (agent verifier thread vs game init) would cross states without this.
+        synchronized (Libs.class) {
+            installInner(state, platform);
+        }
+    }
+
+    private static void installInner(LuaState state, J2SEPlatform platform) {
         state.lock.lock();
         try {
             KahluaTableImpl scratch = state.newTable();

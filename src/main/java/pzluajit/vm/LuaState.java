@@ -87,11 +87,13 @@ public final class LuaState implements AutoCloseable {
     final ArrayList<WeakReference<Object>> proxyById = new ArrayList<>();
     final Queue<int[]> proxyReleaseQueue = new ConcurrentLinkedQueue<>();
 
-    private static volatile LuaState CURRENT;
+    // Thread-local: the verifier thread creates its own environment concurrently with
+    // test/game init; a shared CURRENT would hand one thread's table to another state.
+    private static final ThreadLocal<LuaState> CURRENT = ThreadLocal.withInitial(() -> null);
 
     /** The state of the most recent create(); stock load tag-2 nesting uses it. */
     public static LuaState current() {
-        return CURRENT;
+        return CURRENT.get();
     }
 
     public static LuaState create() {
@@ -103,7 +105,7 @@ public final class LuaState implements AutoCloseable {
         LuaJit.callVoid(LuaJit.luaL_openlibs, s.L);
         STATES.put(s.L.address(), s);
         s.installBridge();
-        CURRENT = s;
+        CURRENT.set(s);
         return s;
     }
 
