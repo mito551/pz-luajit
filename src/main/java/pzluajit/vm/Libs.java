@@ -60,6 +60,7 @@ public final class Libs {
             slot.rawset("string", scratch.rawget("string"));
             slot.rawset("table", scratch.rawget("table"));
             slot.rawset("tostring", scratch.rawget("tostring"));
+        slot.rawset("fznext", state.registryFunction(state.fznextRef));
 
             KahluaTableImpl globals = state.globals();
             globals.wipe();
