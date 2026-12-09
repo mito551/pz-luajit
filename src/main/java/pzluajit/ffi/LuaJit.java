@@ -91,6 +91,35 @@ public final class LuaJit {
     public static final MethodHandle luaL_unref = down("luaL_unref",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
 
+    public static final MethodHandle lua_createtable = down("lua_createtable",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    public static final MethodHandle lua_next = down("lua_next",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    public static final MethodHandle lua_atpanic = down("lua_atpanic",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+
+    // Thin static wrappers, so call sites read like C and use a plain long for L.
+
+    public static int lua_gettop_ptr(MemorySegment l) { return callInt(lua_gettop, l); }
+    public static void lua_settop_ptr(MemorySegment l, int n) { callVoid(lua_settop, l, n); }
+    public static void lua_pop(MemorySegment l, int n) { callVoid(lua_settop, l, -n - 1); }
+    public static int lua_type_ptr(MemorySegment l, int idx) { return callInt(lua_type, l, idx); }
+    public static double lua_tonumber_ptr(MemorySegment l, int idx) { return callDouble(lua_tonumber, l, idx); }
+    public static int lua_toboolean_ptr(MemorySegment l, int idx) { return callInt(lua_toboolean, l, idx); }
+    public static void lua_pushnil_ptr(MemorySegment l) { callVoid(lua_pushnil, l); }
+    public static void lua_pushnumber_ptr(MemorySegment l, double v) { callVoid(lua_pushnumber, l, v); }
+    public static void lua_pushvalue_ptr(MemorySegment l, int idx) { callVoid(lua_pushvalue, l, idx); }
+    public static void lua_rawget_ptr(MemorySegment l, int idx) { callVoid(lua_rawget, l, idx); }
+    public static void lua_rawgeti_ptr(MemorySegment l, int idx, int n) { callVoid(lua_rawgeti, l, idx, n); }
+    public static void lua_rawset_ptr(MemorySegment l, int idx) { callVoid(lua_rawset, l, idx); }
+    public static int lua_pcall_ptr(MemorySegment l, int nargs, int nresults, int errfunc) {
+        return callInt(lua_pcall, l, nargs, nresults, errfunc);
+    }
+    public static int luaL_ref_ptr(MemorySegment l, int t) { return callInt(luaL_ref, l, t); }
+    public static void luaL_unref_ptr(MemorySegment l, int t, int ref) { callVoid(luaL_unref, l, t, ref); }
+    public static void lua_createtable_ptr(MemorySegment l, int narr, int nrec) { callVoid(lua_createtable, l, narr, nrec); }
+    public static int lua_next_ptr(MemorySegment l, int idx) { return callInt(lua_next, l, idx); }
+
     private static MethodHandle down(String name, FunctionDescriptor descriptor) {
         MemorySegment symbol = LIB.find(name)
                 .orElseThrow(() -> new NoSuchMethodError("pz-luajit: missing symbol " + name));

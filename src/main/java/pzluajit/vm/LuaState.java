@@ -12,15 +12,21 @@ import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantLock;
+
+import se.krka.kahlua.j2se.KahluaTableImpl;
 
 /** Owner of one native lua_State. Every entry takes {@link #lock}; one thread at a time. */
 public final class LuaState implements AutoCloseable {
@@ -54,6 +60,21 @@ public final class LuaState implements AutoCloseable {
     int jfidsRef;
     int udwRef;
     int mtRef;
+    int fwdRef;
+    int protofnRef;
+
+    // Proxy registry. Everything under lock except proxyReleaseQueue (Cleaner thread).
+    int proxyCounter;
+    final ArrayList<Integer> proxyFreeIds = new ArrayList<>();
+    final ArrayList<WeakReference<Object>> proxyById = new ArrayList<>();
+    final Queue<int[]> proxyReleaseQueue = new ConcurrentLinkedQueue<>();
+
+    private static volatile LuaState CURRENT;
+
+    /** The state of the most recent create(); stock load tag-2 nesting uses it. */
+    public static LuaState current() {
+        return CURRENT;
+    }
 
     public static LuaState create() {
         LuaState s = new LuaState();
@@ -64,6 +85,7 @@ public final class LuaState implements AutoCloseable {
         LuaJit.callVoid(LuaJit.luaL_openlibs, s.L);
         STATES.put(s.L.address(), s);
         s.installBridge();
+        CURRENT = s;
         return s;
     }
 
@@ -113,6 +135,8 @@ public final class LuaState implements AutoCloseable {
             jfidsRef = refMember(bIdx, "jfids");
             udwRef = refMember(bIdx, "udw");
             mtRef = refMember(bIdx, "defaultMt");
+            fwdRef = refMember(bIdx, "fwd");
+            protofnRef = refMember(bIdx, "protofn");
             settop(base);
         } finally {
             lock.unlock();
@@ -141,6 +165,63 @@ public final class LuaState implements AutoCloseable {
 
     public Handles handles() {
         return handles;
+    }
+
+    /** New empty Lua table wrapped as its proxy. */
+    public KahluaTableImpl newTable() {
+        checkOpen();
+        lock.lock();
+        try {
+            LuaJit.callVoid(LuaJit.lua_createtable, L, 0, 0);
+            KahluaTableImpl t = (KahluaTableImpl) Proxies.wrapAt(L, this, -1);
+            settop(gettop() - 1);
+            return t;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** The state's global table wrapped as its proxy. */
+    public KahluaTableImpl globals() {
+        checkOpen();
+        lock.lock();
+        try {
+            LuaJit.callVoid(LuaJit.lua_pushvalue, L, LuaJit.LUA_GLOBALSINDEX);
+            KahluaTableImpl t = (KahluaTableImpl) Proxies.wrapAt(L, this, -1);
+            settop(gettop() - 1);
+            return t;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Pushes a new empty Lua table. Caller holds the lock. */
+    public void luaNewTable() {
+        LuaJit.callVoid(LuaJit.lua_createtable, L, 0, 0);
+    }
+
+    // Proxy id management; callers hold the lock.
+    public int proxyNewId() {
+        if (!proxyFreeIds.isEmpty()) {
+            return proxyFreeIds.remove(proxyFreeIds.size() - 1);
+        }
+        return proxyCounter++;
+    }
+
+    public WeakReference<Object> proxyByIdGet(int id) {
+        padProxyList(id);
+        return proxyById.get(id);
+    }
+
+    public void proxyByIdSet(int id, WeakReference<Object> wr) {
+        padProxyList(id);
+        proxyById.set(id, wr);
+    }
+
+    private void padProxyList(int id) {
+        while (proxyById.size() <= id) {
+            proxyById.add(null);
+        }
     }
 
     /** Protected call returning Kahlua's shape: {true, results...} or {false, message, luaTrace, cause}. */
@@ -254,13 +335,20 @@ public final class LuaState implements AutoCloseable {
         }
     }
 
-    /** Releases every handle whose userdata ran __gc since the last drain; returns how many were queued. */
+    /** Releases every handle whose userdata ran __gc and every dead proxy since the last drain. */
     public int drainReleases() {
         checkOpen();
         takeLock();
         lock.lock();
         try {
-            return handles.releasePending();
+            int n = handles.releasePending();
+            int[] entry;
+            while ((entry = proxyReleaseQueue.poll()) != null) {
+                LuaJit.callVoid(LuaJit.luaL_unref, L, LuaJit.LUA_REGISTRYINDEX, entry[0]);
+                proxyFreeIds.add(entry[1]);
+                n++;
+            }
+            return n;
         } finally {
             lock.unlock();
         }

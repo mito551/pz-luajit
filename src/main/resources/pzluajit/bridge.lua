@@ -25,10 +25,20 @@ end
 -- id -> userdata, weak values: the userdata itself is not kept alive by us.
 local udw = setmetatable({}, {__mode = "v"})
 
+-- Lua object -> proxy id, weak keys so dead Lua objects drop their id.
+local fwd = setmetatable({}, {__mode = "k"})
+
+local function protofn(f)
+	local i = debug.getinfo(f, "Su")
+	return i.source, i.linedefined, i.nparams
+end
+
 return {
 	wrap = wrap,
 	wf = wf,
 	jfids = jfids,
 	udw = udw,
 	defaultMt = {__gc = gcfn},
+	fwd = fwd,
+	protofn = protofn,
 }
