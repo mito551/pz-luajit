@@ -25,7 +25,19 @@ mkdir -p "$ROOT/build/test-classes"
 find "$ROOT/src/test/java" -name '*.java' > "$ROOT/build/test-sources.txt"
 javac --release 25 -cp "$ROOT/build/classes:$LIB:$PZ_GAME/projectzomboid.jar" \
   -d "$ROOT/build/test-classes" @"$ROOT/build/test-sources.txt"
+
+MAIN_CP="$ROOT/build/classes"
+JVM_ARGS=()
+# AGENT=1 runs the whole suite through the delivery agent: shadows come from the
+# agent jar's shadow/ store via the transformer, build/classes keeps only pzluajit.
+if [ "${AGENT:-}" = "1" ]; then
+  rm -rf "$ROOT/build/agent-classes"
+  cp -r "$ROOT/build/classes" "$ROOT/build/agent-classes"
+  rm -rf "$ROOT/build/agent-classes/se"
+  MAIN_CP="$ROOT/build/agent-classes"
+  JVM_ARGS=(-javaagent:"$ROOT/build/pz-luajit.jar")
+fi
 cd "$PZ_GAME"
-exec "$JAVA" --enable-native-access=ALL-UNNAMED \
-  -cp "$ROOT/build/classes:$ROOT/build/test-classes:$LIB:$GAME_CLASSES" \
+exec "$JAVA" --enable-native-access=ALL-UNNAMED "${JVM_ARGS[@]}" \
+  -cp "$MAIN_CP:$ROOT/build/test-classes:$LIB:$GAME_CLASSES" \
   org.junit.platform.console.ConsoleLauncher execute --scan-classpath "$ROOT/build/test-classes" "$@"

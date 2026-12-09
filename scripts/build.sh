@@ -14,3 +14,35 @@ for target in linux windows; do
   mkdir -p "$ROOT/build/classes/native/$target-x86_64"
   cp "$ROOT/native/$target-x86_64/"* "$ROOT/build/classes/native/$target-x86_64/"
 done
+
+# Task 8: the agent jar. Shadow classes are stored under shadow/<internal>.class so no
+# class loader can pick them up by accident; /shadow.idx records each stock hash.
+STAGE="$ROOT/build/jarstage"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/shadow"
+cp -r "$ROOT/build/classes/pzluajit" "$STAGE/pzluajit"
+cp -r "$ROOT/build/classes/native" "$STAGE/native"
+SHADOWS=(
+  "se/krka/kahlua/vm/KahluaThread"
+  "se/krka/kahlua/vm/Coroutine"
+  "se/krka/kahlua/vm/LuaCallFrame"
+  "se/krka/kahlua/vm/LuaClosure"
+  "se/krka/kahlua/vm/Prototype"
+  "se/krka/kahlua/j2se/KahluaTableImpl"
+  "se/krka/kahlua/j2se/J2SEPlatform"
+  "se/krka/kahlua/luaj/compiler/LuaCompiler"
+  "se/krka/kahlua/vm/KahluaThread\$Entry"
+)
+: > "$STAGE/shadow.idx"
+for n in "${SHADOWS[@]}"; do
+  mkdir -p "$STAGE/shadow/$(dirname "$n")"
+  cp "$ROOT/build/classes/$n.class" "$STAGE/shadow/$n.class"
+  h=$(unzip -p "$PZ_GAME/projectzomboid.jar" "$n.class" | sha256sum | cut -d' ' -f1)
+  echo "$n $h" >> "$STAGE/shadow.idx"
+done
+cat > "$STAGE/manifest.txt" << 'EOF'
+Premain-Class: pzluajit.PreMain
+Can-Redefine-Classes: true
+Can-Retransform-Classes: true
+EOF
+jar cfm "$ROOT/build/pz-luajit.jar" "$STAGE/manifest.txt" -C "$STAGE" .

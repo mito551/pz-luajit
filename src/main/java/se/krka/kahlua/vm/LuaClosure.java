@@ -2,6 +2,7 @@ package se.krka.kahlua.vm;
 
 /** Proxy for a Lua function living in the native LuaJIT state. */
 public final class LuaClosure {
+    public static final String PZLUAJIT = "1";
     public final pzluajit.vm.LuaState state;
     /** registry reference of the Lua function; invalid once the proxy is released. */
     public final int ref;
