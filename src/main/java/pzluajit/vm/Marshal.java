@@ -1,7 +1,11 @@
 package pzluajit.vm;
 
 import pzluajit.ffi.LuaJit;
+import se.krka.kahlua.j2se.KahluaTableImpl;
+import se.krka.kahlua.vm.Coroutine;
 import se.krka.kahlua.vm.JavaFunction;
+import se.krka.kahlua.vm.KahluaTable;
+import se.krka.kahlua.vm.LuaClosure;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
@@ -24,6 +28,14 @@ public final class Marshal {
             pushString(l, str);
         } else if (v instanceof JavaFunction fn) {
             pushJavaFunction(l, s, fn);
+        } else if (v instanceof KahluaTableImpl t) {
+            pushProxy(l, s, t.state, t.ref);
+        } else if (v instanceof LuaClosure c) {
+            pushProxy(l, s, c.state, c.ref);
+        } else if (v instanceof Coroutine co) {
+            pushProxy(l, s, co.state, co.ref);
+        } else if (v instanceof KahluaTable) {
+            throw new UnsupportedOperationException("pz-luajit: foreign KahluaTable " + v.getClass().getName());
         } else {
             pushUserdata(l, s, v);
         }
@@ -43,7 +55,10 @@ public final class Marshal {
         }
         if (t == LuaJit.LUA_TSTRING) {
             try (Arena arena = Arena.ofConfined()) {
-                byte[] bytes = s.tolstringBytes(arena, idx);
+                byte[] bytes = tolstringBytes(l.address(), arena, idx);
+                if (bytes == null) {
+                    throw new IllegalStateException("pz-luajit: expected a string");
+                }
                 return new String(bytes, StandardCharsets.UTF_8);
             }
         }
@@ -56,8 +71,15 @@ public final class Marshal {
             }
             return o;
         }
+        if (t == LuaJit.LUA_TTABLE || t == LuaJit.LUA_TTHREAD) {
+            return Proxies.wrapAt(l, s, idx);
+        }
         if (t == LuaJit.LUA_TFUNCTION) {
-            return popJavaFunction(l, s, idx);
+            Object fn = popJavaFunctionOrNull(l, s, idx);
+            if (fn != null) {
+                return fn;
+            }
+            return Proxies.wrapAt(l, s, idx);
         }
         throw new UnsupportedOperationException("pz-luajit: cannot unmarshal Lua type " + t);
     }
@@ -68,6 +90,13 @@ public final class Marshal {
             LuaJit.callVoid(LuaJit.lua_pushlstring, l,
                     arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), (long) bytes.length);
         }
+    }
+
+    private static void pushProxy(MemorySegment l, LuaState s, LuaState proxyState, int ref) {
+        if (proxyState != s) {
+            throw new IllegalStateException("pz-luajit: value belongs to another Lua state");
+        }
+        LuaJit.callVoid(LuaJit.lua_rawgeti, l, LuaJit.LUA_REGISTRYINDEX, ref);
     }
 
     private static void pushJavaFunction(MemorySegment l, LuaState s, JavaFunction fn) {
@@ -84,8 +113,8 @@ public final class Marshal {
                 throw new IllegalStateException("pz-luajit: bridge wrap call failed");
             }
         }
-        // [wf, f] -> [f]
-        LuaJit.callVoid(LuaJit.lua_replace, l, 1);
+        // [.., wf, f] -> [.., f]  (caller frames below stay intact)
+        LuaJit.callVoid(LuaJit.lua_replace, l, -2);
     }
 
     private static void pushUserdata(MemorySegment l, LuaState s, Object v) {
@@ -103,8 +132,8 @@ public final class Marshal {
             LuaJit.callVoid(LuaJit.lua_pushvalue, l, -1);
             LuaJit.callVoid(LuaJit.lua_rawseti, l, -3, id); // udw[id] = ud
         }
-        // [udw, ud] -> [ud]
-        LuaJit.callVoid(LuaJit.lua_replace, l, 1);
+        // [.., udw, ud] -> [.., ud]  (caller frames below stay intact)
+        LuaJit.callVoid(LuaJit.lua_replace, l, -2);
     }
 
     private static int readId(MemorySegment ud) {
@@ -113,14 +142,15 @@ public final class Marshal {
         }
     }
 
-    private static Object popJavaFunction(MemorySegment l, LuaState s, int idx) {
+    /** null if the function is not a JavaFunction wrapper (caller falls back to a proxy). */
+    private static Object popJavaFunctionOrNull(MemorySegment l, LuaState s, int idx) {
         int base = LuaJit.callInt(LuaJit.lua_gettop, l);
         try {
             LuaJit.callVoid(LuaJit.lua_rawgeti, l, LuaJit.LUA_REGISTRYINDEX, s.jfidsRef);
             LuaJit.callVoid(LuaJit.lua_pushvalue, l, idx);
             LuaJit.callVoid(LuaJit.lua_rawget, l, -2); // jfids[f] = id
             if (LuaJit.callInt(LuaJit.lua_type, l, -1) != LuaJit.LUA_TNUMBER) {
-                throw new UnsupportedOperationException("pz-luajit: cannot unmarshal Lua function (not a JavaFunction wrapper)");
+                return null;
             }
             int id = (int) LuaJit.callDouble(LuaJit.lua_tonumber, l, -1);
             Object fn = s.handles().get(id);
@@ -129,7 +159,18 @@ public final class Marshal {
             }
             return fn;
         } finally {
-            s.settop(base);
+            LuaJit.lua_settop_ptr(l, base);
         }
+    }
+
+    /** lua_tolstring on an arbitrary stack; converts numbers in place. */
+    private static byte[] tolstringBytes(long l, Arena arena, int idx) {
+        MemorySegment sizePtr = arena.allocate(ValueLayout.JAVA_LONG);
+        MemorySegment p = LuaJit.callPtr(LuaJit.lua_tolstring, MemorySegment.ofAddress(l), idx, sizePtr);
+        if (p.address() == 0) {
+            return null;
+        }
+        long size = sizePtr.get(ValueLayout.JAVA_LONG, 0);
+        return p.reinterpret(size, arena, null).toArray(ValueLayout.JAVA_BYTE);
     }
 }

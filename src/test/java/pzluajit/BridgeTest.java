@@ -2,6 +2,7 @@ package pzluajit;
 
 import org.junit.jupiter.api.Test;
 import pzluajit.vm.LuaState;
+import se.krka.kahlua.j2se.KahluaTableImpl;
 import se.krka.kahlua.vm.JavaFunction;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -111,5 +112,30 @@ class BridgeTest {
         });
         Object[] r = s.doString("d.lua", "return javaStep(150)".getBytes());
         assertArrayEquals(new Object[]{0.0}, r);
+    }
+
+    static class Holder { Object t; }
+
+    @Test
+    void crossHeapCycleIsCounted() throws Exception {
+        Holder h = new Holder();
+        KahluaTableImpl t = s.newTable();
+        h.t = t;
+        s.setGlobal("o", h);
+        s.setGlobal("t", t);
+        s.doString("cycle.lua", "t.self = o".getBytes("UTF-8"));
+        s.setGlobal("o", null);
+        s.setGlobal("t", null);
+        h = null;
+        t = null;
+        int size = -1;
+        for (int i = 0; i < 3; i++) {
+            System.gc();
+            s.doString("cycle.lua", "collectgarbage()".getBytes("UTF-8"));
+            s.drainReleases();
+            size = s.handles().size();
+        }
+        System.out.println("[crossHeapCycle] handles after collect=" + size);
+        assertTrue(size >= 1, "cross-heap cycle leak expected, Handles.size()=" + size);
     }
 }
