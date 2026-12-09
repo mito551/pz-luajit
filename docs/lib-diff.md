@@ -126,6 +126,7 @@ JavaFunction from the scratch registration, `special`/`raises` as noted.
 | D7 | error message/trace text | Kahlua format incl. Java class names | LuaJIT format | message stays LuaJIT; Kahlua line-format trace in Task 9 |
 | D8 | `bytecodeloader` / bytecode chunks | loads Kahlua bytecode | raises | raises "bytecode not supported" (pinned by `LibTest.bytecodeRejected`) |
 | D11 | `tonumber("0x10")` | nil | 16 | LuaJIT 5.2 hex literals on (no LUAJIT_ENABLE_LUA52COMPAT toggle for tonumber) — pinned by `d11_tonumber_hex` |
+| D12 | call-stack depth with tail calls | tail-called frame stays visible | LuaJIT eliminates tail-called frames | operators, not replicable — stacks are shallower; found in Task 9 (`getCallframeTop`) |
 
 ## Investigated, NOT divergent
 
