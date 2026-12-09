@@ -35,7 +35,7 @@ public final class Marshal {
         } else if (v instanceof Coroutine co) {
             pushProxy(l, s, co.state, co.ref);
         } else if (v instanceof KahluaTable) {
-            throw new UnsupportedOperationException("pz-luajit: foreign KahluaTable " + v.getClass().getName());
+            pushForeign(l, s, v);
         } else {
             pushUserdata(l, s, v);
         }
@@ -76,7 +76,14 @@ public final class Marshal {
             }
             return o;
         }
-        if (t == LuaJit.LUA_TTABLE || t == LuaJit.LUA_TTHREAD) {
+        if (t == LuaJit.LUA_TTABLE) {
+            Object foreign = foreignMarker(l, s, idx);
+            if (foreign != null) {
+                return foreign;
+            }
+            return Proxies.wrapAt(l, s, idx);
+        }
+        if (t == LuaJit.LUA_TTHREAD) {
             return Proxies.wrapAt(l, s, idx);
         }
         if (t == LuaJit.LUA_TFUNCTION) {
@@ -97,6 +104,51 @@ public final class Marshal {
         }
     }
 
+    /** Pushes a Java KahluaTable that is not ours as a front table backed by dispatch (Task 11). */
+    private static void pushForeign(MemorySegment l, LuaState s, Object v) {
+        int id = s.handles().put(v);
+        LuaJit.callVoid(LuaJit.lua_rawgeti, l, LuaJit.LUA_REGISTRYINDEX, s.fztdRef);
+        LuaJit.callVoid(LuaJit.lua_rawgeti, l, -1, id);
+        if (LuaJit.callInt(LuaJit.lua_type, l, -1) == LuaJit.LUA_TTABLE) {
+            LuaJit.callVoid(LuaJit.lua_replace, l, -2);
+            return;
+        }
+        LuaJit.callVoid(LuaJit.lua_settop, l, -2); // pop the nil
+        LuaJit.callVoid(LuaJit.lua_rawgeti, l, LuaJit.LUA_REGISTRYINDEX, s.fznewRef);
+        LuaJit.callVoid(LuaJit.lua_pushnumber, l, (double) id);
+        int status = LuaJit.callInt(LuaJit.lua_pcall, l, 1, 1, 0);
+        if (status != LuaJit.LUA_OK) {
+            LuaJit.callVoid(LuaJit.lua_settop, l, -2);
+            throw new IllegalStateException("pz-luajit: fznew failed");
+        }
+        LuaJit.callVoid(LuaJit.lua_replace, l, -2); // drop the ftd table
+    }
+
+    /** Returns the original Java object if the table at idx is a front table, else null. */
+    private static Object foreignMarker(MemorySegment l, LuaState s, int idx) {
+        if (LuaJit.callInt(LuaJit.lua_getmetatable, l, idx) == 0) {
+            return null;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            byte[] name = "__pzforeign".getBytes(StandardCharsets.UTF_8);
+            MemorySegment p = arena.allocate(name.length + 1, 1);
+            for (int i = 0; i < name.length; i++) {
+                p.set(ValueLayout.JAVA_BYTE, i, name[i]);
+            }
+            p.set(ValueLayout.JAVA_BYTE, name.length, (byte) 0);
+            LuaJit.callVoid(LuaJit.lua_pushlstring, l, p, name.length);
+            LuaJit.callVoid(LuaJit.lua_rawget, l, -2);
+            int t = LuaJit.callInt(LuaJit.lua_type, l, -1);
+            Object result = null;
+            if (t == LuaJit.LUA_TNUMBER) {
+                int id = (int) LuaJit.callDouble(LuaJit.lua_tonumber, l, -1);
+                result = s.handles().get(id);
+            }
+            LuaJit.callVoid(LuaJit.lua_settop, l, -3);
+            return result;
+        }
+    }
+
     private static void pushProxy(MemorySegment l, LuaState s, LuaState proxyState, int ref) {
         if (proxyState != s) {
             throw new IllegalStateException("pz-luajit: value belongs to another Lua state");
@@ -104,7 +156,7 @@ public final class Marshal {
         LuaJit.callVoid(LuaJit.lua_rawgeti, l, LuaJit.LUA_REGISTRYINDEX, ref);
     }
 
-    private static void pushJavaFunction(MemorySegment l, LuaState s, JavaFunction fn) {
+    static void pushJavaFunction(MemorySegment l, LuaState s, JavaFunction fn) {
         int id = s.handles().put(fn);
         LuaJit.callVoid(LuaJit.lua_rawgeti, l, LuaJit.LUA_REGISTRYINDEX, s.wfRef);
         LuaJit.callVoid(LuaJit.lua_rawgeti, l, -1, id);
@@ -155,9 +207,11 @@ public final class Marshal {
     /** null if the function is not a JavaFunction wrapper (caller falls back to a proxy). */
     private static Object popJavaFunctionOrNull(MemorySegment l, LuaState s, int idx) {
         int base = LuaJit.callInt(LuaJit.lua_gettop, l);
+        // resolve negative indices before the rawgeti push shifts the top
+        int abs = idx < 0 ? base + 1 + idx : idx;
         try {
             LuaJit.callVoid(LuaJit.lua_rawgeti, l, LuaJit.LUA_REGISTRYINDEX, s.jfidsRef);
-            LuaJit.callVoid(LuaJit.lua_pushvalue, l, idx);
+            LuaJit.callVoid(LuaJit.lua_pushvalue, l, abs);
             LuaJit.callVoid(LuaJit.lua_rawget, l, -2); // jfids[f] = id
             if (LuaJit.callInt(LuaJit.lua_type, l, -1) != LuaJit.LUA_TNUMBER) {
                 return null;

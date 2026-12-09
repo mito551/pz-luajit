@@ -3,6 +3,7 @@ package pzluajit.vm;
 import pzluajit.ffi.LuaJit;
 import se.krka.kahlua.vm.JavaFunction;
 import se.krka.kahlua.vm.KahluaTable;
+import se.krka.kahlua.vm.KahluaTableIterator;
 import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
 
@@ -41,6 +42,8 @@ public final class LuaState implements AutoCloseable {
     private static final MethodHandle GC_MH;
     private static final MethodHandle CLASSIDX_MH;
     private static final MethodHandle CLASSSET_MH;
+    private static final MethodHandle FZIDX_MH;
+    private static final MethodHandle FZSET_MH;
 
     static {
         try {
@@ -52,6 +55,10 @@ public final class LuaState implements AutoCloseable {
             CLASSIDX_MH = lookup.findStatic(LuaState.class, "upcallClassIndex",
                     MethodType.methodType(int.class, MemorySegment.class));
             CLASSSET_MH = lookup.findStatic(LuaState.class, "upcallClassSet",
+                    MethodType.methodType(int.class, MemorySegment.class));
+            FZIDX_MH = lookup.findStatic(LuaState.class, "upcallFzIdx",
+                    MethodType.methodType(int.class, MemorySegment.class));
+            FZSET_MH = lookup.findStatic(LuaState.class, "upcallFzSet",
                     MethodType.methodType(int.class, MemorySegment.class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
@@ -80,6 +87,10 @@ public final class LuaState implements AutoCloseable {
     public int errcapRef;
     public int snapshotRef;
     public int tostrRef;
+    public int fztdRef;
+    public int fzRef;
+    public int fznewRef;
+    public int fznextRef;
 
     /** errcap frames of the most recent pcall failure (innermost first, index 1). */
     public KahluaTableImpl lastTraceFrames;
@@ -143,6 +154,10 @@ public final class LuaState implements AutoCloseable {
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
         MemorySegment classSetFn = LINKER.upcallStub(CLASSSET_MH,
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
+        MemorySegment fzIdxFn = LINKER.upcallStub(FZIDX_MH,
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
+        MemorySegment fzSetFn = LINKER.upcallStub(FZSET_MH,
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
         lock.lock();
         try (Arena arena = Arena.ofConfined()) {
             int base = gettop();
@@ -179,6 +194,9 @@ public final class LuaState implements AutoCloseable {
             errcapRef = refMember(bIdx, "errcap");
             snapshotRef = refMember(bIdx, "snapshot");
             tostrRef = refMember(bIdx, "tostr");
+            fztdRef = refMember(bIdx, "ftd");
+            fzRef = refMember(bIdx, "fz");
+            fznewRef = refMember(bIdx, "fznew");
             // Attach the Java-side class-metatable dispatchers to defaultMt; the Lua
             // __index/__newindex wrappers in bridge.lua call them through mt.classidx/mt.classset.
             LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, mtRef);
@@ -190,7 +208,31 @@ public final class LuaState implements AutoCloseable {
                 LuaJit.callVoid(LuaJit.lua_pushcclosure, L, classSetFn, 1);
                 LuaJit.callVoid(LuaJit.lua_setfield, L, -2, cstr(a2, "classset".getBytes(StandardCharsets.UTF_8)));
             }
-            LuaJit.lua_settop_ptr(L, -2); // pop defaultMt
+            // Attach the foreign-table dispatchers to the bridge's fz template.
+            LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, fzRef);
+            LuaJit.callVoid(LuaJit.lua_pushnumber, L, (double) L.address());
+            LuaJit.callVoid(LuaJit.lua_pushcclosure, L, fzIdxFn, 1);
+            try (Arena a3 = Arena.ofConfined()) {
+                LuaJit.callVoid(LuaJit.lua_setfield, L, -2, cstr(a3, "fzidx".getBytes(StandardCharsets.UTF_8)));
+                LuaJit.callVoid(LuaJit.lua_pushnumber, L, (double) L.address());
+                LuaJit.callVoid(LuaJit.lua_pushcclosure, L, fzSetFn, 1);
+                LuaJit.callVoid(LuaJit.lua_setfield, L, -2, cstr(a3, "fzset".getBytes(StandardCharsets.UTF_8)));
+            }
+            LuaJit.lua_settop_ptr(L, -2); // pop fz template
+            // fznext: snapshots a foreign table's iterator keys into a Lua table for pairs().
+            JavaFunction fznext = (frame, nargs) -> {
+                Object t = frame.get(0);
+                KahluaTableIterator it = ((KahluaTable) t).iterator();
+                LuaJit.callVoid(LuaJit.lua_createtable, L, 0, 0);
+                int i = 0;
+                while (it != null && it.advance()) {
+                    Marshal.push(L, this, it.getKey());
+                    LuaJit.callVoid(LuaJit.lua_rawseti, L, -2, ++i);
+                }
+                return 1;
+            };
+            Marshal.pushJavaFunction(L, this, fznext);
+            fznextRef = refTop();
             settop(base);
         } finally {
             lock.unlock();
@@ -750,6 +792,90 @@ public final class LuaState implements AutoCloseable {
         Object k = Marshal.pop(l, s, 2);
         Object v = Marshal.pop(l, s, 3);
         return s.classSetInto(l, o, k, v);
+    }
+
+
+    /** Foreign-table dispatcher: reads through the wrapped KahluaTable's rawget/rawset. */
+    private static int frontTableMarker(MemorySegment l, LuaState s, int keep) {
+        if (LuaJit.callInt(LuaJit.lua_getmetatable, l, 1) == 0) {
+            return -1;
+        }
+        int id = -1;
+        try (Arena arena = Arena.ofConfined()) {
+            Marshal.push(l, s, "__pzforeign");
+            LuaJit.callVoid(LuaJit.lua_rawget, l, -2);
+            if (LuaJit.callInt(LuaJit.lua_type, l, -1) == LuaJit.LUA_TNUMBER) {
+                id = (int) LuaJit.callDouble(LuaJit.lua_tonumber, l, -1);
+            }
+        }
+        LuaJit.callVoid(LuaJit.lua_settop, l, keep); // drop metatable + marker, keep the arguments
+        return id;
+    }
+
+    private static int upcallFzIdx(MemorySegment l) {
+        LuaState s = STATES.get((long) LuaJit.callDouble(LuaJit.lua_tonumber, l, LuaJit.LUA_UPVALUEINDEX1));
+        if (s == null) {
+            return 0;
+        }
+        int id = frontTableMarker(l, s, 2);
+        if (id < 0) {
+            Marshal.push(l, s, Boolean.FALSE);
+            Marshal.push(l, s, "pz-luajit: foreign table marker missing");
+            return 2;
+        }
+        Object o = s.handles.get(id);
+        Object k = Marshal.pop(l, s, 2);
+        try {
+            Object v = ((KahluaTable) o).rawget(k);
+            Marshal.push(l, s, Boolean.TRUE);
+            Marshal.push(l, s, v);
+            return 2;
+        } catch (Throwable t) {
+            Marshal.push(l, s, Boolean.FALSE);
+            Marshal.push(l, s, String.valueOf(t));
+            return 2;
+        }
+    }
+
+    private static int upcallFzSet(MemorySegment l) {
+        LuaState s = STATES.get((long) LuaJit.callDouble(LuaJit.lua_tonumber, l, LuaJit.LUA_UPVALUEINDEX1));
+        if (s == null) {
+            return 0;
+        }
+        int id = frontTableMarker(l, s, 3);
+        if (id < 0) {
+            Marshal.push(l, s, Boolean.FALSE);
+            Marshal.push(l, s, "pz-luajit: foreign table marker missing");
+            return 2;
+        }
+        Object o = s.handles.get(id);
+        Object k = Marshal.pop(l, s, 2);
+        Object v = Marshal.pop(l, s, 3);
+        try {
+            ((KahluaTable) o).rawset(k, v);
+            Marshal.push(l, s, Boolean.TRUE);
+            return 1;
+        } catch (Throwable t) {
+            Marshal.push(l, s, Boolean.FALSE);
+            Marshal.push(l, s, String.valueOf(t));
+            return 2;
+        }
+    }
+
+    /** Fetches the value stored at a registry ref (a Lua function proxy, for the bridge slot table). */
+    public Object registryFunction(int ref) {
+        checkOpen();
+        takeLock();
+        lock.lock();
+        try {
+            int base = gettop();
+            LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, ref);
+            Object fn = Marshal.pop(L, this, -1);
+            settop(base);
+            return fn;
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** Stock getClassMetatable: BFS over superclass + interfaces of the __classmetatables table. */

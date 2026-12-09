@@ -147,3 +147,5 @@ JavaFunction from the scratch registration, `special`/`raises` as noted.
 - DiffTest: oracle chunks hitting the unit-test loader-island rig (LinkageError
   "loader constraint violation" on coroutine metamethods) are treated as oracle-unavailable;
   only the mine side is asserted. Single-loader real game unaffected.
+
+| D13 | `#` on a foreign `KahluaTable` (PZNetKahluaTableImpl etc.) reaching Lua | `KahluaUtil.len` binary search over rawget can be nonzero | front table is empty → `0` | not changed (documented in Task 11) |

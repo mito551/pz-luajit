@@ -121,6 +121,29 @@ end
 
 local function tostr(v) return nat.tostring(v) end
 
+-- Foreign KahluaTable front tables (Task 11): a real Lua table per Java object,
+-- reading/writing through the object's rawget/rawset via the fzidx/fzset C closures.
+local ftd = setmetatable({}, { __mode = "v" })
+local fz = {}
+local function fznew(id)
+	local t = {}
+	local mt = {
+		__index = function(tt, k)
+			local ok, v = fz.fzidx(tt, k)
+			if ok then return v end
+			nat.error(v, 0)
+		end,
+		__newindex = function(tt, k, v)
+			local ok = fz.fzset(tt, k, v)
+			if not ok then nat.error(v, 0) end
+		end,
+		__pzforeign = id,
+	}
+	nat.setmetatable(t, mt)
+	ftd[id] = t
+	return t
+end
+
 -- Library parity layer (Task 6). nat captures the LuaJIT natives at bridge
 -- load time; slot is filled by Java with the stock Kahlua scratch table and
 -- its string/table/tostring entries; rebuild() assembles the game globals.
@@ -264,6 +287,38 @@ local function rebuild()
 	g.tostring = tostringshim
 	g.string = buildString()
 	g.table = buildTable()
+	local fznext = slot.fznext
+	local pf = function(t)
+		local mt = nat.getmetatable(t)
+		if mt ~= nil and mt.__pzforeign ~= nil then
+			local keys = fznext(t)
+			local i = 0
+			return function()
+				i = i + 1
+				local k = keys[i]
+				if k == nil then return nil end
+				return k, t[k]
+			end, t, nil
+		end
+		return nat.pairs(t)
+	end
+	local fi = function(t)
+		local mt = nat.getmetatable(t)
+		if mt ~= nil and mt.__pzforeign ~= nil then
+			local i = 0
+			return function()
+				i = i + 1
+				local v = t[i]
+				if v == nil then return nil end
+				return i, v
+			end, t, 0
+		end
+		return nat.ipairs(t)
+	end
+	g.pairs = pf
+	g.ipairs = fi
+	g.table.pairs = pf
+	g.table.ipairs = fi
 	g.math = buildMath()
 	g.coroutine = buildCoroutine()
 	g.os = slot.scratch.os
@@ -306,6 +361,9 @@ return {
 	errcap = errcap,
 	snapshot = snapshot,
 	tostr = tostr,
+	ftd = ftd,
+	fz = fz,
+	fznew = fznew,
 	nat = nat,
 	slot = slot,
 	rebuild = rebuild,
