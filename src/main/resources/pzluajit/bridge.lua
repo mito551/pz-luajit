@@ -48,6 +48,79 @@ end
 local function tableget(t, k) return t[k] end
 local function tableset(t, k, v) t[k] = v end
 
+-- Task 9: error capture and stack snapshots. C frames between the error site
+-- and the pcall boundary are kept (stock prints "at error"); Lua frames from
+-- bridge.lua internals (dispatch wrappers) are skipped.
+
+local function errcap(msg)
+	local frames = {msg = msg}
+	local k = 2
+	local n = 0
+	while true do
+		local i = nat.debug.getinfo(k, "SnlfL")
+		if i == nil then break end
+		if i.what == "C" then
+			if i.name == "pcall" or i.name == "xpcall" then break end
+			n = n + 1
+			frames[n] = {what = "C", name = i.name}
+		elseif nat.string.find(i.short_src, "bridge.lua") == nil then
+			n = n + 1
+			frames[n] = {what = "Lua", src = i.source, short = i.short_src,
+				name = i.name, line = i.currentline, func = i.func}
+		end
+		k = k + 1
+	end
+	return frames
+end
+
+-- Call-stack snapshot for Coroutine.getCallFrame/getCallframeTop.
+-- i = 1 is the innermost real Lua frame. maxn <= 0 means "all".
+local function snapshot(maxn, keepLocals)
+	local out = {top = 0}
+	local k = 2
+	local n = 0
+	while true do
+		local i = nat.debug.getinfo(k, "SnlfL")
+		if i == nil then break end
+		if i.what == "C" then
+			if n > 0 then break end
+		elseif nat.string.find(i.short_src, "bridge.lua") == nil then
+			n = n + 1
+			local f = {what = "Lua", src = i.source, short = i.short_src,
+				name = i.name, line = i.currentline, func = i.func,
+				lines = {}, pc = 0, lnames = {}, lvalues = {}}
+			if i.currentline > 0 then
+				for ln in nat.pairs(i.activelines) do
+					nat.table.insert(f.lines, ln)
+				end
+				nat.table.sort(f.lines)
+				for idx, ln in nat.ipairs(f.lines) do
+					if ln == i.currentline then f.pc = idx end
+				end
+			end
+			if keepLocals then
+				local li = 1
+				while true do
+					local name, value = nat.debug.getlocal(k, li)
+					if name == nil then break end
+					if nat.string.sub(name, 1, 1) ~= "(" then
+						nat.table.insert(f.lnames, name)
+						nat.table.insert(f.lvalues, value)
+					end
+					li = li + 1
+				end
+			end
+			out[n] = f
+			if maxn > 0 and n >= maxn then break end
+		end
+		k = k + 1
+	end
+	out.top = n
+	return out
+end
+
+local function tostr(v) return nat.tostring(v) end
+
 -- Library parity layer (Task 6). nat captures the LuaJIT natives at bridge
 -- load time; slot is filled by Java with the stock Kahlua scratch table and
 -- its string/table/tostring entries; rebuild() assembles the game globals.
@@ -230,6 +303,9 @@ return {
 	protofn = protofn,
 	tableget = tableget,
 	tableset = tableset,
+	errcap = errcap,
+	snapshot = snapshot,
+	tostr = tostr,
 	nat = nat,
 	slot = slot,
 	rebuild = rebuild,

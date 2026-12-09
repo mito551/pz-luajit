@@ -34,6 +34,23 @@ public class LuaCallFrame {
         this.platform = platform;
     }
 
+    private String[] localNames;
+    private Object[] localValues;
+
+    /** Snapshot frame for stack traces: no argument window, locals from debug.getlocal. */
+    public LuaCallFrame(LuaState state, LuaClosure closure, int pc, String[] localNames, Object[] localValues) {
+        this.state = state;
+        this.l = null;
+        this.argBase = 0;
+        this.localBase = 0;
+        this.nArguments = 0;
+        this.platform = null;
+        this.closure = closure;
+        this.pc = pc;
+        this.localNames = localNames;
+        this.localValues = localValues;
+    }
+
     public Object get(int index) {
         if (index < 0 || index >= nArguments) {
             return null;
@@ -60,17 +77,27 @@ public class LuaCallFrame {
         return environment;
     }
 
-    // Debugger-mod surface (docs/consumed-kahlua-api.md); finished in Task 9.
+    // Debugger-mod surface (docs/consumed-kahlua-api.md)
     public int getLocalVarCount() {
-        return 0;
+        return localNames == null ? 0 : localNames.length;
     }
 
     public String getLocalVarName(int index) {
-        return null;
+        if (localNames == null || index < 0 || index >= localNames.length) {
+            return null;
+        }
+        return localNames[index];
+    }
+
+    public Object getLocalValue(int index) {
+        if (localValues == null || index < 0 || index >= localValues.length) {
+            return null;
+        }
+        return localValues[index];
     }
 
     public int getLocalVarStackIndex(int index) {
-        return -1;
+        return localBase + index;
     }
 
     public void clearFromIndex(int index) {
@@ -103,6 +130,15 @@ public class LuaCallFrame {
     public int pushNil() { return 0; }
     public void set(int index, Object value) { }
     public void setTop(int top) { }
-    public java.lang.StackTraceElement toStackTraceElement() { return null; }
-    public String toString2() { return null; }
+    public java.lang.StackTraceElement toStackTraceElement() {
+        return closure == null ? null : closure.toStackTraceElement(pc);
+    }
+
+    public String toString2() {
+        return closure == null ? null : closure.toString2(pc);
+    }
+
+    public String getFilename() {
+        return closure == null ? null : closure.prototype.filename;
+    }
 }
