@@ -8,6 +8,16 @@ public final class Prototype {
     public String[] locvars;
     public int numParams;
     public Prototype[] prototypes;
+    // stock-consumed fields; filled in Task 9
+    public int[] code;
+    public Object[] constants;
+    public boolean isVararg;
+    public int[] locvarlines;
+    public int maxStacksize;
+    public int numUpvalues;
+
+    public Prototype() {
+    }
 
     public Prototype(String name, String file, String filename, int[] lines, int numParams) {
         this.name = name;
@@ -17,5 +27,10 @@ public final class Prototype {
         this.locvars = new String[0];
         this.numParams = numParams;
         this.prototypes = new Prototype[0];
+    }
+
+    /** D8: Kahlua bytecode is not supported on LuaJIT (docs/lib-diff.md). */
+    public static LuaClosure loadByteCode(java.io.InputStream stream, KahluaTable env) {
+        throw new UnsupportedOperationException("pz-luajit: Prototype.loadByteCode: bytecode not supported");
     }
 }

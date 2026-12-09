@@ -3,6 +3,7 @@ package pzluajit.vm;
 import pzluajit.ffi.LuaJit;
 import se.krka.kahlua.vm.JavaFunction;
 import se.krka.kahlua.vm.LuaCallFrame;
+import se.krka.kahlua.vm.LuaClosure;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
@@ -62,6 +63,8 @@ public final class LuaState implements AutoCloseable {
     int mtRef;
     int fwdRef;
     int protofnRef;
+    public int tablegetRef;
+    public int tablesetRef;
 
     // Proxy registry. Everything under lock except proxyReleaseQueue (Cleaner thread).
     int proxyCounter;
@@ -137,6 +140,8 @@ public final class LuaState implements AutoCloseable {
             mtRef = refMember(bIdx, "defaultMt");
             fwdRef = refMember(bIdx, "fwd");
             protofnRef = refMember(bIdx, "protofn");
+            tablegetRef = refMember(bIdx, "tableget");
+            tablesetRef = refMember(bIdx, "tableset");
             settop(base);
         } finally {
             lock.unlock();
@@ -249,9 +254,10 @@ public final class LuaState implements AutoCloseable {
                 }
             }
             int n = gettop() - base;
-            Object[] out = new Object[n];
+            Object[] out = new Object[n + 1];
+            out[0] = Boolean.TRUE;
             for (int i = 0; i < n; i++) {
-                out[i] = Marshal.pop(L, this, base + 1 + i);
+                out[i + 1] = Marshal.pop(L, this, base + 1 + i);
             }
             settop(base);
             return out;
@@ -316,6 +322,60 @@ public final class LuaState implements AutoCloseable {
                 }
                 settop(base);
                 return results;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Calls a bridge.lua helper by registry ref: args in, first return out; Lua error becomes RuntimeException. */
+    public Object bridgeCall(int ref, Object... args) {
+        checkOpen();
+        lock.lock();
+        try {
+            int base = gettop();
+            LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, ref);
+            for (Object arg : args) {
+                Marshal.push(L, this, arg);
+            }
+            int status = LuaJit.callInt(LuaJit.lua_pcall, L, args.length, 1, 0);
+            if (status != LuaJit.LUA_OK) {
+                byte[] msg;
+                try (Arena arena = Arena.ofConfined()) {
+                    msg = tolstringBytes(arena, base + 1);
+                }
+                settop(base);
+                throw new RuntimeException(msg != null ? new String(msg, StandardCharsets.UTF_8) : "pz-luajit: error value is not a string");
+            }
+            Object result = Marshal.pop(L, this, base + 1);
+            settop(base);
+            return result;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Loads a chunk with lua_setfenv onto env and returns the proxy closure. */
+    public LuaClosure loadAndWrap(byte[] src, String chunkName, se.krka.kahlua.vm.KahluaTable env) {
+        checkOpen();
+        lock.lock();
+        try {
+            int base = gettop();
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment name = cstr(arena, ("@" + chunkName).getBytes(StandardCharsets.UTF_8));
+                MemorySegment source = cstr(arena, src);
+                int r = LuaJit.callInt(LuaJit.luaL_loadbuffer, L, source, (long) src.length, name);
+                if (r != LuaJit.LUA_OK) {
+                    byte[] msg = tolstringBytes(arena, -1);
+                    settop(base);
+                    throw new LuaException(msg != null ? new String(msg, StandardCharsets.UTF_8) : "pz-luajit: load error", null);
+                }
+                // lua_setfenv pops the TABLE from the top and applies it to the function at idx
+                Marshal.push(L, this, env);
+                LuaJit.callInt(LuaJit.lua_setfenv, L, -2);
+                Object closure = Proxies.wrapAt(L, this, -1);
+                settop(base);
+                return (LuaClosure) closure;
             }
         } finally {
             lock.unlock();
@@ -388,6 +448,7 @@ public final class LuaState implements AutoCloseable {
             // bridge.lua's finish(ok, ...) expects a leading true/false before the results
             Marshal.push(l, s, Boolean.TRUE);
             LuaCallFrame frame = new LuaCallFrame(s, l, 2, nargs, null);
+            frame.environment = s.globals();
             int rc = jf.call(frame, nargs);
             return rc + 1;
         } catch (Throwable t) {

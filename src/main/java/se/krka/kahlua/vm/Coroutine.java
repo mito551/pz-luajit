@@ -14,10 +14,47 @@ public class Coroutine {
         this.id = id;
     }
 
+    /** Root coroutine for KahluaThread.currentCoroutine: no separate Lua thread object. */
+    Coroutine(pzluajit.vm.LuaState state) {
+        this.state = state;
+        this.ref = -1;
+        this.id = -1;
+    }
+
+    /** Stock-shape ctors consumed by stock Kahlua classes; unbound (not a Lua thread). */
+    public Coroutine() {
+        this.state = null;
+        this.ref = -1;
+        this.id = -1;
+    }
+
+    public Coroutine(se.krka.kahlua.vm.Platform platform, KahluaTable environment) {
+        this.state = null;
+        this.ref = -1;
+        this.id = -1;
+    }
+
+    public KahluaTable environment;
+    public Object[] objectStack;
+    public String stackTrace;
+
     // Consumed members, implemented in Task 9.
     public Object currentCallFrame() { return null; }
     public Object getCallFrame(int depth) { return null; }
     public int getCallframeTop() { return 0; }
     public Object getObjectFromStack(int index) { return null; }
     public int getTop() { return 0; }
+
+    // Stock-consumed VM-internal members; minimal stubs until Task 9.
+    public LuaCallFrame[] getCallframeStack() { return new LuaCallFrame[0]; }
+    public String getCurrentStackTrace(int a, int b, int c) { return null; }
+    public LuaCallFrame getParent(int depth) { return null; }
+    public Coroutine getParent() { return null; }
+    public String getStatus() { return null; }
+    public LuaCallFrame pushNewCallFrame(LuaClosure closure, JavaFunction javaFunction,
+            int localBase, int top, int varargs, boolean canYield, boolean setLocalVars) {
+        return null;
+    }
+    public void resume(Coroutine parent) { }
+    public void yieldHelper(LuaCallFrame from, LuaCallFrame to, int nresults) { }
 }

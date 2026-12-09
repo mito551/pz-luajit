@@ -1,0 +1,317 @@
+package se.krka.kahlua.vm;
+
+import java.io.PrintStream;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.HashMap;
+
+import pzluajit.vm.LuaState;
+
+/**
+ * LuaJIT-backed replacement for the Kahlua VM thread. The real interpreter lives
+ * in LuaJIT; this class keeps the Kahlua API surface game code and stock classes
+ * consume. Members not listed in docs/consumed-kahlua-api.md throw UOE.
+ */
+public class KahluaThread {
+
+    public static final String PZLUAJIT = "1";
+
+    public static LuaCallFrame lastCallFrame;
+    public Coroutine currentCoroutine;
+    public Thread debugOwnerThread;
+    public boolean step;
+    public boolean stepInto;
+    public boolean reset;
+    public String currentfile;
+    public int currentLine;
+    public int lastLine;
+    public int lastCallFrameIdx;
+    public final ArrayList<Entry> profileEntries = new ArrayList<>();
+    public final HashMap<String, Entry> profileEntryMap = new HashMap<>();
+    public static int errorCount;
+    public static final ArrayList<String> m_errors_list = new ArrayList<>();
+
+    public static class Entry {
+        public String file;
+        public double time;
+
+        public Entry() {
+        }
+    }
+
+    private final LuaState state;
+    private final Platform platform;
+    private final KahluaTable environment;
+    private final PrintStream out;
+    private final IdentityHashMap<Class<?>, KahluaTable> cachedMetatables = new IdentityHashMap<>();
+    private StringBuilder currentError;
+
+    public KahluaThread(Platform platform, KahluaTable environment) {
+        this((PrintStream) null, platform, environment);
+    }
+
+    public KahluaThread(PrintStream out, Platform platform, KahluaTable environment) {
+        this.out = (out != null) ? out : new PrintStream(PrintStream.nullOutputStream());
+        this.platform = platform;
+        this.environment = environment;
+        this.state = ((se.krka.kahlua.j2se.KahluaTableImpl) environment).state;
+        this.currentCoroutine = new Coroutine(state);
+    }
+
+    public Coroutine getCurrentCoroutine() {
+        return currentCoroutine;
+    }
+
+    public boolean isCurrent(String file, int line) {
+        return currentLine == line;
+    }
+
+    public static boolean isLuaMainloop(StackTraceElement element) {
+        return KahluaThread.class.getName().equals(element.getClassName())
+                && "luaMainloop".equals(element.getMethodName());
+    }
+
+    public StringBuilder startErrorMessage() {
+        currentError = new StringBuilder();
+        currentError.append("-----\n");
+        return currentError;
+    }
+
+    public void flushErrorMessage() {
+        if (currentError != null) {
+            m_errors_list.add(currentError.toString());
+            errorCount++;
+            currentError = null;
+        }
+    }
+
+    public void doStacktraceProper(LuaCallFrame callFrame) {
+        // finished in Task 9 (Kahlua line-format trace)
+    }
+
+    public void doStacktraceProper() {
+        // finished in Task 9
+    }
+
+    public void debugException(Throwable t) {
+        m_errors_list.add(t.toString());
+        errorCount++;
+    }
+
+    protected Object getMetaOp(Object obj, String op) {
+        Object mt = getmetatable(obj, true);
+        if (mt == null) {
+            return null;
+        }
+        return ((KahluaTable) mt).rawget(op);
+    }
+
+    public Object call(Object function, Object arg1, Object arg2, Object arg3) {
+        Object[] r = state.pcall(function, arg1, arg2, arg3);
+        if (r[0] == Boolean.FALSE) {
+            throw new RuntimeException((String) r[1]);
+        }
+        return r.length > 1 ? r[1] : null;
+    }
+
+    public Object call(Object function, Object[] arguments) {
+        Object[] r = state.pcall(function, arguments);
+        if (r[0] == Boolean.FALSE) {
+            throw new RuntimeException((String) r[1]);
+        }
+        return r.length > 1 ? r[1] : null;
+    }
+
+    public Object tableget(Object table, Object key) {
+        try {
+            return state.bridgeCall(state.tablegetRef, table, key);
+        } catch (RuntimeException e) {
+            startErrorMessage();
+            doStacktraceProper(lastCallFrame);
+            flushErrorMessage();
+            throw new RuntimeException("attempted index of " + key + " (" + table + ")");
+        }
+    }
+
+    public void tableSet(Object table, Object key, Object value) {
+        state.bridgeCall(state.tablesetRef, table, key, value);
+    }
+
+    public void setmetatable(Object object, KahluaTable metatable) {
+        KahluaUtil.luaAssert(object != null, "Can't set metatable for nil");
+        if (object instanceof KahluaTable) {
+            ((KahluaTable) object).setMetatable(metatable);
+        } else {
+            KahluaUtil.fail("Could not set metatable for object");
+        }
+    }
+
+    public Object getmetatable(Object object, boolean strict) {
+        if (object == null) {
+            return null;
+        }
+        KahluaTable mt;
+        if (object instanceof KahluaTable) {
+            mt = ((KahluaTable) object).getMetatable();
+        } else {
+            mt = getClassMetatable(object.getClass());
+        }
+        if (!strict && mt != null) {
+            Object r = mt.rawget("__metatable");
+            if (r != null) {
+                return r;
+            }
+        }
+        return mt;
+    }
+
+    public KahluaTable getClassMetatable(Class<?> clazz) {
+        KahluaTable cached = cachedMetatables.get(clazz);
+        if (cached != null) {
+            return cached;
+        }
+        KahluaTable classMetatables = KahluaUtil.getClassMetatables(platform, environment);
+        ArrayDeque<Class<?>> queue = new ArrayDeque<>();
+        queue.add(clazz);
+        KahluaTable result = null;
+        while (!queue.isEmpty()) {
+            Class<?> cls = queue.poll();
+            result = (KahluaTable) tableget(classMetatables, cls);
+            if (result != null) {
+                break;
+            }
+            if (cls.getSuperclass() != null) {
+                queue.push(cls.getSuperclass());
+            }
+            for (Class<?> iface : cls.getInterfaces()) {
+                queue.add(iface);
+            }
+        }
+        cachedMetatables.put(clazz, result);
+        return result;
+    }
+
+    public Object[] pcall(Object function, Object[] arguments) {
+        Object[] r = state.pcall(function, arguments);
+        if (r[0] == Boolean.FALSE) {
+            countError();
+        }
+        return r;
+    }
+
+    public Object[] pcall(Object function) {
+        Object[] r = state.pcall(function);
+        if (r[0] == Boolean.FALSE) {
+            countError();
+        }
+        return r;
+    }
+
+    public void pcallvoid(Object function, Object[] arguments) {
+        if (state.pcall(function, arguments)[0] == Boolean.FALSE) {
+            countError();
+        }
+    }
+
+    public void pcallvoid(Object function) {
+        if (state.pcall(function)[0] == Boolean.FALSE) {
+            countError();
+        }
+    }
+
+    public void pcallvoid(Object function, Object arg1) {
+        if (state.pcall(function, arg1)[0] == Boolean.FALSE) {
+            countError();
+        }
+    }
+
+    public void pcallvoid(Object function, Object arg1, Object arg2) {
+        if (state.pcall(function, arg1, arg2)[0] == Boolean.FALSE) {
+            countError();
+        }
+    }
+
+    public void pcallvoid(Object function, Object arg1, Object arg2, Object arg3) {
+        if (state.pcall(function, arg1, arg2, arg3)[0] == Boolean.FALSE) {
+            countError();
+        }
+    }
+
+    public Boolean pcallBoolean(Object function, Object arg1) {
+        return pcallBooleanImpl(function, new Object[] {arg1});
+    }
+
+    public Boolean pcallBoolean(Object function, Object arg1, Object arg2) {
+        return pcallBooleanImpl(function, new Object[] {arg1, arg2});
+    }
+
+    public Boolean pcallBoolean(Object function, Object arg1, Object arg2, Object arg3) {
+        return pcallBooleanImpl(function, new Object[] {arg1, arg2, arg3});
+    }
+
+    public Boolean pcallBoolean(Object function, Object[] arguments) {
+        return pcallBooleanImpl(function, arguments);
+    }
+
+    private Boolean pcallBooleanImpl(Object function, Object[] arguments) {
+        Object[] r = state.pcall(function, arguments);
+        if (r[0] == Boolean.FALSE) {
+            countError();
+            return null;
+        }
+        if (r.length > 1 && r[1] instanceof Boolean b) {
+            return b;
+        }
+        return null;
+    }
+
+    private void countError() {
+        startErrorMessage();
+        flushErrorMessage();
+    }
+
+    public int pcall(int unused) {
+        throw new UnsupportedOperationException("pz-luajit: se.krka.kahlua.vm.KahluaThread.pcall:(I)I");
+    }
+
+    public int call(int unused) {
+        throw new UnsupportedOperationException("pz-luajit: se.krka.kahlua.vm.KahluaThread.call:(I)I");
+    }
+
+    public KahluaTable getEnvironment() {
+        return environment;
+    }
+
+    public PrintStream getOut() {
+        return out;
+    }
+
+    public Platform getPlatform() {
+        return platform;
+    }
+
+    public void breakpointToggle(String file, int line) {
+    }
+
+    public boolean hasBreakpoint(String file, int line) {
+        return false;
+    }
+
+    public void toggleBreakOnChange(KahluaTable table, Object key) {
+    }
+
+    public void toggleBreakOnRead(KahluaTable table, Object key) {
+    }
+
+    public boolean hasDataBreakpoint(KahluaTable table, Object key) {
+        return false;
+    }
+
+    public boolean hasReadDataBreakpoint(KahluaTable table, Object key) {
+        return false;
+    }
+
+    protected void setLocalVarToStack(LuaCallFrame callFrame, int index) {
+    }
+}

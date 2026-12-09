@@ -12,14 +12,17 @@ import java.lang.foreign.MemorySegment;
 public class LuaCallFrame {
     public static final String PZLUAJIT = "1";
 
-    public Object closure;
+    public LuaClosure closure;
+    public JavaFunction javaFunction;
+    public Coroutine coroutine;
     public int localBase;
     public int pc;
+    public KahluaTable environment;
 
     private final LuaState state;
     private final MemorySegment l; // the thread the upcall runs on; may be a coroutine or the finalizer thread
     private final int argBase;
-    private final int nArguments;
+    public final int nArguments; // public like stock
     private final Platform platform;
 
     public LuaCallFrame(LuaState state, MemorySegment l, int argBase, int nArguments, Platform platform) {
@@ -52,4 +55,54 @@ public class LuaCallFrame {
     public Platform getPlatform() {
         return platform;
     }
+
+    public KahluaTable getEnvironment() {
+        return environment;
+    }
+
+    // Debugger-mod surface (docs/consumed-kahlua-api.md); finished in Task 9.
+    public int getLocalVarCount() {
+        return 0;
+    }
+
+    public String getLocalVarName(int index) {
+        return null;
+    }
+
+    public int getLocalVarStackIndex(int index) {
+        return -1;
+    }
+
+    public void clearFromIndex(int index) {
+    }
+
+    public void closeUpvalues(int index) {
+    }
+
+    public UpValue findUpvalue(int index) {
+        return null;
+    }
+
+    public void pushVarargs(int from, int to) {
+    }
+
+    public void setPrototypeStacksize() {
+    }
+
+    public void stackClear(int from, int to) {
+    }
+
+    public void stackCopy(int from, int to, int len) {
+    }
+
+    // Stock-consumed members; minimal stubs until Task 9.
+    public KahluaThread getThread() { return null; }
+    public int getTop() { return 0; }
+    public void init() { }
+    public boolean isLua() { return false; }
+    public int pushNil() { return 0; }
+    public void set(int index, Object value) { }
+    public void setTop(int top) { }
+    public java.lang.StackTraceElement toStackTraceElement() { return null; }
+    public String toString2() { return null; }
 }
