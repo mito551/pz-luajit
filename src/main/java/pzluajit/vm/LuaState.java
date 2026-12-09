@@ -1,15 +1,23 @@
 package pzluajit.vm;
 
 import pzluajit.ffi.LuaJit;
+import se.krka.kahlua.vm.JavaFunction;
+import se.krka.kahlua.vm.LuaCallFrame;
 
 import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -18,10 +26,34 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class LuaState implements AutoCloseable {
     private static final boolean THREADCHECK = Boolean.getBoolean("pzluajit.threadcheck");
 
+    private static final Linker LINKER = Linker.nativeLinker();
+    private static final Map<Long, LuaState> STATES = new ConcurrentHashMap<>();
+    private static final MethodHandle DISPATCH_MH;
+    private static final MethodHandle GC_MH;
+
+    static {
+        try {
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            DISPATCH_MH = lookup.findStatic(LuaState.class, "upcallDispatch",
+                    MethodType.methodType(int.class, MemorySegment.class));
+            GC_MH = lookup.findStatic(LuaState.class, "upcallGc",
+                    MethodType.methodType(int.class, MemorySegment.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     public final ReentrantLock lock = new ReentrantLock();
+    private final Handles handles = new Handles();
     private MemorySegment L;
     private boolean closed;
     private final Set<String> loggedThreads = ConcurrentHashMap.newKeySet();
+    Throwable lastJavaThrowable;
+    int wrapRef;
+    int wfRef;
+    int jfidsRef;
+    int udwRef;
+    int mtRef;
 
     public static LuaState create() {
         LuaState s = new LuaState();
@@ -30,12 +62,152 @@ public final class LuaState implements AutoCloseable {
             throw new OutOfMemoryError("pz-luajit: luaL_newstate returned null");
         }
         LuaJit.callVoid(LuaJit.luaL_openlibs, s.L);
+        STATES.put(s.L.address(), s);
+        s.installBridge();
         return s;
+    }
+
+    /** Runs bridge.lua, passing the upcall stubs, and refs its tables into the registry. */
+    private void installBridge() {
+        byte[] src;
+        try (var in = LuaState.class.getResourceAsStream("/pzluajit/bridge.lua")) {
+            if (in == null) {
+                throw new IllegalStateException("pz-luajit: bridge.lua not on classpath");
+            }
+            src = in.readAllBytes();
+        } catch (Exception e) {
+            if (e instanceof IllegalStateException ise) {
+                throw ise;
+            }
+            throw new IllegalStateException("pz-luajit: cannot read bridge.lua", e);
+        }
+        // Global-arena stubs: two per state, and they must outlive lua_close's final __gc sweep.
+        MemorySegment dispatchFn = LINKER.upcallStub(DISPATCH_MH,
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
+        MemorySegment gcFn = LINKER.upcallStub(GC_MH,
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS), Arena.global());
+        lock.lock();
+        try (Arena arena = Arena.ofConfined()) {
+            int base = gettop();
+            MemorySegment name = cstr(arena, "@bridge.lua".getBytes(StandardCharsets.UTF_8));
+            MemorySegment source = cstr(arena, src);
+            int status = LuaJit.callInt(LuaJit.luaL_loadbuffer, L, source, (long) src.length, name);
+            if (status != LuaJit.LUA_OK) {
+                throw new IllegalStateException("pz-luajit: bridge.lua failed to load");
+            }
+            LuaJit.callVoid(LuaJit.lua_pushnumber, L, (double) L.address());
+            LuaJit.callVoid(LuaJit.lua_pushcclosure, L, dispatchFn, 1);
+            LuaJit.callVoid(LuaJit.lua_pushnumber, L, (double) L.address());
+            LuaJit.callVoid(LuaJit.lua_pushcclosure, L, gcFn, 1);
+            status = LuaJit.callInt(LuaJit.lua_pcall, L, 2, 1, 0);
+            if (status != LuaJit.LUA_OK) {
+                byte[] msg = tolstringBytes(arena, -1);
+                throw new IllegalStateException("pz-luajit: bridge.lua failed: "
+                        + (msg != null ? new String(msg, StandardCharsets.UTF_8) : "?"));
+            }
+            int bridgeRef = refTop(); // the returned table B
+            LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, bridgeRef);
+            int bIdx = base + 1;
+            wrapRef = refMember(bIdx, "wrap");
+            wfRef = refMember(bIdx, "wf");
+            jfidsRef = refMember(bIdx, "jfids");
+            udwRef = refMember(bIdx, "udw");
+            mtRef = refMember(bIdx, "defaultMt");
+            settop(base);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Refs the value on top of the stack and pops it. */
+    private int refTop() {
+        return LuaJit.callInt(LuaJit.luaL_ref, L, LuaJit.LUA_REGISTRYINDEX);
+    }
+
+    private int refMember(int tableIdx, String name) {
+        try (Arena arena = Arena.ofConfined()) {
+            byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
+            LuaJit.callVoid(LuaJit.lua_pushlstring, L,
+                    arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), (long) bytes.length);
+            LuaJit.callVoid(LuaJit.lua_rawget, L, tableIdx);
+            return refTop();
+        }
     }
 
     public MemorySegment L() {
         checkOpen();
         return L;
+    }
+
+    public Handles handles() {
+        return handles;
+    }
+
+    /** Protected call returning Kahlua's shape: {true, results...} or {false, message, luaTrace, cause}. */
+    public Object[] pcall(Object fn, Object... args) {
+        checkOpen();
+        takeLock();
+        lock.lock();
+        try {
+            lastJavaThrowable = null;
+            int base = gettop();
+            Marshal.push(L, this, fn);
+            for (Object a : args) {
+                Marshal.push(L, this, a);
+            }
+            int status = LuaJit.callInt(LuaJit.lua_pcall, L, args.length, LuaJit.LUA_MULTRET, 0);
+            if (status != LuaJit.LUA_OK) {
+                try (Arena arena = Arena.ofConfined()) {
+                    byte[] msg = tolstringBytes(arena, base + 1);
+                    Object message = msg != null
+                            ? (Object) new String(msg, StandardCharsets.UTF_8)
+                            : Marshal.pop(L, this, base + 1);
+                    Throwable cause = lastJavaThrowable;
+                    settop(base);
+                    return new Object[]{Boolean.FALSE, message, null, cause};
+                }
+            }
+            int n = gettop() - base;
+            Object[] out = new Object[n];
+            for (int i = 0; i < n; i++) {
+                out[i] = Marshal.pop(L, this, base + 1 + i);
+            }
+            settop(base);
+            return out;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public Object[] doString(String chunkName, byte[] src) throws LuaException {
+        checkOpen();
+        takeLock();
+        lock.lock();
+        try {
+            try (Arena arena = Arena.ofConfined()) {
+                int base = gettop();
+                MemorySegment name = cstr(arena, ("@" + chunkName).getBytes(StandardCharsets.UTF_8));
+                MemorySegment source = cstr(arena, src);
+                int status = LuaJit.callInt(LuaJit.luaL_loadbuffer, L, source, (long) src.length, name);
+                if (status == LuaJit.LUA_OK) {
+                    status = LuaJit.callInt(LuaJit.lua_pcall, L, 0, LuaJit.LUA_MULTRET, 0);
+                }
+                if (status != LuaJit.LUA_OK) {
+                    LuaException e = errorFromStack(arena, null);
+                    settop(base);
+                    throw e;
+                }
+                int n = gettop() - base;
+                Object[] out = new Object[n];
+                for (int i = 0; i < n; i++) {
+                    out[i] = Marshal.pop(L, this, base + 1 + i);
+                }
+                settop(base);
+                return out;
+            }
+        } finally {
+            lock.unlock();
+        }
     }
 
     public byte[][] doStringRaw(String chunkName, byte[] src) throws LuaException {
@@ -44,25 +216,51 @@ public final class LuaState implements AutoCloseable {
         lock.lock();
         try {
             try (Arena arena = Arena.ofConfined()) {
+                int base = gettop();
                 MemorySegment name = cstr(arena, ("@" + chunkName).getBytes(StandardCharsets.UTF_8));
                 MemorySegment source = cstr(arena, src);
                 int status = LuaJit.callInt(LuaJit.luaL_loadbuffer, L, source, (long) src.length, name);
+                if (status == LuaJit.LUA_OK) {
+                    status = LuaJit.callInt(LuaJit.lua_pcall, L, 0, LuaJit.LUA_MULTRET, 0);
+                }
                 if (status != LuaJit.LUA_OK) {
-                    throw errorFromStack(arena, null);
+                    LuaException e = errorFromStack(arena, null);
+                    settop(base);
+                    throw e;
                 }
-                status = LuaJit.callInt(LuaJit.lua_pcall, L, 0, LuaJit.LUA_MULTRET, 0);
-                if (status != LuaJit.LUA_OK) {
-                    throw errorFromStack(arena, null);
+                int n = gettop() - base;
+                byte[][] results = new byte[n][];
+                for (int i = 0; i < n; i++) {
+                    results[i] = tolstringBytes(arena, base + 1 + i);
                 }
-                int top = LuaJit.callInt(LuaJit.lua_gettop, L);
-                byte[][] results = new byte[top][];
-                for (int i = 1; i <= top; i++) {
-                    results[i - 1] = tolstringBytes(arena, i);
-                }
+                settop(base);
                 return results;
-            } finally {
-                settop(0);
             }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void setGlobal(String name, Object v) {
+        checkOpen();
+        takeLock();
+        lock.lock();
+        try (Arena arena = Arena.ofConfined()) {
+            Marshal.push(L, this, v);
+            LuaJit.callVoid(LuaJit.lua_setfield, L, LuaJit.LUA_GLOBALSINDEX,
+                    cstr(arena, name.getBytes(StandardCharsets.UTF_8)));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Releases every handle whose userdata ran __gc since the last drain; returns how many were queued. */
+    public int drainReleases() {
+        checkOpen();
+        takeLock();
+        lock.lock();
+        try {
+            return handles.releasePending();
         } finally {
             lock.unlock();
         }
@@ -73,11 +271,58 @@ public final class LuaState implements AutoCloseable {
         try {
             if (!closed) {
                 closed = true;
+                STATES.remove(L.address());
                 LuaJit.callVoid(LuaJit.lua_close, L);
             }
         } finally {
             lock.unlock();
         }
+    }
+
+    // The stubs are C closures whose upvalue 1 is the owning lua_State pointer
+    // (fits in a double: 48-bit address < 2^53). They may run on a coroutine or
+    // the finalizer thread, so the passed L must be used for every stack access.
+    private static int upcallDispatch(MemorySegment l) {
+        LuaState s = STATES.get((long) LuaJit.callDouble(LuaJit.lua_tonumber, l, LuaJit.LUA_UPVALUEINDEX1));
+        if (s == null) {
+            return 0;
+        }
+        s.lastJavaThrowable = null;
+        try {
+            int id = (int) LuaJit.callDouble(LuaJit.lua_tonumber, l, 1);
+            int nargs = LuaJit.callInt(LuaJit.lua_gettop, l) - 1;
+            Object fn = s.handles.get(id);
+            if (!(fn instanceof JavaFunction jf)) {
+                Marshal.push(l, s, Boolean.FALSE);
+                Marshal.push(l, s, "pz-luajit: handle " + id + " is not a JavaFunction");
+                return 2;
+            }
+            // bridge.lua's finish(ok, ...) expects a leading true/false before the results
+            Marshal.push(l, s, Boolean.TRUE);
+            LuaCallFrame frame = new LuaCallFrame(s, l, 2, nargs, null);
+            int rc = jf.call(frame, nargs);
+            return rc + 1;
+        } catch (Throwable t) {
+            s.lastJavaThrowable = t;
+            Marshal.push(l, s, Boolean.FALSE);
+            Marshal.push(l, s, t.toString());
+            return 2;
+        }
+    }
+
+    private static int upcallGc(MemorySegment l) {
+        LuaState s = STATES.get((long) LuaJit.callDouble(LuaJit.lua_tonumber, l, LuaJit.LUA_UPVALUEINDEX1));
+        if (s == null) {
+            return 0;
+        }
+        MemorySegment ud = LuaJit.callPtr(LuaJit.lua_touserdata, l, 1);
+        if (ud.address() != 0) {
+            try (Arena arena = Arena.ofConfined()) {
+                int id = ud.reinterpret(4, arena, null).get(ValueLayout.JAVA_INT, 0);
+                s.handles.markReleased(id);
+            }
+        }
+        return 0;
     }
 
     private void takeLock() {
@@ -114,7 +359,7 @@ public final class LuaState implements AutoCloseable {
     }
 
     /** Reads the value at idx as Lua string bytes; null if it is not a string or number. Converts numbers in place. */
-    private byte[] tolstringBytes(Arena arena, int idx) {
+    byte[] tolstringBytes(Arena arena, int idx) {
         MemorySegment sizePtr = arena.allocate(ValueLayout.JAVA_LONG);
         MemorySegment p = LuaJit.callPtr(LuaJit.lua_tolstring, L, idx, sizePtr);
         if (p.address() == 0) {
@@ -124,8 +369,24 @@ public final class LuaState implements AutoCloseable {
         return p.reinterpret(size, arena, null).toArray(ValueLayout.JAVA_BYTE);
     }
 
-    private void settop(int n) {
+    private int gettop() {
+        return LuaJit.callInt(LuaJit.lua_gettop, L);
+    }
+
+    void settop(int n) {
         LuaJit.callVoid(LuaJit.lua_settop, L, n);
+    }
+
+    private void pushBoolean(boolean b) {
+        LuaJit.callVoid(LuaJit.lua_pushboolean, L, b ? 1 : 0);
+    }
+
+    private void pushString(String str) {
+        try (Arena arena = Arena.ofConfined()) {
+            byte[] bytes = str.getBytes(StandardCharsets.UTF_8);
+            LuaJit.callVoid(LuaJit.lua_pushlstring, L,
+                    arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), (long) bytes.length);
+        }
     }
 
     /** Copies bytes as a NUL-terminated C string. */
