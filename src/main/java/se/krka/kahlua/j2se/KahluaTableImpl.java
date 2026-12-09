@@ -142,6 +142,9 @@ public final class KahluaTableImpl implements KahluaTable {
             Marshal.push(l, state, value);
             LuaJit.lua_rawset_ptr(l, -3);
             LuaJit.lua_settop_ptr(l, base);
+            if (state.classCmTable == this) {
+                state.bumpClassMtGen();
+            }
         } finally {
             state.lock.unlock();
         }

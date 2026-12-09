@@ -35,7 +35,7 @@ public class DiffTest {
         }
     }
 
-    private static String norm(Object v) {
+    static String norm(Object v) {
         if (v == null) return "nil";
         if (v instanceof Boolean b) return "b" + b;
         if (v instanceof Double d) return "d" + Double.doubleToRawLongBits(d);
