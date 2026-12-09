@@ -41,4 +41,6 @@ return {
 	defaultMt = {__gc = gcfn},
 	fwd = fwd,
 	protofn = protofn,
+	tableget = function(t, k) return t[k] end,
+	tableset = function(t, k, v) t[k] = v end,
 }

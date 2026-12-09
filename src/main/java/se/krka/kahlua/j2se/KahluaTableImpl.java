@@ -250,6 +250,10 @@ public final class KahluaTableImpl implements KahluaTable {
         loadNested(bb, version, 0);
     }
 
+    public void load(ByteBuffer bb, int version, int nesting) throws IOException {
+        loadNested(bb, version, nesting);
+    }
+
     private KahluaTableImpl loadNested(ByteBuffer bb, int version, int nesting) throws IOException {
         int count = bb.getInt();
         wipe();
@@ -309,6 +313,10 @@ public final class KahluaTableImpl implements KahluaTable {
             dos.writeByte(valueTag);
             saveValue(dos, valueTag, e[3]);
         }
+    }
+
+    public void load(DataInputStream dis, int version, int nesting) throws IOException {
+        loadNested(dis, version, nesting);
     }
 
     public void load(DataInputStream dis, int version) throws IOException {

@@ -8,6 +8,8 @@ public final class LuaClosure {
     /** proxy id in the state's proxy tables. */
     public final int id;
     public Prototype prototype;
+    public String debugName;
+    public UpValue[] upvalues = new UpValue[0];
 
     public LuaClosure(pzluajit.vm.LuaState state, Prototype prototype, int ref, int id) {
         this.state = state;
@@ -15,4 +17,19 @@ public final class LuaClosure {
         this.ref = ref;
         this.id = id;
     }
+
+    /** Stock-shape ctor: unbound closure (no Lua-side function); not callable from Lua. */
+    public LuaClosure(Prototype prototype, KahluaTable environment) {
+        this.state = null;
+        this.prototype = prototype;
+        this.ref = -1;
+        this.id = -1;
+    }
+
+    public KahluaTable env;
+
+    // Stock-consumed members; minimal stubs until Task 9.
+    public boolean isBuiltInFunction() { return false; }
+    public java.lang.StackTraceElement toStackTraceElement(int level) { return null; }
+    public String toString2(int level) { return null; }
 }

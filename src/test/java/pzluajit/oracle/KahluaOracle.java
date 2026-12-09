@@ -72,6 +72,26 @@ public final class KahluaOracle {
         return (Object[]) pcall.invoke(thread, closure, new Object[0]);
     }
 
+    /** Run a stock pcall of error('x') and return the stock errorCount delta. */
+    public static int pcallErrorRunErrorCountDelta() throws Exception {
+        Class<?> platformClass = stock("se.krka.kahlua.j2se.J2SEPlatform");
+        Object platform = platformClass.getConstructor().newInstance();
+        Object env = platformClass.getMethod("newEnvironment").invoke(platform);
+        Object closure = stock("se.krka.kahlua.luaj.compiler.LuaCompiler")
+                .getMethod("loadstring", String.class, String.class, stock("se.krka.kahlua.vm.KahluaTable"))
+                .invoke(null, "error('x')", "e.lua", env);
+        Object thread = stock("se.krka.kahlua.vm.KahluaThread")
+                .getConstructor(stock("se.krka.kahlua.vm.Platform"), stock("se.krka.kahlua.vm.KahluaTable"))
+                .newInstance(platform, env);
+        thread.getClass().getField("debugOwnerThread").set(thread, Thread.currentThread());
+        Field ec = thread.getClass().getDeclaredField("errorCount");
+        ec.setAccessible(true);
+        int before = ec.getInt(null);
+        Method pcall = thread.getClass().getMethod("pcall", Object.class, Object[].class);
+        pcall.invoke(thread, closure, new Object[0]);
+        return ec.getInt(null) - before;
+    }
+
     /** Normalise: Double/Boolean/String/null as-is, anything else as "<kahluaType>". */
     public static Object[] normalised(Object[] raw) throws Exception {
         Method type = stock("se.krka.kahlua.vm.KahluaUtil").getMethod("type", Object.class);
