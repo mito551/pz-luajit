@@ -75,6 +75,14 @@ public final class LuaState implements AutoCloseable {
     public int tablesetRef;
     int rebuildRef;
     int slotRef;
+    public int errcapRef;
+    public int snapshotRef;
+    public int tostrRef;
+
+    /** errcap frames of the most recent pcall failure (innermost first, index 1). */
+    public KahluaTableImpl lastTraceFrames;
+    /** Innermost Lua frame of the most recent pcall failure. */
+    public se.krka.kahlua.vm.LuaCallFrame lastSnapshotFrame;
 
     /** The exposer's __classmetatables table (set by Libs.install) and per-class cache. */
     public KahluaTableImpl classCmTable;
@@ -165,6 +173,9 @@ public final class LuaState implements AutoCloseable {
             tablesetRef = refMember(bIdx, "tableset");
             rebuildRef = refMember(bIdx, "rebuild");
             slotRef = refMember(bIdx, "slot");
+            errcapRef = refMember(bIdx, "errcap");
+            snapshotRef = refMember(bIdx, "snapshot");
+            tostrRef = refMember(bIdx, "tostr");
             // Attach the Java-side class-metatable dispatchers to defaultMt; the Lua
             // __index/__newindex wrappers in bridge.lua call them through mt.classidx/mt.classset.
             LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, mtRef);
@@ -272,33 +283,171 @@ public final class LuaState implements AutoCloseable {
         try {
             lastJavaThrowable = null;
             int base = gettop();
+            // errcap message handler sits below the function: [errcap, fn, args...]
+            LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, errcapRef);
             Marshal.push(L, this, fn);
             for (Object a : args) {
                 Marshal.push(L, this, a);
             }
-            int status = LuaJit.callInt(LuaJit.lua_pcall, L, args.length, LuaJit.LUA_MULTRET, 0);
+            int status = LuaJit.callInt(LuaJit.lua_pcall, L, args.length, LuaJit.LUA_MULTRET, base + 1);
             if (status != LuaJit.LUA_OK) {
-                try (Arena arena = Arena.ofConfined()) {
-                    byte[] msg = tolstringBytes(arena, base + 1);
-                    Object message = msg != null
-                            ? (Object) new String(msg, StandardCharsets.UTF_8)
-                            : Marshal.pop(L, this, base + 1);
-                    Throwable cause = lastJavaThrowable;
-                    settop(base);
-                    return new Object[]{Boolean.FALSE, message, null, cause};
+                Object errObj = Marshal.pop(L, this, base + 2);
+                String message;
+                String trace = null;
+                if (errObj instanceof KahluaTableImpl frames) {
+                    lastTraceFrames = frames;
+                    lastSnapshotFrame = snapshotFrame(frames, 1);
+                    trace = traceFrom(frames);
+                    Object msgObj = frames.rawget("msg");
+                    if (msgObj instanceof String s) {
+                        message = s;
+                    } else {
+                        message = String.valueOf(bridgeCall(tostrRef, msgObj));
+                    }
+                } else {
+                    message = errObj instanceof String s ? s : String.valueOf(errObj);
                 }
+                Throwable cause = lastJavaThrowable;
+                settop(base);
+                return new Object[]{Boolean.FALSE, message, trace, cause};
             }
-            int n = gettop() - base;
+            int n = gettop() - (base + 1);
             Object[] out = new Object[n + 1];
             out[0] = Boolean.TRUE;
             for (int i = 0; i < n; i++) {
-                out[i + 1] = Marshal.pop(L, this, base + 1 + i);
+                out[i + 1] = Marshal.pop(L, this, base + 2 + i);
             }
             settop(base);
             return out;
         } finally {
             lock.unlock();
         }
+    }
+
+    /** Kahlua line-format trace from errcap frames: "at <name>:<line>" per frame, innermost first. */
+    public static String traceFrom(KahluaTableImpl frames) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i <= frames.size(); i++) {
+            Object v = frames.rawget(i);
+            if (!(v instanceof KahluaTableImpl t)) {
+                break;
+            }
+            Object what = t.rawget("what");
+            sb.append("at ");
+            if ("C".equals(what)) {
+                Object name = t.rawget("name");
+                sb.append(name instanceof String s && !s.isEmpty() ? s : "C function");
+            } else {
+                Object name = t.rawget("name");
+                Object shortSrc = t.rawget("short");
+                String file = shortSrc instanceof String s
+                        ? (s.startsWith("@") ? s.substring(1) : s)
+                        : "?";
+                Object line = t.rawget("line");
+                if (name instanceof String s && !s.isEmpty()) {
+                    sb.append(s).append(':').append(line instanceof Double d ? d.intValue() : 0);
+                } else {
+                    sb.append(file).append(':').append(line instanceof Double d ? d.intValue() : 0);
+                }
+            }
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    /** Builds the snapshot LuaCallFrame for errcap/snapshot frame table at index i (1 = innermost). */
+    public se.krka.kahlua.vm.LuaCallFrame snapshotFrame(KahluaTableImpl frames, int i) {
+        Object v = frames.rawget(i);
+        if (!(v instanceof KahluaTableImpl t)) {
+            return null;
+        }
+        Object what = t.rawget("what");
+        if ("C".equals(what)) {
+            return null;
+        }
+        Object func = t.rawget("func");
+        se.krka.kahlua.vm.LuaClosure closure = func instanceof se.krka.kahlua.vm.LuaClosure c
+                ? snapshotClosure(t, c)
+                : null;
+        String[] names = arrayOfStrings(t.rawget("lnames"));
+        Object[] values = arrayOfValues(t.rawget("lvalues"));
+        Object pcv = t.rawget("pc");
+        int pc = pcv instanceof Double d ? (int) (double) d : 0;
+        return new se.krka.kahlua.vm.LuaCallFrame(this, closure, pc, names, values);
+    }
+
+    /** Closure for a snapshot frame: stock-shape, synthetic prototype with the live line. */
+    private se.krka.kahlua.vm.LuaClosure snapshotClosure(KahluaTableImpl t, se.krka.kahlua.vm.LuaClosure real) {
+        se.krka.kahlua.vm.Prototype p = new se.krka.kahlua.vm.Prototype();
+        Object src = t.rawget("src");
+        String filename = src instanceof String s
+                ? (s.startsWith("@") ? s.substring(1) : s)
+                : null;
+        p.filename = filename;
+        // stack-trace prototypes keep the full path: toStackTraceElement uses file as fileName
+        p.file = filename;
+        Object name = t.rawget("name");
+        p.name = name instanceof String s && !s.isEmpty() ? s : p.filename;
+        p.lines = intArrayOf(t.rawget("lines"));
+        p.numParams = 0;
+        p.locvars = new String[0];
+        p.prototypes = new se.krka.kahlua.vm.Prototype[0];
+        return new se.krka.kahlua.vm.LuaClosure(p, null);
+    }
+
+    private static String[] arrayOfStrings(Object v) {
+        if (!(v instanceof KahluaTableImpl t)) {
+            return new String[0];
+        }
+        int n = t.size();
+        String[] out = new String[n];
+        for (int i = 0; i < n; i++) {
+            Object e = t.rawget(i + 1);
+            out[i] = e instanceof String s ? s : String.valueOf(e);
+        }
+        return out;
+    }
+
+    private static Object[] arrayOfValues(Object v) {
+        if (!(v instanceof KahluaTableImpl t)) {
+            return new Object[0];
+        }
+        int n = t.size();
+        Object[] out = new Object[n];
+        for (int i = 0; i < n; i++) {
+            out[i] = t.rawget(i + 1);
+        }
+        return out;
+    }
+
+    private static int[] intArrayOf(Object v) {
+        if (!(v instanceof KahluaTableImpl t)) {
+            return new int[0];
+        }
+        int n = t.size();
+        int[] out = new int[n];
+        for (int i = 0; i < n; i++) {
+            Object e = t.rawget(i + 1);
+            out[i] = e instanceof Double d ? d.intValue() : 0;
+        }
+        return out;
+    }
+
+    /** Runs the bridge snapshot helper; returns the frames proxy (top field = count, i=1 innermost). */
+    public KahluaTableImpl snapshot(int maxn, boolean keepLocals) {
+        checkOpen();
+        Object r = bridgeCall(snapshotRef, (double) maxn, keepLocals);
+        return r instanceof KahluaTableImpl t ? t : null;
+    }
+
+    /** Number of real Lua frames in the current call stack. */
+    public int snapshotTop() {
+        KahluaTableImpl snap = snapshot(0, false);
+        if (snap == null) {
+            return 0;
+        }
+        Object top = snap.rawget("top");
+        return top instanceof Double d ? d.intValue() : 0;
     }
 
     public Object[] doString(String chunkName, byte[] src) throws LuaException {
@@ -308,21 +457,38 @@ public final class LuaState implements AutoCloseable {
         try {
             try (Arena arena = Arena.ofConfined()) {
                 int base = gettop();
+                // errcap message handler sits below the loaded chunk: [errcap, fn]
+                LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, errcapRef);
                 MemorySegment name = cstr(arena, ("@" + chunkName).getBytes(StandardCharsets.UTF_8));
                 MemorySegment source = cstr(arena, src);
                 int status = LuaJit.callInt(LuaJit.luaL_loadbuffer, L, source, (long) src.length, name);
                 if (status == LuaJit.LUA_OK) {
-                    status = LuaJit.callInt(LuaJit.lua_pcall, L, 0, LuaJit.LUA_MULTRET, 0);
+                    status = LuaJit.callInt(LuaJit.lua_pcall, L, 0, LuaJit.LUA_MULTRET, base + 1);
                 }
                 if (status != LuaJit.LUA_OK) {
-                    LuaException e = errorFromStack(arena, null);
+                    Object errObj = Marshal.pop(L, this, base + 2);
+                    String message;
+                    String trace = null;
+                    if (errObj instanceof KahluaTableImpl frames) {
+                        lastTraceFrames = frames;
+                        lastSnapshotFrame = snapshotFrame(frames, 1);
+                        trace = traceFrom(frames);
+                        Object msgObj = frames.rawget("msg");
+                        if (msgObj instanceof String s) {
+                            message = s;
+                        } else {
+                            message = String.valueOf(bridgeCall(tostrRef, msgObj));
+                        }
+                    } else {
+                        message = errObj instanceof String s ? s : String.valueOf(errObj);
+                    }
                     settop(base);
-                    throw e;
+                    throw new LuaException(message, trace);
                 }
-                int n = gettop() - base;
+                int n = gettop() - (base + 1);
                 Object[] out = new Object[n];
                 for (int i = 0; i < n; i++) {
-                    out[i] = Marshal.pop(L, this, base + 1 + i);
+                    out[i] = Marshal.pop(L, this, base + 2 + i);
                 }
                 settop(base);
                 return out;
@@ -339,21 +505,36 @@ public final class LuaState implements AutoCloseable {
         try {
             try (Arena arena = Arena.ofConfined()) {
                 int base = gettop();
+                // errcap message handler sits below the loaded chunk: [errcap, fn]
+                LuaJit.callVoid(LuaJit.lua_rawgeti, L, LuaJit.LUA_REGISTRYINDEX, errcapRef);
                 MemorySegment name = cstr(arena, ("@" + chunkName).getBytes(StandardCharsets.UTF_8));
                 MemorySegment source = cstr(arena, src);
                 int status = LuaJit.callInt(LuaJit.luaL_loadbuffer, L, source, (long) src.length, name);
                 if (status == LuaJit.LUA_OK) {
-                    status = LuaJit.callInt(LuaJit.lua_pcall, L, 0, LuaJit.LUA_MULTRET, 0);
+                    status = LuaJit.callInt(LuaJit.lua_pcall, L, 0, LuaJit.LUA_MULTRET, base + 1);
                 }
                 if (status != LuaJit.LUA_OK) {
-                    LuaException e = errorFromStack(arena, null);
+                    Object errObj = Marshal.pop(L, this, base + 2);
+                    String message;
+                    String trace = null;
+                    if (errObj instanceof KahluaTableImpl frames) {
+                        trace = traceFrom(frames);
+                        Object msgObj = frames.rawget("msg");
+                        if (msgObj instanceof String s) {
+                            message = s;
+                        } else {
+                            message = String.valueOf(bridgeCall(tostrRef, msgObj));
+                        }
+                    } else {
+                        message = errObj instanceof String s ? s : String.valueOf(errObj);
+                    }
                     settop(base);
-                    throw e;
+                    throw new LuaException(message, trace);
                 }
-                int n = gettop() - base;
+                int n = gettop() - (base + 1);
                 byte[][] results = new byte[n][];
                 for (int i = 0; i < n; i++) {
-                    results[i] = tolstringBytes(arena, base + 1 + i);
+                    results[i] = tolstringBytes(arena, base + 2 + i);
                 }
                 settop(base);
                 return results;

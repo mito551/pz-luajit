@@ -87,11 +87,32 @@ public class KahluaThread {
     }
 
     public void doStacktraceProper(LuaCallFrame callFrame) {
-        // finished in Task 9 (Kahlua line-format trace)
+        doStacktraceProper();
     }
 
     public void doStacktraceProper() {
-        // finished in Task 9
+        if (currentError != null && state.lastTraceFrames != null) {
+            currentError.append(pzluajit.vm.LuaState.traceFrom(state.lastTraceFrames));
+        }
+    }
+
+    /** Sets currentfile/currentLine/lastCallFrame from the last failed call's trace. */
+    private void recordErrorState() {
+        se.krka.kahlua.j2se.KahluaTableImpl frames = state.lastTraceFrames;
+        if (frames == null) {
+            return;
+        }
+        Object f = frames.rawget(1);
+        if (f instanceof se.krka.kahlua.j2se.KahluaTableImpl t && !"C".equals(t.rawget("what"))) {
+            Object shortSrc = t.rawget("short");
+            if (shortSrc instanceof String s) {
+                currentfile = s.startsWith("@") ? s.substring(1) : s;
+            }
+            if (t.rawget("line") instanceof Double d) {
+                currentLine = (int) (double) d;
+            }
+            lastCallFrame = state.lastSnapshotFrame;
+        }
     }
 
     public void debugException(Throwable t) {
@@ -267,7 +288,9 @@ public class KahluaThread {
     }
 
     private void countError() {
+        recordErrorState();
         startErrorMessage();
+        doStacktraceProper();
         flushErrorMessage();
     }
 

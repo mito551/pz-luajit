@@ -29,8 +29,25 @@ public final class LuaClosure {
 
     public KahluaTable env;
 
-    // Stock-consumed members; minimal stubs until Task 9.
+    // Stock-consumed members.
     public boolean isBuiltInFunction() { return false; }
-    public java.lang.StackTraceElement toStackTraceElement(int level) { return null; }
-    public String toString2(int level) { return null; }
+
+    private int lineAt(int level) {
+        int idx = Math.max(level - 1, 0);
+        int[] lines = prototype.lines;
+        return lines != null && idx < lines.length ? lines[idx] : 0;
+    }
+
+    public java.lang.StackTraceElement toStackTraceElement(int level) {
+        String name = prototype.name != null ? prototype.name : "main chunk";
+        return new java.lang.StackTraceElement(prototype.filename, name, prototype.file, lineAt(level));
+    }
+
+    public String toString2(int level) {
+        if (isBuiltInFunction()) {
+            return "function " + prototype.name + ":" + prototype.file;
+        }
+        int line = lineAt(level);
+        return "function: " + (prototype.name != null ? prototype.name : "?") + " -- file: " + prototype.file + " line # " + line;
+    }
 }
