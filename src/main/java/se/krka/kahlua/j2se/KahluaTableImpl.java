@@ -32,6 +32,7 @@ import static pzluajit.ffi.LuaJit.LUA_REGISTRYINDEX;
  * stock byte format exactly (pinned by TableWireTest).
  */
 public final class KahluaTableImpl implements KahluaTable {
+    public static final String PZLUAJIT = "1";
     public static final int MAX_NESTING = 256;
     public static final String NESTING_EXCEEDED_MESSAGE = "lua table nesting exceeded";
 
@@ -41,23 +42,7 @@ public final class KahluaTableImpl implements KahluaTable {
     /** proxy id in the state's proxy tables; -1 until assigned. */
     public int id;
 
-    public final Map<Object, Object> delegate = new AbstractMap<>() {
-        @Override public Set<Entry<Object, Object>> entrySet() { return KahluaTableImpl.this.entrySet(); }
-        @Override public Object get(Object key) { return rawget(key); }
-        @Override public Object put(Object key, Object value) {
-            Object old = rawget(key);
-            rawset(key, value);
-            return old;
-        }
-        @Override public Object remove(Object key) {
-            Object old = rawget(key);
-            rawset(key, null);
-            return old;
-        }
-        @Override public boolean containsKey(Object key) { return rawget(key) != null; }
-        @Override public int size() { return KahluaTableImpl.this.size(); }
-        @Override public void clear() { wipe(); }
-    };
+    public final Map<Object, Object> delegate = new pzluajit.vm.TableDelegate(this);
 
     private KahluaTable metatable;
     private KahluaTable reloadReplace;
@@ -209,8 +194,8 @@ public final class KahluaTableImpl implements KahluaTable {
 
     public KahluaTableIterator iterator() {
         List<Object> keys = keySnapshot();
-        if (keys.isEmpty()) return new TableIterator(this, null);
-        return new TableIterator(this, keys.toArray());
+        if (keys.isEmpty()) return new pzluajit.vm.TableIterator(this, null);
+        return new pzluajit.vm.TableIterator(this, keys.toArray());
     }
 
     public void wipe() {
@@ -419,47 +404,15 @@ public final class KahluaTableImpl implements KahluaTable {
         LuaJit.lua_rawgeti_ptr(l, LUA_REGISTRYINDEX, ref);
     }
 
-    private Set<Entry<Object, Object>> entrySet() {
+    public Set<Entry<Object, Object>> entrySet() {
         Map<Object, Object> out = new LinkedHashMap<>();
         for (Object k : keySnapshot()) out.put(k, rawget(k));
         return out.entrySet();
     }
 
     /** Snapshot iteration like the stock anonymous iterator: keys fixed at creation, values read live. */
-    private static final class TableIterator implements KahluaTableIterator {
-        private final KahluaTableImpl t;
-        private final Object[] keys;
-        private Object curKey;
-        private Object curValue;
-        private int keyIndex;
-
-        TableIterator(KahluaTableImpl t, Object[] keys) {
-            this.t = java.util.Objects.requireNonNull(t);
-            this.keys = keys;
-        }
-
-        public boolean advance() {
-            if (keys == null || keyIndex >= keys.length) {
-                curKey = null;
-                curValue = null;
-                return false;
-            }
-            curKey = keys[keyIndex];
-            curValue = t.delegate.get(curKey);
-            keyIndex++;
-            return true;
-        }
-
-        public Object getKey() { return curKey; }
-        public Object getValue() { return curValue; }
-
-        public int call(se.krka.kahlua.vm.LuaCallFrame frame, int n) {
-            if (advance()) {
-                return frame.push(getKey(), getValue());
-            }
-            return 0;
-        }
-    }
+    // TableIterator moved to pzluajit.vm.TableIterator: the swapped KahluaTableImpl must
+    // carry no nestmates — the game jar's stock KahluaTableImpl$1 would resolve instead.
 
     // GameWindow string codec replicas (byte-identical to stock).
 

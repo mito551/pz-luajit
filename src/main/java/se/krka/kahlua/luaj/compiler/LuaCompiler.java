@@ -18,6 +18,7 @@ import pzluajit.vm.LuaState;
  * returns the proxy closure. Bytecode chunks (first byte \27) are rejected.
  */
 public class LuaCompiler implements JavaFunction {
+    public static final String PZLUAJIT = "1";
 
     public static boolean rewriteEvents;
 

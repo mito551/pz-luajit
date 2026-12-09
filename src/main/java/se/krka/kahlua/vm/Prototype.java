@@ -1,6 +1,7 @@
 package se.krka.kahlua.vm;
 
 public final class Prototype {
+    public static final String PZLUAJIT = "1";
     public String name;
     public String file;
     public String filename;
