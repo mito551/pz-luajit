@@ -183,6 +183,18 @@ class ForeignTableTest {
         assertEquals("a=1,b=x,c=true", r[1]);
     }
 
+    /** D13: # of a foreign table is its own len(), in the interpreter and in a compiled loop (patched VM). */
+    @Test
+    void lengthIsJavaLen() throws Exception {
+        fixture = new ForeignFixture();
+        fixture.rawset(1.0, "one");
+        fixture.rawset(2.0, "two");
+        fixture.rawset("k", "v");
+        Object[] r = portOnly("local n = 0\nfor i = 1, 200 do n = n + #ft end\nreturn #ft, n", "t.lua");
+        assertEquals(3.0, r[1]);
+        assertEquals(600.0, r[2]);
+    }
+
     @Test
     void ipairsStopsAtFirstNil() throws Exception {
         fixture = new ForeignFixture();
@@ -236,5 +248,23 @@ class ForeignTableTest {
         Object[] r = both("local f, t = pairs({x = 5})\nlocal k, v = f(t, nil)\nreturn k, v", "t.lua");
         assertEquals("x", r[1]);
         assertEquals(5.0, r[2]);
+    }
+
+    @Test
+    void newindexErrorPropagatesExceptionMessage() throws Exception {
+        ForeignFixture readonly = new ForeignFixture() {
+            @Override
+            public void rawset(Object key, Object value) {
+                throw new IllegalStateException("readonly-foreign-table");
+            }
+        };
+        state.setGlobal("ro", readonly);
+        se.krka.kahlua.vm.LuaClosure c = se.krka.kahlua.luaj.compiler.LuaCompiler.loadstring(
+                "local ok, err = pcall(function() ro.k = 'assigned-value' end)\nreturn ok, err", "t.lua", env);
+        Object[] r = caller.pcall(thread, c);
+        assertEquals(Boolean.TRUE, r[0]);
+        assertEquals(Boolean.FALSE, r[1]);
+        assertTrue(String.valueOf(r[2]).contains("readonly-foreign-table"),
+                "expected exception message, not assigned value: " + r[2]);
     }
 }

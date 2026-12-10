@@ -1,4 +1,4 @@
--- expect: diverge D1
+-- expect: same
 local t = {}
 t.a = 1
 t.b = 2

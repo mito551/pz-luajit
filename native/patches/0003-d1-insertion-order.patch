@@ -1,0 +1,162 @@
+diff -ru c/src/lib_base.c d/src/lib_base.c
+--- c/src/lib_base.c	2026-12-10 16:08:59.321129660 +0100
++++ d/src/lib_base.c	2026-12-10 16:11:25.752138997 +0100
+@@ -7,6 +7,7 @@
+ */
+ 
+ #include <stdio.h>
++#include <stdlib.h>  /* pz-luajit D1: qsort */
+ 
+ #define lib_base_c
+ #define LUA_LIB
+@@ -202,6 +203,42 @@
+   return 1;
+ }
+ 
++/* pz-luajit D1: keys in Kahlua's pairs order (array part ascending, then the hash part in insertion order) as an
++** array, or nothing when the native order is that already (fewer than two live hash keys). Used by bridge.lua's pairs.
++*/
++static int pzkorder_cmp(const void *a, const void *b)
++{
++  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
++  return x < y ? -1 : x > y;
++}
++
++LJLIB_CF(pzkorder)
++{
++  GCtab *t = lj_lib_checktab(L, 1);
++  uint32_t hmask = t->hmask, asize = t->asize, i, n = 0, na = 0, k = 0;
++  Node *node = noderef(t->node);
++  uint64_t *ord;
++  GCtab *out;
++  TValue *arr;
++  if (hmask == 0) return 0;
++  for (i = 0; i <= hmask; i++) if (!tvisnil(&node[i].val)) n++;
++  if (n < 2) return 0;
++  for (i = 0; i < asize; i++) if (!tvisnil(arrayslot(t, i))) na++;
++  ord = lj_mem_newvec(L, n, uint64_t);
++  for (i = 0; i <= hmask; i++)
++    if (!tvisnil(&node[i].val)) ord[k++] = ((uint64_t)tabseq(t)[i] << 32) | i;
++  qsort(ord, n, sizeof(uint64_t), pzkorder_cmp);
++  out = lj_tab_new(L, n+na+1, 0);  /* No GC step between here and the push: t and node stay put. */
++  arr = tvref(out->array);
++  k = 1;
++  for (i = 0; i < asize; i++)
++    if (!tvisnil(arrayslot(t, i))) setnumV(&arr[k++], (lua_Number)i);
++  for (i = 0; i < n; i++) copyTV(L, &arr[k++], &node[(uint32_t)ord[i]].key);
++  lj_mem_freevec(G(L), ord, n, uint64_t);
++  settabV(L, L->top++, out);
++  return 1;
++}
++
+ LJLIB_CF(rawequal)		LJLIB_REC(.)
+ {
+   cTValue *o1 = lj_lib_checkany(L, 1);
+diff -ru c/src/lj_tab.c d/src/lj_tab.c
+--- c/src/lj_tab.c	2026-12-10 16:08:59.324123559 +0100
++++ d/src/lj_tab.c	2026-12-10 16:11:12.086765117 +0100
+@@ -42,7 +42,7 @@
+   if (hbits > LJ_MAX_HBITS)
+     lj_err_msg(L, LJ_ERR_TABOV);
+   hsize = 1u << hbits;
+-  node = lj_mem_newvec(L, hsize, Node);
++  node = (Node *)lj_mem_new(L, nodebytes(hsize));
+   setmref(t->node, node);
+   setfreetop(t, node, &node[hsize]);
+   t->hmask = hsize-1;
+@@ -66,6 +66,7 @@
+     setnilV(&n->key);
+     setnilV(&n->val);
+   }
++  memset(tabseq(t), 0, (size_t)(hmask+2)*sizeof(uint32_t));  /* pz-luajit D1 */
+ }
+ 
+ /* Clear array part of table. */
+@@ -197,6 +198,7 @@
+       if (tvistab(&n->val)) setnilV(&n->val); /* Replace nil value marker. */
+       setmref(n->next, next == NULL? next : (Node *)((char *)next + d));
+     }
++    memcpy(tabseq(t), tabseq(kt), (size_t)(hmask+2)*sizeof(uint32_t));  /* pz-luajit D1 */
+   }
+   return t;
+ }
+@@ -216,7 +218,7 @@
+ void LJ_FASTCALL lj_tab_free(global_State *g, GCtab *t)
+ {
+   if (t->hmask > 0)
+-    lj_mem_freevec(g, noderef(t->node), t->hmask+1, Node);
++    lj_mem_free(g, noderef(t->node), nodebytes(t->hmask+1));
+   if (t->asize > 0 && LJ_MAX_COLOSIZE != 0 && t->colo <= 0)
+     lj_mem_freevec(g, tvref(t->array), t->asize, TValue);
+   if (LJ_MAX_COLOSIZE != 0 && t->colo)
+@@ -233,6 +235,9 @@
+   Node *oldnode = noderef(t->node);
+   uint32_t oldasize = t->asize;
+   uint32_t oldhmask = t->hmask;
++  /* pz-luajit D1: keys keep their insertion numbers across a rehash. */
++  /* ponytail: a table's counter wraps after 2^32 new keys, order then restarts; renumber on rehash if that ever matters */
++  uint32_t *oldseq = oldhmask > 0 ? tabseq(t) : NULL;
+   if (asize > oldasize) {  /* Array part grows? */
+     TValue *array;
+     uint32_t i;
+@@ -258,6 +263,7 @@
+   if (hbits) {
+     newhpart(L, t, hbits);
+     clearhpart(t);
++    if (oldseq) tabseq(t)[t->hmask+1] = oldseq[oldhmask+1];
+   } else {
+     global_State *g = G(L);
+     setmref(t->node, &g->nilnode);
+@@ -283,11 +289,16 @@
+     uint32_t i;
+     for (i = 0; i <= oldhmask; i++) {
+       Node *n = &oldnode[i];
+-      if (!tvisnil(&n->val))
+-	copyTV(L, lj_tab_set(L, t, &n->key), &n->val);
++      if (!tvisnil(&n->val)) {
++	TValue *v = lj_tab_set(L, t, &n->key);
++	Node *nb = noderef(t->node);
++	copyTV(L, v, &n->val);
++	if (t->hmask > 0 && (Node *)v >= nb && (Node *)v <= nb + t->hmask)
++	  tabseq(t)[(Node *)v - nb] = oldseq[i];  /* Node.val is the node's first field. */
++      }
+     }
+     g = G(L);
+-    lj_mem_freevec(g, oldnode, oldhmask+1, Node);
++    lj_mem_free(g, oldnode, nodebytes(oldhmask+1));
+   }
+ }
+ 
+@@ -458,6 +469,7 @@
+       freenode->val = n->val;
+       freenode->key = n->key;
+       freenode->next = n->next;
++      tabseq(t)[freenode - nodebase] = tabseq(t)[n - nodebase];  /* pz-luajit D1: the number moves with its key. */
+       setmref(n->next, NULL);
+       setnilV(&n->val);
+       /* Rechain pseudo-resurrected string keys with colliding hashes. */
+@@ -503,6 +515,10 @@
+   n->key.u64 = key->u64;
+   if (LJ_UNLIKELY(tvismzero(&n->key)))
+     n->key.u64 = 0;
++  {  /* pz-luajit D1: Kahlua's tables are LinkedHashMaps; number the new key. */
++    uint32_t *s = tabseq(t);
++    s[n - noderef(t->node)] = ++s[t->hmask+1];
++  }
+   lj_gc_anybarriert(L, t);
+   lj_assertL(tvisnil(&n->val), "new hash slot is not empty");
+   return &n->val;
+diff -ru c/src/lj_tab.h d/src/lj_tab.h
+--- c/src/lj_tab.h	2026-12-10 16:08:59.324144712 +0100
++++ d/src/lj_tab.h	2026-12-10 16:11:12.086594056 +0100
+@@ -50,6 +50,10 @@
+ #define hashgcref(t, r)		hashlohi((t), gcrefu(r), gcrefu(r) + HASH_BIAS)
+ #endif
+ 
++/* pz-luajit D1: the hash part block holds hsize nodes, then hsize uint32 insertion numbers, then the table's counter. */
++#define nodebytes(hsize)	((size_t)(hsize)*(sizeof(Node)+sizeof(uint32_t)) + sizeof(uint32_t))
++#define tabseq(t)	((uint32_t *)(noderef((t)->node) + (t)->hmask + 1))
++
+ #define hsize2hbits(s)	((s) ? ((s)==1 ? 1 : 1+lj_fls((uint32_t)((s)-1))) : 0)
+ 
+ LJ_FUNCA GCtab *lj_tab_new(lua_State *L, uint32_t asize, uint32_t hbits);

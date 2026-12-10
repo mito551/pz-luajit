@@ -10,7 +10,7 @@ local nat = {
 	rawequal = rawequal, select = select, unpack = unpack, type = type,
 	tonumber = tonumber, tostring = tostring, ipairs = ipairs, pairs = pairs,
 	collectgarbage = collectgarbage, getfenv = getfenv, setfenv = setfenv,
-	assert = assert,
+	assert = assert, pzkorder = pzkorder,
 	string = string, table = table, math = math, coroutine = coroutine,
 	debug = debug, next = next,
 }
@@ -134,9 +134,10 @@ local function fznew(id)
 			nat.error(v, 0)
 		end,
 		__newindex = function(tt, k, v)
-			local ok = fz.fzset(tt, k, v)
-			if not ok then nat.error(v, 0) end
+			local ok, err = fz.fzset(tt, k, v)
+			if not ok then nat.error(err, 0) end
 		end,
+		__len = fz.fzlen,   -- D13: honoured by the patched VM because of __pzforeign
 		__pzforeign = id,
 	}
 	nat.setmetatable(t, mt)
@@ -207,11 +208,20 @@ local function tostringshim(v)
 	return slot.tostring(v)
 end
 
+-- D11: Kahlua has no hex strings in tonumber without a base ("0x10" -> nil).
+local function tonumbershim(v, base)
+	if base == nil and nat.type(v) == "string" and nat.string.find(v, "^%s*[-+]?0[xX]") then
+		return nil
+	end
+	return nat.tonumber(v, base)
+end
+
 local function buildString()
 	local t = {}
 	for k, v in nat.pairs(nat.string) do t[k] = v end
 	t.dump = nil
 	t.sub = strshim("sub")
+	t.len = strshim("len")   -- D4: UTF-16 units, as # in the patched VM
 	t.byte = strshim("byte")
 	t.reverse = strshim("reverse")
 	t.upper = strshim("upper")
@@ -277,7 +287,7 @@ local function rebuild()
 	g.select = nat.select
 	g.unpack = nat.unpack
 	g.type = nat.type
-	g.tonumber = nat.tonumber
+	g.tonumber = tonumbershim
 	g.ipairs = nat.ipairs
 	g.pairs = nat.pairs
 	g.collectgarbage = nat.collectgarbage
@@ -286,8 +296,13 @@ local function rebuild()
 	g.assert = nat.assert
 	g.tostring = tostringshim
 	g.string = buildString()
+	-- s:f() looks up the shared string metatable, not g.string: point it there, or PZ's
+	-- s:contains/split/trim and the Kahlua-semantics shims are missing on method calls.
+	nat.getmetatable("").__index = g.string
 	g.table = buildTable()
 	local fznext = slot.fznext
+	local korder, rawget = nat.pzkorder, nat.rawget
+	g.pzkorder = nil
 	local pf = function(t)
 		local mt = nat.getmetatable(t)
 		if mt ~= nil and mt.__pzforeign ~= nil then
@@ -300,7 +315,20 @@ local function rebuild()
 				return k, t[k]
 			end, t, nil
 		end
-		return nat.pairs(t)
+		-- D1: Kahlua tables are LinkedHashMaps. The patched VM numbers new keys; pzkorder returns
+		-- nothing when the native order already matches (fewer than two live hash keys).
+		local keys = korder and korder(t)
+		if keys == nil then return nat.pairs(t) end
+		local i = 0
+		return function()
+			while true do
+				i = i + 1
+				local k = keys[i]
+				if k == nil then return nil end
+				local v = rawget(t, k)
+				if v ~= nil then return k, v end   -- removed during the loop: skipped, as in Kahlua
+			end
+		end, t, nil
 	end
 	local fi = function(t)
 		local mt = nat.getmetatable(t)
@@ -342,8 +370,8 @@ local function classDefaultMt()
 		nat.error(v, 0)
 	end
 	mt.__newindex = function(o, k, v)
-		local ok = mt.classset(o, k, v)
-		if not ok then nat.error("attempted index of non-table", 0) end
+		local ok, err = mt.classset(o, k, v)
+		if not ok then nat.error(err or "attempted index of non-table", 0) end
 	end
 	return mt
 end

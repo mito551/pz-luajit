@@ -31,11 +31,12 @@ JVM_ARGS=()
 # AGENT=1 runs the whole suite through the delivery agent: shadows come from the
 # agent jar's shadow/ store via the transformer, build/classes keeps only pzluajit.
 if [ "${AGENT:-}" = "1" ]; then
-  rm -rf "$ROOT/build/agent-classes"
+  rm -rf "$ROOT/build/agent-classes" "$ROOT/build/agent-home"
   cp -r "$ROOT/build/classes" "$ROOT/build/agent-classes"
   rm -rf "$ROOT/build/agent-classes/se"
+  mkdir -p "$ROOT/build/agent-home"
   MAIN_CP="$ROOT/build/agent-classes"
-  JVM_ARGS=(-javaagent:"$ROOT/build/pz-luajit.jar")
+  JVM_ARGS=(-Duser.home="$ROOT/build/agent-home" -javaagent:"$ROOT/build/pz-luajit.jar")
 fi
 cd "$PZ_GAME"
 exec "$JAVA" --enable-native-access=ALL-UNNAMED "${JVM_ARGS[@]}" \

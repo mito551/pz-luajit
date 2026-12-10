@@ -159,4 +159,48 @@ class TraceTest {
         int oracleDelta = pzluajit.oracle.KahluaOracle.pcallErrorRunErrorCountDelta();
         assertEquals(oracleDelta, delta);
     }
+
+    @Test
+    void doStringRawRecordsLastFailureAndClearsStaleJavaCause() throws Exception {
+        JavaFunction boom = (frame, nargs) -> {
+            throw new IllegalStateException("java-boom");
+        };
+        state.setGlobal("boom", boom);
+        Object[] r = state.pcall(load("boom()", "first.lua"));
+        assertEquals(Boolean.FALSE, r[0]);
+        assertInstanceOf(IllegalStateException.class, state.lastFailure().cause());
+
+        assertThrows(pzluajit.vm.LuaException.class, () ->
+                state.doStringRaw("raw.lua", "local x = nil\nreturn x.y".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        pzluajit.vm.LuaFailure f = state.lastFailure();
+        assertNotNull(f);
+        assertNull(f.cause(), "doStringRaw must clear stale lastJavaThrowable");
+        assertEquals("raw.lua", f.file());
+        assertEquals(2, f.line());
+        assertNotNull(f.topFrame());
+        assertTrue(f.trace().contains("at raw.lua:2"), f.trace());
+    }
+
+    @Test
+    void coroutineGetObjectFromStackReadsSnapshotLocals() throws Exception {
+        // Mirrors StarlitLibrary Reflection.lua:156:
+        //   getCoroutineObjStack(coroutine, getLocalVarStackIndex(callframe, i))
+        String src = "local alpha, beta = 42, 'hello'\nlocal function f() local r = probe() return r end\nf()\n";
+        final java.util.Map<String, Object> seen = new java.util.LinkedHashMap<>();
+        JavaFunction probe = (frame, nargs) -> {
+            Coroutine co = thread.getCurrentCoroutine();
+            LuaCallFrame outer = co.getCallFrame(0);
+            for (int i = 0; i < outer.getLocalVarCount(); i++) {
+                String name = outer.getLocalVarName(i);
+                int stackIdx = outer.getLocalVarStackIndex(i);
+                seen.put(name, co.getObjectFromStack(stackIdx));
+            }
+            return frame.push(1.0);
+        };
+        state.setGlobal("probe", probe);
+        Object[] r = caller.pcall(thread, load(src, "starlit.lua"), new Object[0]);
+        assertEquals(Boolean.TRUE, r[0]);
+        assertEquals(42.0, seen.get("alpha"));
+        assertEquals("hello", seen.get("beta"));
+    }
 }

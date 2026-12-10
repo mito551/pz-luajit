@@ -117,15 +117,15 @@ JavaFunction from the scratch registration, `special`/`raises` as noted.
 
 | # | Behaviour | Kahlua | LuaJIT | Status |
 |---|---|---|---|---|
-| D1 | `pairs` order on non-array keys | insertion order | hash order | not shimmed (performance; pinned by `d1_pairs_order`) |
-| D2 | `%` with negative operand | truncates (7%-3==1) | floors (-2) | pinned by `d2_mod_negative` |
-| D3 | `#` on table with holes | 2 for {1,2,nil,4} | 4 | pinned by `d3_len_holes` |
-| D4 | `#"é"`, `1e15 .. ""` | 1; "1.0E15" | 2; "1e+15" | operators, not shimmed (pinned by `d4_string_encoding`) |
+| D1 | `pairs` order on non-array keys | insertion order | hash order | caught: the patched VM numbers new hash keys (`native/patches/0003`), `pairs` walks the array part ascending, then the hash keys in insertion order (`pzkorder`); left: integer keys in the array part are ascending, not inserted order, and a key set to nil then set again keeps its old place (`d1_pairs_order*` expect same) |
+| D2 | `%` with negative operand | truncates (7%-3==1) | floors (-2) | caught: `native/patches/0001` truncates in the interpreter, constant folding, the JIT and the parser (`x - trunc(x/y)*y`); `d2_mod*` expect same |
+| D3 | `#` on table with holes | 2 for {1,2,nil,4} | 4 | approximated: `native/patches/0004` runs Kahlua's own search (binary search over [0, 2*entries], then a walk) for tables of up to 64 slots, interpreter and JIT; larger tables keep LuaJIT's border, which agrees when 1..n has no holes (`d3_len*` expect same) |
+| D4 | `#"é"`, `1e15 .. ""` | 1; "1.0E15" | 2; "1e+15" | approximated: `native/patches/0005` flags non-ASCII strings at creation and `#` counts their UTF-16 units (a malformed byte counts 1); every default number-to-string (`..`, `tostring`, `table.concat`) follows KahluaUtil.numberToString (long below 1e14, else Java's Double.toString via the shortest round-trip digits); `string.len` shimmed alike (`d4_*` expect same) |
 | D5 | `tostring(number)` non-integers | Java format | LuaJIT format | shimmed (integer \|x\|<=2^31-1 fast path, stock fallback) |
 | D6 | string fns on non-ASCII | UTF-16 units, Java upper/lower | bytes, ASCII | shimmed: ASCII fast path, non-ASCII -> stock StringLib |
 | D7 | error message/trace text | Kahlua format incl. Java class names | LuaJIT format | message stays LuaJIT; Kahlua line-format trace in Task 9 |
 | D8 | `bytecodeloader` / bytecode chunks | loads Kahlua bytecode | raises | raises "bytecode not supported" (pinned by `LibTest.bytecodeRejected`) |
-| D11 | `tonumber("0x10")` | nil | 16 | LuaJIT 5.2 hex literals on (no LUAJIT_ENABLE_LUA52COMPAT toggle for tonumber) — pinned by `d11_tonumber_hex` |
+| D11 | `tonumber("0x10")` | nil | 16 | shimmed: a string starting with `0x` and no base returns nil (`tonumbershim` in bridge.lua; `d11_tonumber_hex` now expects same) |
 | D12 | call-stack depth with tail calls | tail-called frame stays visible | LuaJIT eliminates tail-called frames | operators, not replicable — stacks are shallower; found in Task 9 (`getCallframeTop`) |
 
 ## Investigated, NOT divergent
@@ -148,6 +148,6 @@ JavaFunction from the scratch registration, `special`/`raises` as noted.
   "loader constraint violation" on coroutine metamethods) are treated as oracle-unavailable;
   only the mine side is asserted. Single-loader real game unaffected.
 
-| D13 | `#` on a foreign `KahluaTable` (PZNetKahluaTableImpl etc.) reaching Lua | `KahluaUtil.len` binary search over rawget can be nonzero | front table is empty → `0` | not changed (documented in Task 11) |
+| D13 | `#` on a foreign `KahluaTable` (PZNetKahluaTableImpl etc.) reaching Lua | `KahluaUtil.len` binary search over rawget can be nonzero | front table is empty → `0` | caught: `native/patches/0002` honours `__len` on tables whose metatable has `__pzforeign` (plain tables still ignore it, `d13_len_plain_mt`); the front table's `__len` is the object's `len()` (`ForeignTableTest.lengthIsJavaLen`) |
 
 | D14 | Numeric f-suffix literals (`0.0f`, `1F`) | accepted (lexer tolerates Java-style float suffix) | `malformed number near '0.0f'` | shim: on loadbuffer failure with "malformed number", strip `(?<=\d)[fF]\b` once and retry (LibTest.fSuffixNumbersLoad; found via server ISFluidEmptyAction.lua:48) |

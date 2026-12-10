@@ -1,7 +1,5 @@
 package se.krka.kahlua.vm;
 
-import se.krka.kahlua.j2se.KahluaTableImpl;
-
 /** Proxy for a Lua thread (coroutine) living in the native LuaJIT state. */
 public class Coroutine {
     public static final String PZLUAJIT = "1";
@@ -47,30 +45,34 @@ public class Coroutine {
     }
 
     public se.krka.kahlua.vm.LuaCallFrame currentCallFrame() {
-        if (!isRoot()) {
-            return null;
-        }
-        return getCallFrame(state.snapshotTop() - 1);
+        return isRoot() ? state.callFrameAt(state.callFrameCount() - 1) : null;
     }
 
     public se.krka.kahlua.vm.LuaCallFrame getCallFrame(int depth) {
         if (!isRoot()) {
             return null;
         }
-        KahluaTableImpl snap = state.snapshot(0, true);
-        int top = snap.rawget("top") instanceof Double d ? (int) (double) d : 0;
-        int idx = top - depth; // Kahlua index 0 = outermost = snapshot index top
-        if (idx < 1 || idx > top) {
-            return null;
+        LuaCallFrame frame = state.callFrameAt(depth);
+        if (frame != null) {
+            int n = frame.getLocalVarCount();
+            Object[] stack = new Object[n];
+            for (int i = 0; i < n; i++) {
+                stack[i] = frame.getLocalValue(i);
+            }
+            this.objectStack = stack;
         }
-        return state.snapshotFrame(snap, idx);
+        return frame;
     }
 
     public int getCallframeTop() {
-        return isRoot() ? state.snapshotTop() : 0;
+        return isRoot() ? state.callFrameCount() : 0;
     }
 
-    public Object getObjectFromStack(int index) { return null; }
+    public Object getObjectFromStack(int index) {
+        return (objectStack != null && index >= 0 && index < objectStack.length)
+                ? objectStack[index]
+                : null;
+    }
     public int getTop() { return getCallframeTop(); }
 
     // Stock-consumed VM-internal members; minimal stubs until Task 9.

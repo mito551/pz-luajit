@@ -1,0 +1,117 @@
+diff -ru b/src/lj_meta.c c/src/lj_meta.c
+--- b/src/lj_meta.c	2026-12-10 16:07:17.372094372 +0100
++++ c/src/lj_meta.c	2026-12-10 16:08:59.385318280 +0100
+@@ -387,11 +387,22 @@
+ }
+ 
+ /* Helper for LEN. __len metamethod. */
++/* pz-luajit D13: Kahlua ignores __len on Lua tables (d10) but the front table of a Java KahluaTable answers
++** # through its own len(): __len counts on a table only when its metatable carries __pzforeign.
++*/
++int lj_meta_pzforeign(lua_State *L, GCtab *mt)
++{
++  cTValue *v = mt ? lj_tab_getstr(mt, lj_str_newlit(L, "__pzforeign")) : NULL;
++  return v && !tvisnil(v);
++}
++
+ TValue * LJ_FASTCALL lj_meta_len(lua_State *L, cTValue *o)
+ {
+   cTValue *mo = lj_meta_lookup(L, o, MM_len);
++  if (!LJ_52 && tvistab(o) && !lj_meta_pzforeign(L, tabref(tabV(o)->metatable)))
++    mo = niltv(L);
+   if (tvisnil(mo)) {
+-    if (LJ_52 && tvistab(o))
++    if (tvistab(o))
+       tabref(tabV(o)->metatable)->nomm |= (uint8_t)(1u<<MM_len);
+     else
+       lj_err_optype(L, o, LJ_ERR_OPLEN);
+diff -ru b/src/lj_meta.h c/src/lj_meta.h
+--- b/src/lj_meta.h	2026-12-10 16:07:17.372113503 +0100
++++ c/src/lj_meta.h	2026-12-10 16:08:59.385211345 +0100
+@@ -30,6 +30,7 @@
+ 			    cTValue *rc, BCReg op);
+ LJ_FUNCA TValue *lj_meta_cat(lua_State *L, TValue *top, int left);
+ LJ_FUNCA TValue * LJ_FASTCALL lj_meta_len(lua_State *L, cTValue *o);
++LJ_FUNC int lj_meta_pzforeign(lua_State *L, GCtab *mt);
+ LJ_FUNCA TValue *lj_meta_equal(lua_State *L, GCobj *o1, GCobj *o2, int ne);
+ LJ_FUNCA TValue * LJ_FASTCALL lj_meta_equal_cd(lua_State *L, BCIns ins);
+ LJ_FUNCA TValue *lj_meta_comp(lua_State *L, cTValue *o1, cTValue *o2, int op);
+diff -ru b/src/lj_record.c c/src/lj_record.c
+--- b/src/lj_record.c	2026-12-10 16:07:17.372490309 +0100
++++ c/src/lj_record.c	2026-12-10 16:08:59.385593837 +0100
+@@ -1193,6 +1193,9 @@
+   RecordIndex ix;
+   ix.tab = tr;
+   copyTV(J->L, &ix.tabv, tv);
++  if (!LJ_52 && tvistab(tv) && tabref(tabV(tv)->metatable) &&
++      !lj_meta_pzforeign(J->L, tabref(tabV(tv)->metatable)))  /* pz-luajit D13 */
++    tabref(tabV(tv)->metatable)->nomm |= (uint8_t)(1u<<MM_len);  /* As lj_meta_len would: guard the bit. */
+   if (lj_record_mm_lookup(J, &ix, MM_len)) {
+     BCReg func = rec_mm_prep(J, lj_cont_ra);
+     TRef *base = J->base + func;
+@@ -1208,7 +1211,7 @@
+ #endif
+     lj_record_call(J, func, 2);
+   } else {
+-    if (LJ_52 && tref_istab(tr))
++    if (tref_istab(tr))  /* pz-luajit D13: tables take the 5.2 path too */
+       return emitir(IRTI(IR_ALEN), tr, TREF_NIL);
+     lj_trace_err(J, LJ_TRERR_NOMM);
+   }
+@@ -2449,8 +2452,6 @@
+   case BC_LEN:
+     if (tref_isstr(rc))
+       rc = emitir(IRTI(IR_FLOAD), rc, IRFL_STR_LEN);
+-    else if (!LJ_52 && tref_istab(rc))
+-      rc = emitir(IRTI(IR_ALEN), rc, TREF_NIL);
+     else
+       rc = rec_mm_len(J, rc, rcv);
+     break;
+diff -ru b/src/vm_x64.dasc c/src/vm_x64.dasc
+--- b/src/vm_x64.dasc	2026-12-10 16:07:17.430718441 +0100
++++ c/src/vm_x64.dasc	2026-12-10 16:08:59.386038586 +0100
+@@ -1082,16 +1082,13 @@
+   |  call extern lj_meta_len		// (lua_State *L, TValue *o)
+   |  // NULL (retry) or TValue * (metamethod) returned in eax (RC).
+   |  mov BASE, L:RB->base
+-#if LJ_52
++  |// pz-luajit D13: the 5.2 path for tables in every mode (lj_meta_len decides).
+   |  test RC, RC
+   |  jne ->vmeta_binop			// Binop call for compatibility.
+   |  movzx RDd, PC_RD
+   |  mov TAB:CARG1, [BASE+RD*8]
+   |  cleartp TAB:CARG1
+   |  jmp ->BC_LEN_Z
+-#else
+-  |  jmp ->vmeta_binop			// Binop call for compatibility.
+-#endif
+   |
+   |//-- Bit operator metamethods -------------------------------------------
+   |
+@@ -3352,12 +3349,10 @@
+     |2:
+     |  cmp ITYPEd, LJ_TTAB; jne ->vmeta_len
+     |  mov TAB:CARG1, TAB:RD
+-#if LJ_52
+-    |  mov TAB:RB, TAB:RD->metatable
++    |  mov TAB:RB, TAB:RD->metatable	// pz-luajit D13: __len check in every mode.
+     |  cmp TAB:RB, 0
+     |  jnz >9
+     |3:
+-#endif
+     |->BC_LEN_Z:
+     |  mov RB, BASE			// Save BASE.
+     |  call extern lj_tab_len		// (GCtab *t)
+@@ -3370,12 +3365,10 @@
+     |  mov BASE, RB			// Restore BASE.
+     |  movzx RAd, PC_RA
+     |  jmp <1
+-#if LJ_52
+     |9:  // Check for __len.
+     |  test byte TAB:RB->nomm, 1<<MM_len
+     |  jnz <3
+     |  jmp ->vmeta_len			// 'no __len' flag NOT set: check.
+-#endif
+     break;
+ 
+   /* -- Binary ops -------------------------------------------------------- */

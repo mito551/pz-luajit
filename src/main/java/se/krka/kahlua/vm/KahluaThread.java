@@ -1,9 +1,7 @@
 package se.krka.kahlua.vm;
 
 import java.io.PrintStream;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.IdentityHashMap;
 import java.util.HashMap;
 
 import pzluajit.vm.LuaState;
@@ -44,7 +42,6 @@ public class KahluaThread {
     private final Platform platform;
     private final KahluaTable environment;
     private final PrintStream out;
-    private final IdentityHashMap<Class<?>, KahluaTable> cachedMetatables = new IdentityHashMap<>();
     private StringBuilder currentError;
 
     public KahluaThread(Platform platform, KahluaTable environment) {
@@ -52,7 +49,7 @@ public class KahluaThread {
     }
 
     public KahluaThread(PrintStream out, Platform platform, KahluaTable environment) {
-        this.out = (out != null) ? out : new PrintStream(PrintStream.nullOutputStream());
+        this.out = (out != null) ? out : luaLog();
         this.platform = platform;
         this.environment = environment;
         this.state = ((se.krka.kahlua.j2se.KahluaTableImpl) environment).state;
@@ -80,11 +77,21 @@ public class KahluaThread {
         return currentError;
     }
 
+    /** As stock: print the error (console.txt "ERROR: General"), keep the last 40 for the error UI. */
     public void flushErrorMessage() {
         if (currentError != null) {
-            m_errors_list.add(currentError.toString());
-            errorCount++;
+            String msg = currentError.toString().stripTrailing();
             currentError = null;
+            try {
+                zombie.debug.DebugType.General.error(msg);
+            } catch (Throwable noGameLog) {   // unit tests without the game's logging
+                System.err.println(msg);
+            }
+            while (m_errors_list.size() >= 40) {
+                m_errors_list.remove(0);
+            }
+            m_errors_list.add(msg);
+            errorCount++;
         }
     }
 
@@ -93,28 +100,31 @@ public class KahluaThread {
     }
 
     public void doStacktraceProper() {
-        if (currentError != null && state.lastTraceFrames != null) {
-            currentError.append(pzluajit.vm.LuaState.traceFrom(state.lastTraceFrames));
+        pzluajit.vm.LuaFailure f = state.lastFailure();
+        if (currentError == null || f == null) {
+            return;
+        }
+        if (f.message() != null && (f.trace() == null || !f.trace().contains(f.message()))) {
+            currentError.append(f.message()).append('\n');
+        }
+        if (f.trace() != null) {
+            currentError.append(f.trace());
         }
     }
 
     /** Sets currentfile/currentLine/lastCallFrame from the last failed call's trace. */
     private void recordErrorState() {
-        se.krka.kahlua.j2se.KahluaTableImpl frames = state.lastTraceFrames;
-        if (frames == null) {
+        pzluajit.vm.LuaFailure f = state.lastFailure();
+        if (f == null || f.topFrame() == null) {
             return;
         }
-        Object f = frames.rawget(1);
-        if (f instanceof se.krka.kahlua.j2se.KahluaTableImpl t && !"C".equals(t.rawget("what"))) {
-            Object shortSrc = t.rawget("short");
-            if (shortSrc instanceof String s) {
-                currentfile = s.startsWith("@") ? s.substring(1) : s;
-            }
-            if (t.rawget("line") instanceof Double d) {
-                currentLine = (int) (double) d;
-            }
-            lastCallFrame = state.lastSnapshotFrame;
+        if (f.file() != null) {
+            currentfile = f.file();
         }
+        if (f.line() != null) {
+            currentLine = f.line();
+        }
+        lastCallFrame = f.topFrame();
     }
 
     public void debugException(Throwable t) {
@@ -148,7 +158,7 @@ public class KahluaThread {
 
     public Object tableget(Object table, Object key) {
         try {
-            return state.bridgeCall(state.tablegetRef, table, key);
+            return state.tableGet(table, key);
         } catch (RuntimeException e) {
             startErrorMessage();
             doStacktraceProper(lastCallFrame);
@@ -158,7 +168,7 @@ public class KahluaThread {
     }
 
     public void tableSet(Object table, Object key, Object value) {
-        state.bridgeCall(state.tablesetRef, table, key, value);
+        state.tableSet(table, key, value);
     }
 
     public void setmetatable(Object object, KahluaTable metatable) {
@@ -190,35 +200,13 @@ public class KahluaThread {
     }
 
     public KahluaTable getClassMetatable(Class<?> clazz) {
-        KahluaTable cached = cachedMetatables.get(clazz);
-        if (cached != null) {
-            return cached;
-        }
-        KahluaTable classMetatables = KahluaUtil.getClassMetatables(platform, environment);
-        ArrayDeque<Class<?>> queue = new ArrayDeque<>();
-        queue.add(clazz);
-        KahluaTable result = null;
-        while (!queue.isEmpty()) {
-            Class<?> cls = queue.poll();
-            result = (KahluaTable) tableget(classMetatables, cls);
-            if (result != null) {
-                break;
-            }
-            if (cls.getSuperclass() != null) {
-                queue.push(cls.getSuperclass());
-            }
-            for (Class<?> iface : cls.getInterfaces()) {
-                queue.add(iface);
-            }
-        }
-        cachedMetatables.put(clazz, result);
-        return result;
+        return state.classMetatableFor(clazz);
     }
 
     public Object[] pcall(Object function, Object[] arguments) {
         Object[] r = state.pcall(function, arguments);
         if (r[0] == Boolean.FALSE) {
-            countError();
+            countError(r);
         }
         return r;
     }
@@ -226,38 +214,43 @@ public class KahluaThread {
     public Object[] pcall(Object function) {
         Object[] r = state.pcall(function);
         if (r[0] == Boolean.FALSE) {
-            countError();
+            countError(r);
         }
         return r;
     }
 
     public void pcallvoid(Object function, Object[] arguments) {
-        if (state.pcall(function, arguments)[0] == Boolean.FALSE) {
-            countError();
+        Object[] r = state.pcall(function, arguments);
+        if (r[0] == Boolean.FALSE) {
+            countError(r);
         }
     }
 
     public void pcallvoid(Object function) {
-        if (state.pcall(function)[0] == Boolean.FALSE) {
-            countError();
+        Object[] r = state.pcall(function);
+        if (r[0] == Boolean.FALSE) {
+            countError(r);
         }
     }
 
     public void pcallvoid(Object function, Object arg1) {
-        if (state.pcall(function, arg1)[0] == Boolean.FALSE) {
-            countError();
+        Object[] r = state.pcall(function, arg1);
+        if (r[0] == Boolean.FALSE) {
+            countError(r);
         }
     }
 
     public void pcallvoid(Object function, Object arg1, Object arg2) {
-        if (state.pcall(function, arg1, arg2)[0] == Boolean.FALSE) {
-            countError();
+        Object[] r = state.pcall(function, arg1, arg2);
+        if (r[0] == Boolean.FALSE) {
+            countError(r);
         }
     }
 
     public void pcallvoid(Object function, Object arg1, Object arg2, Object arg3) {
-        if (state.pcall(function, arg1, arg2, arg3)[0] == Boolean.FALSE) {
-            countError();
+        Object[] r = state.pcall(function, arg1, arg2, arg3);
+        if (r[0] == Boolean.FALSE) {
+            countError(r);
         }
     }
 
@@ -280,7 +273,7 @@ public class KahluaThread {
     private Boolean pcallBooleanImpl(Object function, Object[] arguments) {
         Object[] r = state.pcall(function, arguments);
         if (r[0] == Boolean.FALSE) {
-            countError();
+            countError(r);
             return null;
         }
         if (r.length > 1 && r[1] instanceof Boolean b) {
@@ -289,9 +282,13 @@ public class KahluaThread {
         return null;
     }
 
-    private void countError() {
+    private void countError(Object[] r) {
         recordErrorState();
         startErrorMessage();
+        pzluajit.vm.LuaFailure f = state.lastFailure();
+        if (r.length > 1 && r[1] != null && (f == null || f.message() == null)) {
+            currentError.append(r[1]).append('\n');   // the pcall's own error value when no decoded failure carries it
+        }
         doStacktraceProper();
         flushErrorMessage();
     }
@@ -310,6 +307,15 @@ public class KahluaThread {
 
     public PrintStream getOut() {
         return out;
+    }
+
+    /** As stock: Lua print() goes to the game's Lua log (console.txt "LOG  : Lua"). */
+    private static PrintStream luaLog() {
+        try {
+            return zombie.debug.DebugType.Lua.getLogStream();
+        } catch (Throwable noGameLog) {   // unit tests without the game's logging
+            return System.out;
+        }
     }
 
     public Platform getPlatform() {

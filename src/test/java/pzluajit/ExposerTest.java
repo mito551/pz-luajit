@@ -230,4 +230,18 @@ class ExposerTest {
         // per the plan; the assert stays a one-time sanity bound, not the 3x gate.
         assertTrue(portNs < 2e9, "port exposure " + (portNs / 1e6) + "ms exceeds one-time boot sanity bound");
     }
+
+    static final class LateExposed {}
+
+    @Test
+    void classMetatableCacheInvalidatesOnNewRegistration() throws Exception {
+        var ps = portSide();
+        assertNull(ps.thread.getClassMetatable(LateExposed.class),
+                "unexposed class starts with null metatable");
+        KahluaTable cm = (KahluaTable) ps.env.rawget("__classmetatables");
+        KahluaTable customMt = new J2SEPlatform().newTable();
+        cm.rawset(LateExposed.class, customMt);
+        assertSame(customMt, ps.thread.getClassMetatable(LateExposed.class),
+                "KahluaThread.getClassMetatable must observe __classmetatables updates immediately");
+    }
 }

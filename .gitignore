@@ -2,5 +2,6 @@ LuaJIT/
 build/
 lib/
 native/*/
+!native/patches/
 spike/
 .serena/
