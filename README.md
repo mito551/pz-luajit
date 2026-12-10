@@ -42,6 +42,23 @@ Hosted co-op (the host's `ProcessBuilder`-spawned server child): verified in
 Task 14; whether `-javaagent` is forwarded to that child depends on the game's
 argument capture, see `docs/boot-log-notes.md`.
 
+### Windows
+
+On a real Windows install put `-javaagent:<path>\\pz-luajit.jar` as the **first**
+entry of `vmArgs` in `ProjectZomboid64.json` (before ZombieBuddy's
+`-agentlib:zbNative`), the same order `scripts/install-agent.sh` produces on
+Linux. Logs land in `%UserProfile%\Zomboid\pz-luajit.log`; the agent extracts
+`lua51.dll` (the mingw build under `native/windows-x86_64/`) into
+`%UserProfile%\Zomboid\pz-luajit\native\...` on first boot — the JVM needs
+`--enable-native-access=ALL-UNNAMED`, which the launcher JSON already passes.
+
+What was verified: the Windows dedicated server boots the full LuaJIT VM with
+all 9 shadow classes active (`*** SERVER STARTED ****`, `active: 9 classes,
+LuaJIT 2.1.1793383622`, error count at or below the stock baseline, clean
+stdin-quit, no hs_err). That gate ran on Linux under Wine 11.0 with the
+anonymous Steam Windows depot as a stand-in for real Windows, not on native
+Windows; a real-Windows boot is the same JVM, JRE 25, and `lua51.dll`.
+
 ## Turning it off
 
 Put `enabled=false` in `~/Zomboid/pz-luajit.properties` and restart: the agent
