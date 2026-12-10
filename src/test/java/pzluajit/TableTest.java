@@ -26,6 +26,20 @@ class TableTest {
     }
 
     @Test
+    void otherThreadTableLandsInEnvironmentState() throws Exception {
+        se.krka.kahlua.j2se.J2SEPlatform p = new se.krka.kahlua.j2se.J2SEPlatform();
+        KahluaTableImpl env = (KahluaTableImpl) p.newEnvironment();
+        Object[] out = new Object[1];
+        Thread th = new Thread(() -> {
+            LuaState.sharedFallback();   // early stats caller pins this thread to the fallback
+            out[0] = p.newTable();
+        });
+        th.start();
+        th.join();
+        assertSame(env.state, ((KahluaTableImpl) out[0]).state);
+    }
+
+    @Test
     void rawgetRawset() {
         KahluaTableImpl t = s.newTable();
         t.rawset("a", 1.0);
@@ -157,5 +171,69 @@ class TableTest {
     void globalsIsLuaGlobalsTable() throws Exception {
         run("g.lua", "x = 1");
         assertEquals(1.0, s.globals().rawget("x"));
+    }
+
+    @Test
+    void mapConstructedTablePreservesProxyIdentity() throws Exception {
+        java.util.Map<Object, Object> m = new java.util.LinkedHashMap<>();
+        m.put("a", 42.0);
+        m.put("b", "ok");
+        KahluaTableImpl t = new KahluaTableImpl(m);
+        s.setGlobal("mt", t);
+        Object[] r = run("return mt");
+        assertSame(t, r[0], "Map-constructed KahluaTableImpl must preserve 1:1 Lua proxy identity");
+        assertEquals(42.0, run("return mt.a")[0]);
+        assertEquals("ok", run("return mt.b")[0]);
+    }
+
+    @Test
+    void mapConstructedTableFallsBackWhenNoThreadLocalState() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Throwable> err = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<Object> got = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread worker = new Thread(() -> {
+            try {
+                java.util.Map<Object, Object> m = new java.util.HashMap<>();
+                m.put("k", "v");
+                KahluaTableImpl t = new KahluaTableImpl(m);
+                got.set(t.rawget("k"));
+            } catch (Throwable ex) {
+                err.set(ex);
+            }
+        });
+        worker.start();
+        worker.join();
+        assertNull(err.get(), () -> "unexpected failure: " + err.get());
+        assertEquals("v", got.get());
+    }
+
+    @Test
+    void failedRawsetLeavesNativeStackBalanced() throws Exception {
+        LuaState s2 = LuaState.create();
+        try {
+            KahluaTableImpl foreign = s2.newTable();
+            KahluaTableImpl local = s.newTable();
+            for (int i = 0; i < 64; i++) {
+                assertThrows(IllegalStateException.class, () -> local.rawset("bad", foreign));
+            }
+            assertEquals(1.0, run("return 1")[0]);
+            local.rawset("good", 7.0);
+            assertEquals(7.0, local.rawget("good"));
+        } finally {
+            s2.close();
+        }
+    }
+
+    @Test
+    void loadAndWrapSanitizesUnknownLua51EscapesAndFloatSuffixesTogether() throws Exception {
+        // Mirrors tsarslib ATAActionsTools.lua (both 0.0f and '\.') and KillCount ("\TchernoLib")
+        String src = "local x = 0.0f\nlocal a = '\\.'\nlocal b = \"\\TchernoLib\"\nlocal c = \"\\\\keep\\n\"\nreturn x, a, b, c";
+        se.krka.kahlua.vm.LuaClosure fn = s.loadAndWrap(
+                src.getBytes(java.nio.charset.StandardCharsets.UTF_8), "compat.lua", s.globals());
+        Object[] r = s.pcall(fn);
+        assertEquals(Boolean.TRUE, r[0]);
+        assertEquals(0.0, r[1]);
+        assertEquals(".", r[2]);
+        assertEquals("TchernoLib", r[3]);
+        assertEquals("\\keep\n", r[4]);
     }
 }

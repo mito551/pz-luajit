@@ -1,0 +1,52 @@
+diff -ru d/src/lj_tab.c e/src/lj_tab.c
+--- d/src/lj_tab.c	2026-12-10 16:11:12.086765117 +0100
++++ e/src/lj_tab.c	2026-12-10 16:29:06.592948351 +0100
+@@ -668,9 +668,40 @@
+ }
+ 
+ /* Compute table length. Fast path. */
++/* pz-luajit D3: Kahlua's # is KahluaUtil.len(t, 0, 2*size), a binary search, then a walk while t[n+1] ~= nil,
++** where size counts every entry. Exact here, but counting is O(slots): only tables of up to PZ_KLEN_MAX slots
++** take it; larger ones keep LuaJIT's border (both agree whenever 1..n has no holes).
++** ponytail: 64-slot ceiling; an entry count kept in the table would lift it at a cost on every store.
++*/
++#define PZ_KLEN_MAX	64
++static cTValue *klen_get(GCtab *t, int32_t i)
++{
++  if ((uint32_t)i < t->asize) return arrayslot(t, i);
++  return lj_tab_getinth(t, i);
++}
++#define klen_nil(tv)	(!(tv) || tvisnil(tv))
++static MSize kahlua_len(GCtab *t)
++{
++  int32_t lo = 0, hi = 0;
++  uint32_t i;
++  for (i = 0; i < t->asize; i++) if (!tvisnil(arrayslot(t, i))) hi++;
++  if (t->hmask) {
++    Node *node = noderef(t->node);
++    for (i = 0; i <= t->hmask; i++) if (!tvisnil(&node[i].val)) hi++;
++  }
++  hi *= 2;
++  while (lo < hi) {
++    int32_t mid = (hi + lo + 1) >> 1;
++    if (klen_nil(klen_get(t, mid))) hi = mid - 1; else lo = mid;
++  }
++  while (!klen_nil(klen_get(t, lo + 1))) lo++;
++  return (MSize)lo;
++}
++
+ MSize LJ_FASTCALL lj_tab_len(GCtab *t)
+ {
+   size_t hi = (size_t)t->asize;
++  if (t->asize + t->hmask <= PZ_KLEN_MAX) return kahlua_len(t);
+   if (hi) hi--;
+   /* In a growing array the last array element is very likely nil. */
+   if (hi > 0 && LJ_LIKELY(tvisnil(arrayslot(t, hi)))) {
+@@ -692,6 +723,7 @@
+ {
+   size_t asize = (size_t)t->asize;
+   cTValue *tv = arrayslot(t, hint);
++  if (t->asize + t->hmask <= PZ_KLEN_MAX) return kahlua_len(t);  /* pz-luajit D3 */
+   if (LJ_LIKELY(hint+1 < asize)) {
+     if (LJ_LIKELY(!tvisnil(tv) && tvisnil(tv+1))) return (MSize)hint;
+   } else if (hint+1 <= asize && LJ_LIKELY(t->hmask == 0) && !tvisnil(tv)) {

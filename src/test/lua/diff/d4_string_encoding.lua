@@ -1,2 +1,2 @@
--- expect: diverge D4
+-- expect: same
 return #"é", 1e15 .. ""

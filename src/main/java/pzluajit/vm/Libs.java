@@ -55,20 +55,8 @@ public final class Libs {
             TableLib.register(platform, scratch);
             LuaCompiler.register(scratch);
 
-            KahluaTableImpl slot = state.registryTable(state.slotRef);
-            slot.rawset("scratch", scratch);
-            slot.rawset("string", scratch.rawget("string"));
-            slot.rawset("table", scratch.rawget("table"));
-            slot.rawset("tostring", scratch.rawget("tostring"));
-        slot.rawset("fznext", state.registryFunction(state.fznextRef));
-
-            KahluaTableImpl globals = state.globals();
-            globals.wipe();
-            state.bridgeCall(state.rebuildRef);
-            state.classCmTable = (KahluaTableImpl) globals.rawget("__classmetatables");
-            globals.rawset("_G", globals);
-            globals.rawset("_VERSION",
-                    "Kahlua kahlua.major.kahlua.minor.kahlua.fix for Lua lua.version (J2SE)");
+            state.rebuildEnvironment(scratch);
+            KahluaTable globals = state.globals();
 
             byte[] stdlib;
             try {

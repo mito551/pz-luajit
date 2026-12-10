@@ -1,0 +1,28 @@
+pz-luajit: LuaJIT instead of Kahlua for Project Zomboid Build 42
+
+A -javaagent swaps Kahlua's VM core for a native LuaJIT 2.1 at class-load time. No game file is edited.
+It has to be a -javaagent listed BEFORE ZombieBuddy in ProjectZomboid64.json: ZombieBuddy loads Kahlua
+before it runs any mod, so a plain ZombieBuddy mod can no longer swap it in the same launch. Two ways to
+get the entry into the JSON:
+
+A) With ZombieBuddy (2.3.0 or newer)
+   1. Copy  mods/PZLuaJIT  into  <your Zomboid folder>/mods/   (Windows: %UserProfile%\Zomboid\mods).
+   2. Enable "pz-luajit" in the mod list and approve its jar in ZombieBuddy's prompt.
+   3. On that first launch the mod adds  -javaagent:<game>/pz-luajit.jar  as the first vmArgs entry
+      (original JSON saved once as ProjectZomboid64.json.bak-pzluajit). Restart the game: LuaJIT is active.
+   ZombieBuddy is optional: the mod has no hard dependency on it.
+
+B) Without ZombieBuddy
+   Close the game, then run (from this folder):
+     Windows:  install-pz-luajit.bat            (uses the JRE that ships with the game)
+     Linux / Proton / macOS:  ./install-pz-luajit.sh   (needs python3)
+   Both look for the Steam install automatically; otherwise pass the game folder:
+     install-pz-luajit.bat "D:\SteamLibrary\steamapps\common\ProjectZomboid"
+     ./install-pz-luajit.sh --game-dir "/path/to/ProjectZomboid"
+   Undo:  install-pz-luajit.bat /remove      ./install-pz-luajit.sh --remove
+
+Switch it off without touching the JSON: create  Zomboid/pz-luajit.properties  containing  enabled=false
+and restart the game; the agent logs "disabled by pz-luajit.properties" and the game runs stock Kahlua.
+Log: Zomboid/pz-luajit.log   (look for  "active: 9 classes, LuaJIT ...").
+
+Known differences from Kahlua are listed in README.md (pairs order, negative %, # on tables with holes, ...).

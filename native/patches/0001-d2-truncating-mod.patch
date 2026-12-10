@@ -1,0 +1,95 @@
+diff -ru a/src/lj_opt_fold.c b/src/lj_opt_fold.c
+--- a/src/lj_opt_fold.c	2026-10-30 19:07:02.000000000 +0100
++++ b/src/lj_opt_fold.c	2026-12-10 16:07:17.430293165 +0100
+@@ -1452,11 +1452,7 @@
+ {
+   int32_t k = fright->i;
+   lj_assertJ(k != 0, "integer mod 0");
+-  if (k > 0 && (k & (k-1)) == 0) {  /* i % (2^k) ==> i & (2^k-1) */
+-    fins->o = IR_BAND;
+-    fins->op2 = lj_ir_kint(J, k-1);
+-    return RETRYFOLD;
+-  }
++  UNUSED(k);  /* pz-luajit D2: no i % (2^k) ==> i & (2^k-1), wrong for a truncating % of a negative i. */
+   return NEXTFOLD;
+ }
+ 
+diff -ru a/src/lj_opt_narrow.c b/src/lj_opt_narrow.c
+--- a/src/lj_opt_narrow.c	2026-10-30 19:07:02.000000000 +0100
++++ b/src/lj_opt_narrow.c	2026-12-10 16:07:17.430128984 +0100
+@@ -567,11 +567,11 @@
+     emitir(IRTGI(IR_NE), rc, lj_ir_kint(J, 0));
+     return emitir(IRTI(IR_MOD), rb, rc);
+   }
+-  /* b % c ==> b - floor(b/c)*c */
++  /* b % c ==> b - trunc(b/c)*c (pz-luajit D2: Kahlua truncates) */
+   rb = lj_ir_tonum(J, rb);
+   rc = lj_ir_tonum(J, rc);
+   tmp = emitir(IRTN(IR_DIV), rb, rc);
+-  tmp = emitir(IRTN(IR_FPMATH), tmp, IRFPM_FLOOR);
++  tmp = emitir(IRTN(IR_FPMATH), tmp, IRFPM_TRUNC);
+   tmp = emitir(IRTN(IR_MUL), tmp, rc);
+   return emitir(IRTN(IR_SUB), rb, tmp);
+ }
+diff -ru a/src/lj_vmmath.c b/src/lj_vmmath.c
+--- a/src/lj_vmmath.c	2026-10-30 19:07:02.000000000 +0100
++++ b/src/lj_vmmath.c	2026-12-10 16:07:17.430026372 +0100
+@@ -47,9 +47,9 @@
+ ** But the current state of C compilers is a mess in this regard.
+ ** Also, this function is not performance sensitive at all.
+ */
+-LJ_NOINLINE static double lj_vm_floormul(double x, double y)
++LJ_NOINLINE static double lj_vm_truncmul(double x, double y)
+ {
+-  return lj_vm_floor(x / y) * y;
++  return trunc(x / y) * y;  /* pz-luajit D2: Kahlua's % truncates (Java). */
+ }
+ 
+ double lj_vm_foldarith(double x, double y, int op)
+@@ -59,7 +59,7 @@
+   case IR_SUB - IR_ADD: return x-y; break;
+   case IR_MUL - IR_ADD: return x*y; break;
+   case IR_DIV - IR_ADD: return x/y; break;
+-  case IR_MOD - IR_ADD: return x-lj_vm_floormul(x, y); break;
++  case IR_MOD - IR_ADD: return x-lj_vm_truncmul(x, y); break;
+   case IR_POW - IR_ADD: return pow(x, y); break;
+   case IR_NEG - IR_ADD: return -x; break;
+   case IR_ABS - IR_ADD: return fabs(x); break;
+@@ -80,11 +80,11 @@
+   uint32_t y, ua, ub;
+   /* This must be checked before using this function. */
+   lj_assertX(b != 0, "modulo with zero divisor");
++  /* pz-luajit D2: truncating modulo, the result takes the sign of a. */
+   ua = a < 0 ? ~(uint32_t)a+1u : (uint32_t)a;
+   ub = b < 0 ? ~(uint32_t)b+1u : (uint32_t)b;
+   y = ua % ub;
+-  if (y != 0 && (a^b) < 0) y = y - ub;
+-  if (((int32_t)y^b) < 0) y = ~y+1u;
++  if (a < 0) y = ~y+1u;
+   return (int32_t)y;
+ }
+ #endif
+diff -ru a/src/vm_x64.dasc b/src/vm_x64.dasc
+--- a/src/vm_x64.dasc	2026-10-30 19:07:02.000000000 +0100
++++ b/src/vm_x64.dasc	2026-12-10 16:07:17.430718441 +0100
+@@ -2645,14 +2645,16 @@
+   |  andpd xmm4, xmm2			// |x/y|
+   |  ucomisd xmm3, xmm4			// No truncation if 2^52 <= |x/y|.
+   |  jbe >1
++  |// pz-luajit D2: trunc(x/y) instead of floor(x/y) (Kahlua's % is Java's).
+   |  andnpd xmm2, xmm0			// Isolate sign bit.
++  |  movaps xmm0, xmm4			// |x/y|
+   |  addsd xmm4, xmm3			// (|x/y| + 2^52) - 2^52
+   |  subsd xmm4, xmm3
++  |  sseconst_1 xmm3, RD
++  |  cmpsd xmm0, xmm4, 1		// |x/y| < rounded?
++  |  andpd xmm0, xmm3
++  |  subsd xmm4, xmm0			// If yes, subtract 1.0: trunc(|x/y|).
+   |  orpd xmm4, xmm2			// Merge sign bit back in.
+-  |  sseconst_1 xmm2, RD
+-  |  cmpsd xmm0, xmm4, 1		// x/y < result?
+-  |  andpd xmm0, xmm2
+-  |  subsd xmm4, xmm0			// If yes, subtract 1.0.
+   |  movaps xmm0, xmm5
+   |  mulsd xmm1, xmm4
+   |  subsd xmm0, xmm1

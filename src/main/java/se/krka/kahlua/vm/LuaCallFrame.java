@@ -69,8 +69,9 @@ public class LuaCallFrame {
         return 2;
     }
 
+    /** Stock frames always carry the platform (Java functions build tables with it); the game has one. */
     public Platform getPlatform() {
-        return platform;
+        return platform != null ? platform : se.krka.kahlua.j2se.J2SEPlatform.getInstance();
     }
 
     public KahluaTable getEnvironment() {
@@ -129,7 +130,7 @@ public class LuaCallFrame {
     public int getTop() { return nArguments; }
     public void init() { }
     public boolean isLua() { return false; }
-    public int pushNil() { return 0; }
+    public int pushNil() { return push(null); }
     public void set(int index, Object value) { }
     public void setTop(int top) { }
     public java.lang.StackTraceElement toStackTraceElement() {

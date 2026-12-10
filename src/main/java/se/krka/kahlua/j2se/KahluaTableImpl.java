@@ -3,38 +3,29 @@ package se.krka.kahlua.j2se;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.util.AbstractMap;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
-import java.lang.foreign.MemorySegment;
 
-import pzluajit.ffi.LuaJit;
 import pzluajit.vm.LuaState;
-import pzluajit.vm.Marshal;
-import pzluajit.vm.Proxies;
+import pzluajit.vm.TableWireCodec;
 
 import se.krka.kahlua.vm.KahluaTable;
 import se.krka.kahlua.vm.KahluaTableIterator;
 import se.krka.kahlua.vm.KahluaUtil;
 
-import static pzluajit.ffi.LuaJit.LUA_REGISTRYINDEX;
-
 /**
  * Shadow of the stock class. Backed by a Lua table in the native state;
- * delegate is a live AbstractMap view over it. Wire save/load replicates the
- * stock byte format exactly (pinned by TableWireTest).
+ * delegate is a live AbstractMap view over it. Wire save/load delegates
+ * to {@link TableWireCodec} (pinned by TableWireTest).
  */
 public final class KahluaTableImpl implements KahluaTable {
     public static final String PZLUAJIT = "1";
-    public static final int MAX_NESTING = 256;
-    public static final String NESTING_EXCEEDED_MESSAGE = "lua table nesting exceeded";
+    public static final int MAX_NESTING = TableWireCodec.MAX_NESTING;
+    public static final String NESTING_EXCEEDED_MESSAGE = TableWireCodec.NESTING_EXCEEDED_MESSAGE;
 
     public final LuaState state;
     /** registry reference of the backing Lua table; -1 until assigned. */
@@ -47,7 +38,7 @@ public final class KahluaTableImpl implements KahluaTable {
     private KahluaTable metatable;
     private KahluaTable reloadReplace;
 
-    /** Internal: proxy created by Proxies.wrapAt for an existing Lua table. */
+    /** Internal: proxy created by CrossHeapRegistry for an existing Lua table. */
     public KahluaTableImpl(LuaState state, int ref, int id) {
         this.state = state;
         this.ref = ref;
@@ -56,83 +47,29 @@ public final class KahluaTableImpl implements KahluaTable {
 
     /** Stock constructor: creates a new Lua table in the current state and copies the map in. */
     public KahluaTableImpl(Map<Object, Object> m) {
-        this(LuaState.current(), -1, -1);
-        LuaState s = state;
-        MemorySegment l = s.L();
-        s.lock.lock();
-        try {
-            LuaJit.lua_createtable_ptr(l, 0, 0);
-            this.ref = LuaJit.luaL_ref_ptr(l, LUA_REGISTRYINDEX);
-            this.id = s.proxyNewId();
-            s.proxyByIdSet(id, new WeakReference<>(this));
-            Proxies.registerCleanable(this, s, ref, id);
-            for (Map.Entry<Object, Object> e : m.entrySet()) {
-                rawset(e.getKey(), e.getValue());
-            }
-        } finally {
-            s.lock.unlock();
-        }
+        this(LuaState.currentOrFallback(), -1, -1);
+        state.initTableFromMap(this, m);
     }
 
     public void setMetatable(KahluaTable mt) { metatable = mt; }
     public KahluaTable getMetatable() { return metatable; }
 
     public int size() {
-        state.lock.lock();
-        try {
-            MemorySegment l = state.L();
-            int base = LuaJit.lua_gettop_ptr(l);
-            rawgetSelf(l);                                    // [t]
-            int n = 0;
-            LuaJit.lua_pushnil_ptr(l);
-            while (LuaJit.lua_next_ptr(l, -2) != 0) {
-                n++;
-                LuaJit.lua_pop(l, 1);                         // keep key for next iteration
-            }
-            LuaJit.lua_settop_ptr(l, base);
-            return n;
-        } finally {
-            state.lock.unlock();
-        }
+        return state.tableSize(this);
     }
 
     public boolean isEmpty() {
-        state.lock.lock();
-        try {
-            MemorySegment l = state.L();
-            int base = LuaJit.lua_gettop_ptr(l);
-            rawgetSelf(l);
-            LuaJit.lua_pushnil_ptr(l);
-            boolean empty = LuaJit.lua_next_ptr(l, -2) == 0;
-            LuaJit.lua_settop_ptr(l, base);
-            return empty;
-        } finally {
-            state.lock.unlock();
-        }
+        return state.tableIsEmpty(this);
     }
 
     public void rawset(Object key, Object value) {
         if (key == null) throw new IllegalArgumentException("pz-luajit: nil key");
         if (key instanceof Double d && d.isNaN()) throw new IllegalArgumentException("pz-luajit: NaN key");
-        state.lock.lock();
-        try {
-            if (reloadReplace != null) {
-                reloadReplace.rawset(key, value);
-                return;
-            }
-            MemorySegment l = state.L();
-            int base = LuaJit.lua_gettop_ptr(l);
-            rawgetSelf(l);                                    // [t]
-            Marshal.push(l, state, key);
-            Marshal.push(l, state, value);
-            LuaJit.lua_rawset_ptr(l, -3);
-            LuaJit.lua_settop_ptr(l, base);
-            if (state.classCmTable == this) {
-                state.bumpClassMtGen();
-            }
-        } finally {
-            state.lock.unlock();
+        if (reloadReplace != null) {
+            reloadReplace.rawset(key, value);
+            return;
         }
+        state.tableRawSet(this, key, value);
     }
 
     public void rawset(int key, Object value) {
@@ -140,20 +77,8 @@ public final class KahluaTableImpl implements KahluaTable {
     }
 
     public Object rawget(Object key) {
-        state.lock.lock();
-        try {
-            if (reloadReplace != null) return reloadReplace.rawget(key);
-            MemorySegment l = state.L();
-            int base = LuaJit.lua_gettop_ptr(l);
-            rawgetSelf(l);                                    // [t]
-            Marshal.push(l, state, key);
-            LuaJit.lua_rawget_ptr(l, -2);                     // [t, v]
-            Object v = Marshal.pop(l, state, -1);
-            LuaJit.lua_settop_ptr(l, base);
-            return v;
-        } finally {
-            state.lock.unlock();
-        }
+        if (reloadReplace != null) return reloadReplace.rawget(key);
+        return state.tableRawGet(this, key);
     }
 
     public Object rawget(int key) {
@@ -199,12 +124,7 @@ public final class KahluaTableImpl implements KahluaTable {
     }
 
     public void wipe() {
-        state.lock.lock();
-        try {
-            for (Object k : keySnapshot()) rawset(k, null);
-        } finally {
-            state.lock.unlock();
-        }
+        state.tableWipe(this);
     }
 
     public String getString(String key) { return (String) rawget(key); }
@@ -222,243 +142,48 @@ public final class KahluaTableImpl implements KahluaTable {
     // ------------------------------------------------------------------ wire format
 
     public void save(ByteBuffer bb) throws IOException {
-        List<Object[]> entries = saveableEntries();
-        bb.putInt(entries.size());
-        for (Object[] e : entries) {
-            byte keyTag = (byte) e[0];
-            byte valueTag = (byte) e[2];
-            bb.put(keyTag);
-            saveValue(bb, keyTag, e[1]);
-            bb.put(valueTag);
-            saveValue(bb, valueTag, e[3]);
-        }
+        TableWireCodec.save(this, bb);
     }
 
     public void load(ByteBuffer bb, int version) throws IOException {
-        loadNested(bb, version, 0);
+        TableWireCodec.load(this, bb, version, 0);
     }
 
     public void load(ByteBuffer bb, int version, int nesting) throws IOException {
-        loadNested(bb, version, nesting);
+        TableWireCodec.load(this, bb, version, nesting);
     }
 
     /** Server-build descriptor (older Kahlua revision): load one tagged value. */
     public Object load(ByteBuffer bb, int version, byte tag) throws IOException {
-        return loadValue(bb, version, tag, 0);
-    }
-
-    private KahluaTableImpl loadNested(ByteBuffer bb, int version, int nesting) throws IOException {
-        int count = bb.getInt();
-        wipe();
-        if (version >= 25) {
-            for (int i = 0; i < count; i++) {
-                byte keyTag = bb.get();
-                Object key = loadValue(bb, version, keyTag, nesting);
-                byte valueTag = bb.get();
-                Object value = loadValue(bb, version, valueTag, nesting);
-                rawset(key, value);
-            }
-        } else {
-            for (int i = 0; i < count; i++) {
-                byte valueTag = bb.get();
-                String key = readStringBB(bb);
-                Object value = loadValue(bb, version, valueTag, nesting);
-                rawset(key, value);
-            }
-        }
-        return this;
-    }
-
-    private Object loadValue(ByteBuffer bb, int version, byte tag, int nesting) throws IOException {
-        switch (tag) {
-            case 0: return readStringBB(bb);
-            case 1: return bb.getDouble();
-            case 3: return bb.get() != 0 ? Boolean.TRUE : Boolean.FALSE;
-            case 2:
-                if (nesting + 1 < MAX_NESTING) {
-                    KahluaTableImpl t = state.newTable();
-                    return t.loadNested(bb, version, nesting + 1);
-                }
-                throw new RuntimeException(NESTING_EXCEEDED_MESSAGE);
-            default:
-                throw new RuntimeException("pz-luajit: unknown save tag " + tag);
-        }
-    }
-
-    private void saveValue(ByteBuffer bb, byte tag, Object v) throws IOException {
-        switch (tag) {
-            case 0: writeStringBB(bb, (String) v); break;
-            case 1: bb.putDouble((Double) v); break;
-            case 3: bb.put((Boolean) v ? (byte) 1 : (byte) 0); break;
-            case 2: ((KahluaTableImpl) v).save(bb); break;
-            default: throw new RuntimeException("pz-luajit: cannot save tag " + tag);
-        }
+        return TableWireCodec.loadValue(state, bb, version, tag);
     }
 
     public void save(DataOutputStream dos) throws IOException {
-        List<Object[]> entries = saveableEntries();
-        dos.writeInt(entries.size());
-        for (Object[] e : entries) {
-            byte keyTag = (byte) e[0];
-            byte valueTag = (byte) e[2];
-            dos.writeByte(keyTag);
-            saveValue(dos, keyTag, e[1]);
-            dos.writeByte(valueTag);
-            saveValue(dos, valueTag, e[3]);
-        }
+        TableWireCodec.save(this, dos);
     }
 
     public void load(DataInputStream dis, int version, int nesting) throws IOException {
-        loadNested(dis, version, nesting);
+        TableWireCodec.load(this, dis, version, nesting);
     }
 
     public void load(DataInputStream dis, int version) throws IOException {
-        loadNested(dis, version, 0);
+        TableWireCodec.load(this, dis, version, 0);
     }
 
     /** Server-build descriptor (older Kahlua revision): load one tagged value. */
     public Object load(DataInputStream dis, int version, byte tag) throws IOException {
-        return loadValue(dis, version, tag, 0);
-    }
-
-    private KahluaTableImpl loadNested(DataInputStream dis, int version, int nesting) throws IOException {
-        int count = dis.readInt();
-        if (version >= 25) {
-            for (int i = 0; i < count; i++) {
-                byte keyTag = dis.readByte();
-                Object key = loadValue(dis, version, keyTag, nesting);
-                byte valueTag = dis.readByte();
-                Object value = loadValue(dis, version, valueTag, nesting);
-                rawset(key, value);
-            }
-        } else {
-            for (int i = 0; i < count; i++) {
-                byte valueTag = dis.readByte();
-                String key = readStringDIS(dis);
-                Object value = loadValue(dis, version, valueTag, nesting);
-                rawset(key, value);
-            }
-        }
-        return this;
-    }
-
-    private Object loadValue(DataInputStream dis, int version, byte tag, int nesting) throws IOException {
-        switch (tag) {
-            case 0: return readStringDIS(dis);
-            case 1: return dis.readDouble();
-            case 3: return dis.readByte() != 0 ? Boolean.TRUE : Boolean.FALSE;
-            case 2:
-                if (nesting + 1 < MAX_NESTING) {
-                    KahluaTableImpl t = state.newTable();
-                    return t.loadNested(dis, version, nesting + 1);
-                }
-                throw new RuntimeException(NESTING_EXCEEDED_MESSAGE);
-            default:
-                throw new RuntimeException("pz-luajit: unknown save tag " + tag);
-        }
-    }
-
-    private void saveValue(DataOutputStream dos, byte tag, Object v) throws IOException {
-        switch (tag) {
-            case 0: writeStringDOS(dos, (String) v); break;
-            case 1: dos.writeDouble((Double) v); break;
-            case 3: dos.writeByte((Boolean) v ? 1 : 0); break;
-            case 2: ((KahluaTableImpl) v).save(dos); break;
-            default: throw new RuntimeException("pz-luajit: cannot save tag " + tag);
-        }
+        return TableWireCodec.loadValue(state, dis, version, tag);
     }
 
     // ------------------------------------------------------------------ internals
 
     private List<Object> keySnapshot() {
-        state.lock.lock();
-        try {
-            MemorySegment l = state.L();
-            int base = LuaJit.lua_gettop_ptr(l);
-            rawgetSelf(l);
-            List<Object> keys = new ArrayList<>();
-            LuaJit.lua_pushnil_ptr(l);
-            while (LuaJit.lua_next_ptr(l, -2) != 0) {
-                keys.add(Marshal.pop(l, state, -2));
-                LuaJit.lua_pop(l, 1);
-            }
-            LuaJit.lua_settop_ptr(l, base);
-            return keys;
-        } finally {
-            state.lock.unlock();
-        }
-    }
-
-    /** Saveable entries as {keyTag, key, valueTag, value} in snapshot order. */
-    private List<Object[]> saveableEntries() {
-        List<Object[]> out = new ArrayList<>();
-        for (Object k : keySnapshot()) {
-            Object v = rawget(k);
-            byte keyTag = tagOf(k);
-            byte valueTag = tagOf(v);
-            if (keyTag == -1 || valueTag == -1) continue;
-            out.add(new Object[]{keyTag, k, valueTag, v});
-        }
-        return out;
-    }
-
-    private static byte tagOf(Object v) {
-        if (v instanceof String) return 0;
-        if (v instanceof Double) return 1;
-        if (v instanceof Boolean) return 3;
-        if (v instanceof KahluaTableImpl) return 2;
-        return -1;
-    }
-
-    private void rawgetSelf(MemorySegment l) {
-        LuaJit.lua_rawgeti_ptr(l, LUA_REGISTRYINDEX, ref);
+        return state.tableKeySnapshot(this);
     }
 
     public Set<Entry<Object, Object>> entrySet() {
         Map<Object, Object> out = new LinkedHashMap<>();
         for (Object k : keySnapshot()) out.put(k, rawget(k));
         return out.entrySet();
-    }
-
-    /** Snapshot iteration like the stock anonymous iterator: keys fixed at creation, values read live. */
-    // TableIterator moved to pzluajit.vm.TableIterator: the swapped KahluaTableImpl must
-    // carry no nestmates — the game jar's stock KahluaTableImpl$1 would resolve instead.
-
-    // GameWindow string codec replicas (byte-identical to stock).
-
-    private static void writeStringBB(ByteBuffer bb, String s) {
-        if (s == null || s.isEmpty()) {
-            bb.putShort((short) 0);
-            return;
-        }
-        byte[] b = s.getBytes(StandardCharsets.UTF_8);
-        bb.putShort((short) b.length);
-        bb.put(b);
-    }
-
-    private static String readStringBB(ByteBuffer bb) {
-        short n = bb.getShort();
-        if (n == 0) return "";
-        byte[] b = new byte[n];
-        bb.get(b);
-        return new String(b, StandardCharsets.UTF_8);
-    }
-
-    private static void writeStringDOS(DataOutputStream dos, String s) throws IOException {
-        if (s == null) {
-            dos.writeInt(0);
-            return;
-        }
-        dos.writeInt(s.length());
-        for (int i = 0; i < s.length(); i++) dos.writeChar(s.charAt(i));
-    }
-
-    private static String readStringDIS(DataInputStream dis) throws IOException {
-        int len = dis.readInt();
-        if (len == 0) return "";
-        if (len > 65536) throw new RuntimeException("GameWindow.ReadString: string is too long, corrupted save?");
-        StringBuilder sb = new StringBuilder(len);
-        for (int i = 0; i < len; i++) sb.append(dis.readChar());
-        return sb.toString();
     }
 }

@@ -24,6 +24,17 @@ class BridgeTest {
         assertArrayEquals(new Object[]{42.0}, r);
     }
 
+    /** Stock Java functions build tables via frame.getPlatform() (VoiceManager:RecordDevices in MainOptions). */
+    @Test
+    void javaFunctionFrameHasPlatform() throws Exception {
+        s.setGlobal("f", (JavaFunction) (frame, n) -> {
+            frame.push(frame.getPlatform().newTable());
+            return 1;
+        });
+        Object[] r = s.doString("f.lua", "return type(f())".getBytes());
+        assertArrayEquals(new Object[]{"table"}, r);
+    }
+
     @Test
     void javaFunctionIdentity() throws Exception {
         JavaFunction fn = (frame, n) -> 0;
@@ -83,7 +94,7 @@ class BridgeTest {
         s.doString("g.lua", "collectgarbage() collectgarbage()".getBytes());
         int drained = s.drainReleases();
         assertTrue(drained > 0, "drained " + drained);
-        assertTrue(s.handles().size() < 100, "handles size " + s.handles().size());
+        assertTrue(s.liveHandleCount() < 100, "handles size " + s.liveHandleCount());
     }
 
     @Test
@@ -133,9 +144,17 @@ class BridgeTest {
             System.gc();
             s.doString("cycle.lua", "collectgarbage()".getBytes("UTF-8"));
             s.drainReleases();
-            size = s.handles().size();
+            size = s.liveHandleCount();
         }
         System.out.println("[crossHeapCycle] handles after collect=" + size);
-        assertTrue(size >= 1, "cross-heap cycle leak expected, Handles.size()=" + size);
+        assertTrue(size >= 1, "cross-heap cycle leak expected, liveHandleCount()=" + size);
+    }
+
+    @Test
+    void pushNilReturnsOneNilResult() throws Exception {
+        s.setGlobal("retNil", (JavaFunction) (frame, n) -> frame.pushNil());
+        Object[] r = s.doString("nil.lua", "return select('#', retNil()), retNil() == nil".getBytes("UTF-8"));
+        assertEquals(1.0, r[0], "pushNil() must push 1 nil result");
+        assertEquals(Boolean.TRUE, r[1]);
     }
 }

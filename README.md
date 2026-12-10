@@ -10,18 +10,52 @@ under Proton and Linux dedicated server.
 
 ## Install (client)
 
-1. Install [ZombieBuddy](https://github.com/zed-0xff/zombie-buddy) (2.3.4 or
-   newer) into the game folder, as you already do today.
-2. Build the agent: `./scripts/build.sh` produces `build/pz-luajit.jar`.
-3. Run `scripts/install-agent.sh` (game not running). It inserts
-   `-javaagent:Z:\...\pz-luajit.jar` as the **first** `vmArgs` entry of
-   `ProjectZomboid64.json` — it must be listed **before** ZombieBuddy's own
-   `-agentlib:zbNative` entry — and removes the AOT arguments that conflict
-   with agents (`-XX:AOTCacheOutput=`, `-Dpzoptpreloader.aotManaged`,
-   `-Xlog:aot`, `-XX:-AOTClassLinking`). A backup is kept as
-   `ProjectZomboid64.json.bak-pzluajit`.
+`./scripts/build.sh` produces `build/pz-luajit.jar` and a ready-to-share
+bundle under `build/dist/pz-luajit/`.
 
-No mod folder, no `mod.info`, no Workshop item: clients do not need the mod.
+`pz-luajit` must be the **first** agent in `ProjectZomboid64.json`'s `vmArgs`
+(ahead of ZombieBuddy's `-agentlib:zbNative` entry) because ZombieBuddy triggers
+Kahlua class loading before running any mod. On the Windows game (also under
+Proton) the entry is `-agentpath:<game>\pz-luajit-agent.dll=<game>\pz-luajit.jar`,
+not `-javaagent`: `ProjectZomboid64.exe` sits in the game root, so a first
+`-javaagent` cannot find `instrument.dll`'s `java.dll`/`jli.dll`, and copying
+those two into the game root loads `java.dll` twice, which breaks ZombieBuddy
+("platform encoding not initialized", PZ Butter rejected as invalid ZBS). The
+loader DLL (`native/loader/pz-luajit-agent.c`, shipped inside the jar) loads
+`instrument.dll` from `jre64\bin` instead. Both installers write this entry.
+Do not copy `java.dll`/`jli.dll` into the game folder. Conflicting AOT flags (`-XX:AOTCacheOutput=`, `-Dpzoptpreloader.aotManaged`,
+`-Xlog:aot`, `-XX:-AOTClassLinking`) are removed, and the original JSON is
+backed up once as `ProjectZomboid64.json.bak-pzluajit`.
+
+Two ways to install it:
+
+### Option A — With ZombieBuddy (optional)
+
+1. Copy `build/dist/pz-luajit/mods/PZLuaJIT` into your Zomboid `mods/` folder
+   (`~/Zomboid/mods/` on Linux/Proton, `%UserProfile%\Zomboid\mods\` on
+   Windows).
+2. Enable **pz-luajit** in the mod list and approve its jar in ZombieBuddy
+   (2.3.0 or newer). `PZLuaJIT` declares `loadModAfter=\ZombieBuddy` with no
+   hard `require=`, so it remains optional.
+3. On that first launch, `pzluajit.zb.Main` copies `pz-luajit.jar` next to
+   `ProjectZomboid64.json` and installs the `-javaagent` entry as the first
+   `vmArgs` item. Restart the game once: LuaJIT is active.
+
+### Option B — Without ZombieBuddy (standalone installer)
+
+Close the game, then run the script from `build/dist/pz-luajit/` (or `scripts/`):
+
+- **Windows**: `install-pz-luajit.bat [game-dir]` (uses the game's bundled
+  `jre64\bin\java.exe` — no extra runtime needed).
+- **Linux / Proton / macOS**: `./install-pz-luajit.sh [--game-dir DIR] [--jar PATH]`
+  (needs `python3`; auto-detects Proton vs native path format).
+
+Both auto-detect the Steam install, copy `pz-luajit.jar` into the game folder,
+back up `ProjectZomboid64.json` once, and insert `-javaagent` first in `vmArgs`.
+To undo, pass `/remove` (`.bat`) or `--remove` (`.sh`): only the `pz-luajit`
+entry is removed; other mods' edits stay intact.
+
+Clients connecting to a dedicated server do not need `pz-luajit` installed.
 
 ## Install (dedicated server)
 
@@ -44,11 +78,12 @@ argument capture, see `docs/boot-log-notes.md`.
 
 ### Windows
 
-On a real Windows install put `-javaagent:<path>\\pz-luajit.jar` as the **first**
+Use `install-pz-luajit.bat` (or Option A with ZombieBuddy), or manually put
+`-agentpath:<path>\\pz-luajit-agent.dll=<path>\\pz-luajit.jar` as the **first**
 entry of `vmArgs` in `ProjectZomboid64.json` (before ZombieBuddy's
-`-agentlib:zbNative`), the same order `scripts/install-agent.sh` produces on
-Linux. Logs land in `%UserProfile%\Zomboid\pz-luajit.log`; the agent extracts
-`lua51.dll` (the mingw build under `native/windows-x86_64/`) into
+`-agentlib:zbNative`; take the DLL from the jar's `native/windows-x86_64/`). Logs land
+in `%UserProfile%\Zomboid\pz-luajit.log`; the agent extracts `lua51.dll` (the
+mingw build under `native/windows-x86_64/`) into
 `%UserProfile%\Zomboid\pz-luajit\native\...` on first boot — the JVM needs
 `--enable-native-access=ALL-UNNAMED`, which the launcher JSON already passes.
 
@@ -61,11 +96,14 @@ Windows; a real-Windows boot is the same JVM, JRE 25, and `lua51.dll`.
 
 ## Turning it off
 
-Put `enabled=false` in `~/Zomboid/pz-luajit.properties` and restart: the agent
-logs `disabled by pz-luajit.properties` and the game runs stock. Any other
-safety gate (changed stock class, agent listed after ZombieBuddy, AOT cache
-arguments) also logs its reason and leaves the game stock. `--remove` of
-`install-agent.sh` restores the original launcher JSON.
+Put `enabled=false` in `~/Zomboid/pz-luajit.properties` (or
+`%UserProfile%\Zomboid\pz-luajit.properties`) and restart: the agent logs
+`disabled by pz-luajit.properties` and the game runs stock (the ZombieBuddy
+entry point also respects this switch and will not edit `ProjectZomboid64.json`
+while `enabled=false`). Any other safety gate (changed stock class, agent listed
+after ZombieBuddy, AOT cache arguments) also logs its reason and leaves the game
+stock. Run `install-pz-luajit.bat /remove` or `install-pz-luajit.sh --remove` to
+remove the `-javaagent` line from `ProjectZomboid64.json`.
 
 ## Known differences from Kahlua
 
@@ -121,8 +159,10 @@ traces and debug depth can be shorter after a tail call.
 `#` on a foreign Java `KahluaTable` (D13, network/mod tables): the front table
 is empty, so `#t` is 0 where Kahlua's binary search could return more.
 
-Java-style numeric suffixes (D14): `0.0f` is accepted (stock Kahlua parses it;
-the port strips the suffix and re-parses once).
+Java-style numeric suffixes (D14) and unknown string escapes (D15): `0.0f` and
+Lua 5.1 unknown escapes inside string literals (e.g. `'\.'`, `"\T"`) are
+accepted (stock Kahlua accepts both; on syntax error the port sanitizes them and
+re-parses once).
 
 Not different: `__eq` with a shared metatable, `#` ignoring `__len`, `-0.0`
 round-tripping as `0.0`, and the sandbox (no `io`, `ffi`, `jit`, `bit`,

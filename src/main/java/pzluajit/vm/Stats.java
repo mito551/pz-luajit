@@ -1,22 +1,16 @@
 package pzluajit.vm;
 
-import java.lang.ref.WeakReference;
-import java.nio.file.Path;
+import pzluajit.agent.AgentConfig;
+import pzluajit.agent.AgentLog;
 
-/** Task 10 Step 4 leak gate: periodic handle/proxy/Lua-heap stats when pzluajit.stats=true. */
+import java.nio.charset.StandardCharsets;
+
+/** Task 10 Step 4 leak gate: periodic handle/proxy/Lua-heap stats when stats=true in pz-luajit.properties. */
 final class Stats {
     private static volatile boolean started;
-    private static boolean enabled() {
-        try {
-            Path p = Path.of(System.getProperty("user.home"), "Zomboid", "pz-luajit.properties");
-            return java.nio.file.Files.readString(p).matches("(?s).*\\bstats=true\\b.*");
-        } catch (Throwable t) {
-            return false;
-        }
-    }
 
     static void maybeStart() {
-        if (started) {
+        if (started || !AgentConfig.loadDefault().statsEnabled()) {
             return;
         }
         synchronized (Stats.class) {
@@ -38,23 +32,14 @@ final class Stats {
                 if (s == null || s.isClosed()) {
                     continue;
                 }
-                int live = 0;
-                for (WeakReference<Object> wr : s.proxyById) {
-                    if (wr != null && wr.get() != null) {
-                        live++;
-                    }
-                }
+                int live = s.liveProxyCount();
+                int handles = s.liveHandleCount();
                 long luaKB = 0;
-                s.lock.lock();
-                try {
-                    byte[][] r = s.doStringRaw("stats", "return collectgarbage('count')".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    if (r.length > 0 && r[0] != null) {
-                        luaKB = Long.parseLong(new String(r[0]).trim());
-                    }
-                } finally {
-                    s.lock.unlock();
+                byte[][] r = s.doStringRaw("stats", "return collectgarbage('count')".getBytes(StandardCharsets.UTF_8));
+                if (r.length > 0 && r[0] != null) {
+                    luaKB = Long.parseLong(new String(r[0], StandardCharsets.UTF_8).trim());
                 }
-                pzluajit.PreMain.log("stats: handles=" + s.handles().size()
+                AgentLog.log("stats: handles=" + handles
                         + " proxies=" + live + " luaKB=" + luaKB);
             } catch (InterruptedException e) {
                 return;
