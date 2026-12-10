@@ -74,7 +74,12 @@ public final class Libs {
             try {
                 stdlib = Files.readAllBytes(Paths.get("stdlib.lua").toAbsolutePath());
             } catch (IOException e) {
-                throw new RuntimeException("pz-luajit: stdlib.lua missing", e);
+                // dedicated-server layout: stdlib.lua lives under java/
+                try {
+                    stdlib = Files.readAllBytes(Paths.get("java/stdlib.lua").toAbsolutePath());
+                } catch (IOException e2) {
+                    throw new RuntimeException("pz-luajit: stdlib.lua missing", e2);
+                }
             }
             KahluaTable env = globals;
             try {

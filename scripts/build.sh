@@ -3,6 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PZ_GAME="${PZ_GAME:-/home/mitori/.steam/steam/steamapps/common/ProjectZomboid}"
+PZ_JAR="${PZ_JAR:-$PZ_GAME/projectzomboid.jar}"
 rm -rf "$ROOT/build/classes"
 mkdir -p "$ROOT/build/classes"
 find "$ROOT/src/main/java" -name '*.java' > "$ROOT/build/main-sources.txt"
@@ -37,7 +38,7 @@ SHADOWS=(
 for n in "${SHADOWS[@]}"; do
   mkdir -p "$STAGE/shadow/$(dirname "$n")"
   cp "$ROOT/build/classes/$n.class" "$STAGE/shadow/$n.class"
-  h=$(unzip -p "$PZ_GAME/projectzomboid.jar" "$n.class" | sha256sum | cut -d' ' -f1)
+  h=$(unzip -p "$PZ_JAR" "$n.class" | sha256sum | cut -d' ' -f1)
   echo "$n $h" >> "$STAGE/shadow.idx"
 done
 cat > "$STAGE/manifest.txt" << 'EOF'
@@ -45,4 +46,4 @@ Premain-Class: pzluajit.PreMain
 Can-Redefine-Classes: true
 Can-Retransform-Classes: true
 EOF
-jar cfm "$ROOT/build/pz-luajit.jar" "$STAGE/manifest.txt" -C "$STAGE" .
+jar cfm "$ROOT/build/${PZ_OUT:-pz-luajit.jar}" "$STAGE/manifest.txt" -C "$STAGE" .

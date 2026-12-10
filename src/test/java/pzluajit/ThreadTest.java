@@ -1,5 +1,6 @@
 package pzluajit;
 
+import java.util.Arrays;
 import org.junit.jupiter.api.Test;
 import se.krka.kahlua.integration.LuaCaller;
 import se.krka.kahlua.integration.LuaReturn;
@@ -151,4 +152,21 @@ class ThreadTest {
         Coroutine c = e.thread.getCurrentCoroutine();
         assertNotNull(c);
     }
-}
+
+    @Test
+    void stockPrintWorks() throws Exception {
+        Env e = init();
+        se.krka.kahlua.vm.LuaClosure c = se.krka.kahlua.luaj.compiler.LuaCompiler.loadstring("return pcall(function() print('x') end)", "p.lua", e.env);
+        Object[] r = e.caller.pcall(e.thread, c);
+        assertEquals(Boolean.TRUE, r[0], "r=" + Arrays.toString(r));
+        assertEquals(Boolean.TRUE, r[1]);
+    }
+
+    @Test
+    void getfenvWorks() throws Exception {
+        Env e = init();
+        se.krka.kahlua.vm.LuaClosure c = se.krka.kahlua.luaj.compiler.LuaCompiler.loadstring("return getfenv(0)", "g.lua", e.env);
+        Object[] r = e.caller.pcall(e.thread, c);
+        assertEquals(Boolean.TRUE, r[0], "r=" + Arrays.toString(r));
+        assertSame(e.env, r[1]);
+    }}
