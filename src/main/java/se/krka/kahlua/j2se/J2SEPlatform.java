@@ -29,7 +29,13 @@ public final class J2SEPlatform implements Platform {
 
     @Override
     public KahluaTable newTable() {
-        return LuaState.current().newTable();
+        // Game statistics classes call this before LuaManager.init; stock newTable()
+        // needs no VM state, so fall back to a shared lazily-created state.
+        LuaState s = LuaState.current();
+        if (s == null) {
+            s = LuaState.sharedFallback();
+        }
+        return s.newTable();
     }
 
     @Override

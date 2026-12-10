@@ -149,3 +149,5 @@ JavaFunction from the scratch registration, `special`/`raises` as noted.
   only the mine side is asserted. Single-loader real game unaffected.
 
 | D13 | `#` on a foreign `KahluaTable` (PZNetKahluaTableImpl etc.) reaching Lua | `KahluaUtil.len` binary search over rawget can be nonzero | front table is empty → `0` | not changed (documented in Task 11) |
+
+| D14 | Numeric f-suffix literals (`0.0f`, `1F`) | accepted (lexer tolerates Java-style float suffix) | `malformed number near '0.0f'` | shim: on loadbuffer failure with "malformed number", strip `(?<=\d)[fF]\b` once and retry (LibTest.fSuffixNumbersLoad; found via server ISFluidEmptyAction.lua:48) |

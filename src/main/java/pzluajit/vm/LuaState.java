@@ -91,6 +91,8 @@ public final class LuaState implements AutoCloseable {
     public int fzRef;
     public int fznewRef;
     public int fznextRef;
+    /** The KahluaThread using this state; stock stdlib resolves the thread via frame.getThread(). */
+    public se.krka.kahlua.vm.KahluaThread currentKahluaThread;
 
     /** errcap frames of the most recent pcall failure (innermost first, index 1). */
     public KahluaTableImpl lastTraceFrames;
@@ -113,6 +115,17 @@ public final class LuaState implements AutoCloseable {
     private static final ThreadLocal<LuaState> CURRENT = ThreadLocal.withInitial(() -> null);
 
     /** The state of the most recent create(); stock load tag-2 nesting uses it. */
+    private static LuaState FALLBACK;
+
+    /** One shared state for early callers (game statistics) that run before any newEnvironment(). */
+    public static synchronized LuaState sharedFallback() {
+        if (FALLBACK == null) {
+            FALLBACK = create();
+        }
+        CURRENT.set(FALLBACK);
+        return FALLBACK;
+    }
+
     public static LuaState current() {
         return CURRENT.get();
     }
@@ -322,6 +335,9 @@ public final class LuaState implements AutoCloseable {
 
     /** Protected call returning Kahlua's shape: {true, results...} or {false, message, luaTrace, cause}. */
     public Object[] pcall(Object fn, Object... args) {
+        if (args == null) {
+            args = new Object[0]; // stock LuaCaller passes null varargs for no-arg calls
+        }
         checkOpen();
         takeLock();
         lock.lock();
@@ -646,8 +662,29 @@ public final class LuaState implements AutoCloseable {
                 int r = LuaJit.callInt(LuaJit.luaL_loadbuffer, L, source, (long) src.length, name);
                 if (r != LuaJit.LUA_OK) {
                     byte[] msg = tolstringBytes(arena, -1);
+                    String message = msg != null ? new String(msg, StandardCharsets.UTF_8) : "pz-luajit: load error";
                     settop(base);
-                    throw new LuaException(msg != null ? new String(msg, StandardCharsets.UTF_8) : "pz-luajit: load error", null);
+                    // D14: stock Kahlua accepts Java-style float suffixes (0.0f); LuaJIT does not.
+                    // Strip the suffix once and retry before giving up.
+                    if (message.contains("malformed number")) {
+                        String asText = new String(src, StandardCharsets.UTF_8);
+                        String sanitized = asText.replaceAll("(?<=\\d)[fF]\\b", "");
+                        if (!sanitized.equals(asText)) {
+                            r = LuaJit.callInt(LuaJit.luaL_loadbuffer, L,
+                                    cstr(arena, sanitized.getBytes(StandardCharsets.UTF_8)), (long) sanitized.length(), name);
+                            if (r == LuaJit.LUA_OK) {
+                                Marshal.push(L, this, env);
+                                LuaJit.callInt(LuaJit.lua_setfenv, L, -2);
+                                Object closure = Proxies.wrapAt(L, this, -1);
+                                settop(base);
+                                return (LuaClosure) closure;
+                            }
+                            byte[] msg2 = tolstringBytes(arena, -1);
+                            settop(base);
+                            throw new LuaException(msg2 != null ? new String(msg2, StandardCharsets.UTF_8) : "pz-luajit: load error", null);
+                        }
+                    }
+                    throw new LuaException(message, null);
                 }
                 // lua_setfenv pops the TABLE from the top and applies it to the function at idx
                 Marshal.push(L, this, env);

@@ -242,6 +242,11 @@ public final class KahluaTableImpl implements KahluaTable {
         loadNested(bb, version, nesting);
     }
 
+    /** Server-build descriptor (older Kahlua revision): load one tagged value. */
+    public Object load(ByteBuffer bb, int version, byte tag) throws IOException {
+        return loadValue(bb, version, tag, 0);
+    }
+
     private KahluaTableImpl loadNested(ByteBuffer bb, int version, int nesting) throws IOException {
         int count = bb.getInt();
         wipe();
@@ -309,6 +314,11 @@ public final class KahluaTableImpl implements KahluaTable {
 
     public void load(DataInputStream dis, int version) throws IOException {
         loadNested(dis, version, 0);
+    }
+
+    /** Server-build descriptor (older Kahlua revision): load one tagged value. */
+    public Object load(DataInputStream dis, int version, byte tag) throws IOException {
+        return loadValue(dis, version, tag, 0);
     }
 
     private KahluaTableImpl loadNested(DataInputStream dis, int version, int nesting) throws IOException {

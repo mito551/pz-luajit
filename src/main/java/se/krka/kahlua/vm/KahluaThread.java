@@ -57,6 +57,8 @@ public class KahluaThread {
         this.environment = environment;
         this.state = ((se.krka.kahlua.j2se.KahluaTableImpl) environment).state;
         this.currentCoroutine = new Coroutine(state);
+        // stock stdlib (BaseLib print/pcall/...) resolves the thread via frame.getThread()
+        state.currentKahluaThread = this;
     }
 
     public Coroutine getCurrentCoroutine() {

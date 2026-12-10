@@ -123,7 +123,9 @@ public class LuaCallFrame {
     }
 
     // Stock-consumed members; minimal stubs until Task 9.
-    public KahluaThread getThread() { return null; }
+    public KahluaThread getThread() {
+        return state == null ? null : state.currentKahluaThread;
+    }
     public int getTop() { return nArguments; }
     public void init() { }
     public boolean isLua() { return false; }
