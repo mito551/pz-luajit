@@ -13,6 +13,10 @@ Why: PZ Butter will treat pz-luajit as the priority engine, as long as mod and c
 | D14 `0.0f` literals | `LuaState.java` retry | handled |
 | D9, D10, `-0.0` | none | not divergent |
 
+## Priority from the scanner (full mod list, 4010 Lua files)
+
+Zero uses on the list: D4 (`#` of non-ASCII literals), D6, D8 bytecode, D11 (`tonumber("0x..")`): do these last. Real users: D12 call-frame introspection (StarlitLibrary, SkillRecoveryJournal, zdk, ChadOptimizer: they call `getCurrentCoroutine`, `getCoroutineCallframeStack`, `getCallframeTop`: check `LuaTraces` serves them), 86 negative-`%` candidates in 31 mods (D2), and D1 which the scanner does not detect yet. So order: D1, D2, D12 check, D13, then the rest.
+
 ## Not handled: what to change and where
 
 | D | Behaviour | Where | Change |
