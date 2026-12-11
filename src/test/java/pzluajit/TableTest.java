@@ -41,6 +41,18 @@ class TableTest {
         assertNotNull(o.rawget("OnChunkLoaded"), "method three metatables up must be found, as in stock");
     }
 
+    @Test
+    void luaInheritsMetamethodsThroughMetatableChainLikeStock() throws Exception {   // D16
+        Object[] r = run("d16.lua", "local Base = {__index = function(t, k) return 'base:' .. k end"
+                + ", __tostring = function() return 'B' end}"
+                + "; local Derived = setmetatable({}, Base); local o = setmetatable({}, Derived)"
+                + "; local hits = 0; for i = 1, 300 do if o.x == 'base:x' then hits = hits + 1 end end"
+                + "; local Late = {}; local o2 = setmetatable({}, setmetatable({}, Late))"
+                + "; for i = 1, 300 do local _ = o2.y end; Late.__index = function() return 'late' end"
+                + "; return hits, tostring(o), o2.y");
+        assertArrayEquals(new Object[]{300.0, "B", "late"}, r);
+    }
+
     static final class Indexed {}
 
     @Test

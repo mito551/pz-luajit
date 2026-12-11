@@ -1,0 +1,146 @@
+diff -ru b/src/lib_base.c c/src/lib_base.c
+--- b/src/lib_base.c	2026-12-11 23:34:44.746957359 +0100
++++ c/src/lib_base.c	2026-12-11 23:34:44.747844454 +0100
+@@ -136,6 +136,7 @@
+   if (!tvisnil(lj_meta_lookup(L, L->base, MM_metatable)))
+     lj_err_caller(L, LJ_ERR_PROTMT);
+   setgcref(t->metatable, obj2gco(mt));
++  t->nomm = 0;  /* pz-luajit D16: chain changed, drop the negative metamethod cache. */
+   if (mt) { lj_gc_objbarriert(L, t, mt); }
+   settabV(L, L->base-1-LJ_FR2, t);
+   return FFH_RES(1);
+diff -ru b/src/lj_api.c c/src/lj_api.c
+--- b/src/lj_api.c	2026-12-11 23:34:44.748744067 +0100
++++ c/src/lj_api.c	2026-12-11 23:34:44.749613593 +0100
+@@ -1026,6 +1026,7 @@
+   g = G(L);
+   if (tvistab(o)) {
+     setgcref(tabV(o)->metatable, obj2gco(mt));
++    tabV(o)->nomm = 0;  /* pz-luajit D16: chain changed, drop the negative metamethod cache. */
+     if (mt)
+       lj_gc_objbarriert(L, tabV(o), mt);
+   } else if (tvisudata(o)) {
+diff -ru b/src/lj_ffrecord.c c/src/lj_ffrecord.c
+--- b/src/lj_ffrecord.c	2026-12-11 23:34:44.745168589 +0100
++++ c/src/lj_ffrecord.c	2026-12-11 23:34:44.746069421 +0100
+@@ -258,6 +258,8 @@
+     fref = emitir(IRT(IR_FREF, IRT_PGC), tr, IRFL_TAB_META);
+     mtref = tref_isnil(mt) ? lj_ir_knull(J, IRT_TAB) : mt;
+     emitir(IRT(IR_FSTORE, IRT_TAB), fref, mtref);
++    /* pz-luajit D16: the table's metatable chain changed: drop its negative metamethod cache. */
++    emitir(IRT(IR_FSTORE, IRT_U8), emitir(IRT(IR_FREF, IRT_PGC), tr, IRFL_TAB_NOMM), lj_ir_kint(J, 0));
+     if (!tref_isnil(mt))
+       emitir(IRT(IR_TBAR, IRT_NIL), tr, 0);
+     J->base[0] = tr;
+diff -ru b/src/lj_meta.c c/src/lj_meta.c
+--- b/src/lj_meta.c	2026-12-11 23:34:44.739740116 +0100
++++ c/src/lj_meta.c	2026-12-11 23:34:44.740662150 +0100
+@@ -48,13 +48,34 @@
+   }
+ }
+ 
++/* pz-luajit D16: Kahlua's fork finds a metamethod through the metatable's own metatable chain
++** (its KahluaTableImpl.rawget recurses into the metatable), so a class inherits __index, __eq,
++** __tostring, ... from its base. __gc and __mode keep LuaJIT's direct lookup.
++** A negative cache bit is only set on a metatable without a metatable: an ancestor gaining a key
++** cannot clear its descendants' bits. setmetatable clears the target's bits (its chain changed).
++*/
++cTValue *lj_meta_chain_getstr(GCtab *mt, GCstr *name, MMS mm)
++{
++  int n;
++  for (n = 0; mt && n < LJ_MAX_IDXCHAIN; n++) {
++    cTValue *mo = lj_tab_getstr(mt, name);
++    if (mo && !tvisnil(mo))
++      return mo;
++    if (mm == MM_gc || mm == MM_mode)
++      break;
++    mt = tabref(mt->metatable);
++  }
++  return NULL;  /* Absent, or a cycle longer than LJ_MAX_IDXCHAIN. */
++}
++
+ /* Negative caching of a few fast metamethods. See the lj_meta_fast() macro. */
+ cTValue *lj_meta_cache(GCtab *mt, MMS mm, GCstr *name)
+ {
+-  cTValue *mo = lj_tab_getstr(mt, name);
++  cTValue *mo = lj_meta_chain_getstr(mt, name, mm);
+   lj_assertX(mm <= MM_FAST, "bad metamethod %d", mm);
+-  if (!mo || tvisnil(mo)) {  /* No metamethod? */
+-    mt->nomm |= (uint8_t)(1u<<mm);  /* Set negative cache flag. */
++  if (!mo) {  /* No metamethod? */
++    if (!tabref(mt->metatable) || mm == MM_gc || mm == MM_mode)
++      mt->nomm |= (uint8_t)(1u<<mm);  /* Set negative cache flag. */
+     return NULL;
+   }
+   return mo;
+@@ -71,7 +92,7 @@
+   else
+     mt = tabref(basemt_obj(G(L), o));
+   if (mt) {
+-    cTValue *mo = lj_tab_getstr(mt, mmname_str(G(L), mm));
++    cTValue *mo = lj_meta_chain_getstr(mt, mmname_str(G(L), mm), mm);  /* pz-luajit D16 */
+     if (mo)
+       return mo;
+   }
+diff -ru b/src/lj_meta.h c/src/lj_meta.h
+--- b/src/lj_meta.h	2026-12-11 23:34:44.741545919 +0100
++++ c/src/lj_meta.h	2026-12-11 23:34:44.742410329 +0100
+@@ -11,6 +11,7 @@
+ /* Metamethod handling */
+ LJ_FUNC void lj_meta_init(lua_State *L);
+ LJ_FUNC cTValue *lj_meta_cache(GCtab *mt, MMS mm, GCstr *name);
++LJ_FUNC cTValue *lj_meta_chain_getstr(GCtab *mt, GCstr *name, MMS mm);
+ LJ_FUNC cTValue *lj_meta_lookup(lua_State *L, cTValue *o, MMS mm);
+ #if LJ_HASFFI
+ LJ_FUNC int lj_meta_tailcall(lua_State *L, cTValue *tv);
+diff -ru b/src/lj_record.c c/src/lj_record.c
+--- b/src/lj_record.c	2026-12-11 23:34:44.743295986 +0100
++++ c/src/lj_record.c	2026-12-11 23:34:44.744211931 +0100
+@@ -1153,6 +1153,36 @@
+     mix.val = 0;
+     mix.idxchain = 0;
+     ix->mobj = lj_record_idx(J, &mix);
++    /* pz-luajit D16: on a miss, follow the metatable's metatable chain (see lj_meta_cache),
++    ** guarding every link: a trace stays valid only while the chain it saw is unchanged.
++    ** Tables' __len stays direct (D13 honours it only on __pzforeign metatables).
++    */
++    if (mm != MM_gc && mm != MM_mode && !(mm == MM_len && tref_istab(ix->tab))) {
++      GCtab *link = mt;
++      int n = 0;
++      while (tref_isnil(ix->mobj)) {
++	GCtab *up = tabref(link->metatable);
++	TRef upref = emitir(IRT(IR_FLOAD, IRT_TAB), mix.tab, IRFL_TAB_META);
++	if (!up) {
++	  emitir(IRTG(IR_EQ, IRT_TAB), upref, lj_ir_knull(J, IRT_TAB));
++	  break;
++	}
++	if (++n >= LJ_MAX_IDXCHAIN)
++	  lj_trace_err(J, LJ_TRERR_IDXLOOP);
++	emitir(IRTG(IR_EQ, IRT_TAB), upref, lj_ir_ktab(J, up));
++	mo = lj_tab_getstr(up, mmstr);
++	if (mo && !tvisnil(mo))
++	  copyTV(J->L, &ix->mobjv, mo);
++	link = up;
++	mix.tab = lj_ir_ktab(J, up);
++	settabV(J->L, &mix.tabv, up);
++	setstrV(J->L, &mix.keyv, mmstr);
++	mix.key = lj_ir_kstr(J, mmstr);
++	mix.val = 0;
++	mix.idxchain = 0;
++	ix->mobj = lj_record_idx(J, &mix);
++      }
++    }
+     return !tref_isnil(ix->mobj);  /* 1 if metamethod found, 0 if not. */
+   }
+   return 0;  /* No metamethod. */
+diff -ru b/src/vm_x64.dasc c/src/vm_x64.dasc
+--- b/src/vm_x64.dasc	2026-12-11 23:34:44.750499246 +0100
++++ c/src/vm_x64.dasc	2026-12-11 23:34:44.751427212 +0100
+@@ -1320,6 +1320,7 @@
+   |  mov TAB:RA, [BASE+8]
+   |  checktab TAB:RA, ->fff_fallback
+   |  mov TAB:RB->metatable, TAB:RA
++  |  mov byte TAB:RB->nomm, 0		// pz-luajit D16: chain changed.
+   |  mov PC, [BASE-8]
+   |  mov [BASE-16], TAB:TMPR			// Return original table.
+   |  test byte TAB:RB->marked, LJ_GC_BLACK	// isblack(table)
