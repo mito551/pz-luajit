@@ -34,6 +34,13 @@ class TableTest {
         assertNull(((KahluaTableImpl) r[1]).rawget("absent"));
     }
 
+    @Test
+    void rawgetFallbackWalksWholeMetatableChainLikeStock() throws Exception {
+        KahluaTableImpl o = (KahluaTableImpl) run("chain.lua", "local Base = {OnChunkLoaded = function() end}"
+                + "; local Mid = setmetatable({}, Base); return setmetatable({}, setmetatable({}, Mid))")[0];
+        assertNotNull(o.rawget("OnChunkLoaded"), "method three metatables up must be found, as in stock");
+    }
+
     static final class Indexed {}
 
     @Test
