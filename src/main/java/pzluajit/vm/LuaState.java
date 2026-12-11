@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -22,6 +23,7 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 public final class LuaState implements AutoCloseable {
     private static final boolean THREADCHECK = Boolean.getBoolean("pzluajit.threadcheck");
+    private static final long CROSS_STATE_WAIT_MS = 5_000;
     private static final Map<Long, LuaState> STATES = new ConcurrentHashMap<>();
 
     // Thread-local: the verifier thread creates its own environment concurrently with
@@ -67,7 +69,7 @@ public final class LuaState implements AutoCloseable {
     LuaFrame enter() {
         checkOpen();
         takeLock();
-        lock.lock();
+        acquire();
         try {
             checkOpen();
             return new LuaFrame(LuaJit.getTop(L));
@@ -555,6 +557,37 @@ public final class LuaState implements AutoCloseable {
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Locks this state. A thread already holding another state's lock (a table crossing between
+     * states) waits at most CROSS_STATE_WAIT_MS and then throws: two threads crossing in opposite
+     * directions get a Lua error instead of a frozen game.
+     * ponytail: a fixed wait; a lock holder legitimately busier than that also gets the error.
+     */
+    private void acquire() {
+        if (lock.isHeldByCurrentThread() || !holdsOtherState()) {
+            lock.lock();
+            return;
+        }
+        try {
+            if (lock.tryLock(CROSS_STATE_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                return;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        throw new IllegalStateException("pz-luajit: timed out reaching a table of another Lua state"
+                + " (another thread holds that state and may be waiting on this one)");
+    }
+
+    private boolean holdsOtherState() {
+        for (LuaState o : STATES.values()) {
+            if (o != this && o.lock.isHeldByCurrentThread()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void takeLock() {

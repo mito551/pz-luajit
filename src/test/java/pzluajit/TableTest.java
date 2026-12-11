@@ -235,6 +235,27 @@ class TableTest {
     }
 
     @Test
+    void oppositeCrossStateReadsErrorInsteadOfDeadlocking() throws Exception {
+        LuaState s2 = LuaState.create();
+        KahluaTableImpl a = s.newTable();
+        KahluaTableImpl b = s2.newTable();
+        s.setGlobal("other", b);
+        s2.setGlobal("other", a);
+        byte[] loop = "for i = 1, 200000 do local _ = other.x end".getBytes("UTF-8");
+        Thread t1 = new Thread(() -> { try { s.doString("l1.lua", loop); } catch (RuntimeException ignored) { } });
+        Thread t2 = new Thread(() -> { try { s2.doString("l2.lua", loop); } catch (RuntimeException ignored) { } });
+        t1.setDaemon(true);
+        t2.setDaemon(true);
+        t1.start();
+        t2.start();
+        t1.join(60_000);
+        t2.join(60_000);
+        // A deadlocked state cannot even be closed: leave it to the daemon threads.
+        assertFalse(t1.isAlive() || t2.isAlive(), "threads crossing states in opposite directions deadlocked");
+        s2.close();
+    }
+
+    @Test
     void setMetatableAcrossStatesKeepsIdentityAndJavaLookups() throws Exception {
         LuaState s2 = LuaState.create();
         try {

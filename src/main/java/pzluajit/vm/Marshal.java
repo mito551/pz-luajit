@@ -27,8 +27,8 @@ public final class Marshal {
             s.bridge.pushJavaFunction(l, fn);
         } else if (v instanceof KahluaTableImpl t && t.state != s) {
             // Another state's table crosses as a foreign front: same Java object, live reads/writes
-            // through its own state. ponytail: the upcall takes that state's lock while holding this
-            // one; two threads crossing in opposite directions at once could deadlock.
+            // through its own state. The upcall takes that state's lock while holding this one;
+            // LuaState.acquire() bounds that wait, so opposite crossings error instead of deadlocking.
             s.bridge.pushForeignTable(l, t);
         } else if (v instanceof KahluaTableImpl t) {
             pushProxy(l, s, t.state, t.ref);
