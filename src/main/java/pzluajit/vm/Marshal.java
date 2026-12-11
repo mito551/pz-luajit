@@ -25,6 +25,11 @@ public final class Marshal {
             LuaJit.pushString(l, str);
         } else if (v instanceof JavaFunction fn) {
             s.bridge.pushJavaFunction(l, fn);
+        } else if (v instanceof KahluaTableImpl t && t.state != s) {
+            // Another state's table crosses as a foreign front: same Java object, live reads/writes
+            // through its own state. ponytail: the upcall takes that state's lock while holding this
+            // one; two threads crossing in opposite directions at once could deadlock.
+            s.bridge.pushForeignTable(l, t);
         } else if (v instanceof KahluaTableImpl t) {
             pushProxy(l, s, t.state, t.ref);
         } else if (v instanceof LuaClosure c) {
@@ -92,7 +97,7 @@ public final class Marshal {
 
     private static void pushProxy(MemorySegment l, LuaState s, LuaState proxyState, int ref) {
         if (proxyState != s) {
-            throw new IllegalStateException("pz-luajit: value belongs to another Lua state");
+            throw new IllegalStateException("pz-luajit: a Lua function or coroutine cannot cross into another Lua state");
         }
         LuaJit.rawGetI(l, LuaJit.LUA_REGISTRYINDEX, ref);
     }

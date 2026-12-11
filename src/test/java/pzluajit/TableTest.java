@@ -215,12 +215,35 @@ class TableTest {
     }
 
     @Test
-    void otherStateRejected() throws Exception {
+    void otherStateTableCrossesLiveAndFunctionsAreRejected() throws Exception {
         LuaState s2 = LuaState.create();
         try {
             KahluaTableImpl t = s.newTable();
-            IllegalStateException ex = assertThrows(IllegalStateException.class, () -> s2.setGlobal("t", t));
-            assertTrue(ex.getMessage().contains("another Lua state"), ex.getMessage());
+            t.rawset("a", 1.0);
+            s2.setGlobal("t", t);
+            Object[] r = s2.doString("x.lua", "t.b = 2; return t.a, t".getBytes("UTF-8"));
+            assertEquals(1.0, r[0]);
+            assertSame(t, r[1], "a crossed table comes back as the same Java object");
+            assertEquals(2.0, t.rawget("b"), "writes from the other state land in the original table");
+
+            LuaClosure fn = (LuaClosure) run("f.lua", "return function() end")[0];
+            IllegalStateException ex = assertThrows(IllegalStateException.class, () -> s2.setGlobal("f", fn));
+            assertTrue(ex.getMessage().contains("cannot cross"), ex.getMessage());
+        } finally {
+            s2.close();
+        }
+    }
+
+    @Test
+    void setMetatableAcrossStatesKeepsIdentityAndJavaLookups() throws Exception {
+        LuaState s2 = LuaState.create();
+        try {
+            KahluaTableImpl t = s.newTable();
+            KahluaTableImpl mt = s2.newTable();          // e.g. a table built in the fallback state
+            mt.rawset("OnChunkLoaded", "method");
+            t.setMetatable(mt);                           // threw IllegalStateException before
+            assertSame(mt, t.getMetatable());
+            assertEquals("method", t.rawget("OnChunkLoaded"), "Java rawget walks into the other state's table");
         } finally {
             s2.close();
         }
@@ -269,7 +292,7 @@ class TableTest {
     void failedRawsetLeavesNativeStackBalanced() throws Exception {
         LuaState s2 = LuaState.create();
         try {
-            KahluaTableImpl foreign = s2.newTable();
+            Object foreign = s2.doString("f.lua", "return function() end".getBytes("UTF-8"))[0];  // cannot cross
             KahluaTableImpl local = s.newTable();
             for (int i = 0; i < 64; i++) {
                 assertThrows(IllegalStateException.class, () -> local.rawset("bad", foreign));

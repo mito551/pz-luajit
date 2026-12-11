@@ -164,6 +164,15 @@ Lua 5.1 unknown escapes inside string literals (e.g. `'\.'`, `"\T"`) are
 accepted (stock Kahlua accepts both; on syntax error the port sanitizes them and
 re-parses once).
 
+Metamethods are inherited through a metatable's own metatable (D16), as in the
+game's Kahlua: `setmetatable(o, setmetatable({}, Base))` finds `Base.__index`,
+`Base.__tostring`, ... (plain Lua only looks at `o`'s direct metatable).
+
+A table from another Lua state (for example one built before the game
+environment existed) can be passed into Lua and used as a metatable from Java:
+it crosses as a live view of the same object. Lua functions and coroutines
+cannot cross between states.
+
 Not different: `__eq` with a shared metatable, `#` ignoring `__len`, `-0.0`
 round-tripping as `0.0`, and the sandbox (no `io`, `ffi`, `jit`, `bit`,
 `debug`, `require`, `load`/`loadfile`/`dofile`, `os.execute`, bytecode in
