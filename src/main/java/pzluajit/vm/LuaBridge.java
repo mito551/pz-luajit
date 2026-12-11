@@ -429,6 +429,15 @@ final class LuaBridge {
         }
     }
 
+    /** Lua's own limit on __index/__newindex chains (lvm.c MAXTAGLOOP). */
+    private static final int MAXTAGLOOP = 100;
+
+    /** Next hop of a handler chain, as Lua does it: the raw field of t's metatable, not of t. */
+    private static Object nextHandler(KahluaTableImpl t, String event) {
+        KahluaTable mt = t.getMetatable();
+        return mt instanceof KahluaTableImpl m ? m.delegate.get(event) : null;
+    }
+
     /** Pushes (false, msg): the bridge.lua upcall error shape. */
     private static int fail(MemorySegment l, LuaState s, Object msg) {
         Marshal.push(l, s, Boolean.FALSE);
@@ -545,14 +554,16 @@ final class LuaBridge {
             return fail(l, state, "attempt to index a userdata value");
         }
         Object op = mt.rawget("__index");
-        while (op instanceof KahluaTableImpl t) {
-            Object v = t.rawget(k);
+        for (int hops = 0; op instanceof KahluaTableImpl t; op = nextHandler(t, "__index")) {
+            if (++hops > MAXTAGLOOP) {
+                return fail(l, state, "loop in gettable");
+            }
+            Object v = t.delegate.get(k);
             if (v != null) {
                 Marshal.push(l, state, Boolean.TRUE);
                 Marshal.push(l, state, v);
                 return 2;
             }
-            op = t.rawget("__index");
         }
         if (op instanceof JavaFunction fn) {
             Object[] r = state.pcall(fn, o, k);
@@ -572,14 +583,15 @@ final class LuaBridge {
             return fail(l, state, "attempted index of non-table");
         }
         Object op = mt.rawget("__newindex");
-        while (op instanceof KahluaTableImpl t) {
-            Object ex = t.rawget(k);
-            if (ex != null) {
+        for (int hops = 0; op instanceof KahluaTableImpl t; op = nextHandler(t, "__newindex")) {
+            if (++hops > MAXTAGLOOP) {
+                return fail(l, state, "loop in settable");
+            }
+            if (t.delegate.get(k) != null) {
                 t.rawset(k, v);
                 Marshal.push(l, state, Boolean.TRUE);
                 return 1;
             }
-            op = t.rawget("__newindex");
         }
         if (op instanceof JavaFunction fn) {
             Object[] r = state.pcall(fn, o, k, v);

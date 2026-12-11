@@ -26,6 +26,30 @@ class TableTest {
     }
 
     @Test
+    void rawgetFallbackStopsAtOneLevelOnMetatableCycles() throws Exception {
+        Object[] r = run("cyc.lua", "local C = {}; C.__index = C; setmetatable(C, C)"
+                + "; local A, B = {}, {x = 1}; setmetatable(A, B); setmetatable(B, A); return C, A");
+        assertNull(((KahluaTableImpl) r[0]).rawget("absent"));
+        assertEquals(1.0, ((KahluaTableImpl) r[1]).rawget("x"));
+        assertNull(((KahluaTableImpl) r[1]).rawget("absent"));
+    }
+
+    static final class Indexed {}
+
+    @Test
+    void classIndexFollowsMetatableChainWithoutHanging() throws Exception {
+        KahluaTableImpl env = (KahluaTableImpl) new se.krka.kahlua.j2se.J2SEPlatform().newEnvironment();
+        LuaState es = env.state;
+        es.setGlobal("obj", new Indexed());   // pushed before its class metatable exists: dispatches via classidx
+        Object[] r = es.doString("ci.lua", ("local Base = {inherited = 'b'}; Base.__index = Base"
+                + "; local T = setmetatable({own = 't'}, Base); return {__index = T}").getBytes("UTF-8"));
+        ((KahluaTableImpl) env.rawget("__classmetatables")).rawset(Indexed.class, r[0]);
+        Object[] out = assertTimeoutPreemptively(java.time.Duration.ofSeconds(5), () ->
+                es.doString("ci2.lua", "return obj.own, obj.inherited, obj.missing".getBytes("UTF-8")));
+        assertArrayEquals(new Object[]{"t", "b", null}, out);
+    }
+
+    @Test
     void otherThreadTableLandsInEnvironmentState() throws Exception {
         se.krka.kahlua.j2se.J2SEPlatform p = new se.krka.kahlua.j2se.J2SEPlatform();
         KahluaTableImpl env = (KahluaTableImpl) p.newEnvironment();

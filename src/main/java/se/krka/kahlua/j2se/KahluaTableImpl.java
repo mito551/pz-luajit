@@ -80,6 +80,7 @@ public final class KahluaTableImpl implements KahluaTable {
         // the game's fork answers a missing key from the metatable (one level, not __index):
         // Java finds Lua class methods (OnChunkLoaded, newLuaObjectAt) this way
         KahluaTable mt = state.tableGetMetatable(this);
+        if (mt instanceof KahluaTableImpl m) return m.delegate.get(key);   // raw: no second fallback
         return mt != null ? mt.rawget(key) : null;
     }
 
