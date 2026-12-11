@@ -141,11 +141,7 @@ public class KahluaThread {
     }
 
     public Object call(Object function, Object arg1, Object arg2, Object arg3) {
-        Object[] r = state.pcall(function, arg1, arg2, arg3);
-        if (r[0] == Boolean.FALSE) {
-            throw new RuntimeException((String) r[1]);
-        }
-        return r.length > 1 ? r[1] : null;
+        return call(function, new Object[] {arg1, arg2, arg3});
     }
 
     public Object call(Object function, Object[] arguments) {
@@ -204,54 +200,31 @@ public class KahluaThread {
     }
 
     public Object[] pcall(Object function, Object[] arguments) {
-        Object[] r = state.pcall(function, arguments);
-        if (r[0] == Boolean.FALSE) {
-            countError(r);
-        }
-        return r;
+        return pcallCounted(function, arguments);
     }
 
     public Object[] pcall(Object function) {
-        Object[] r = state.pcall(function);
-        if (r[0] == Boolean.FALSE) {
-            countError(r);
-        }
-        return r;
+        return pcallCounted(function, new Object[0]);
     }
 
     public void pcallvoid(Object function, Object[] arguments) {
-        Object[] r = state.pcall(function, arguments);
-        if (r[0] == Boolean.FALSE) {
-            countError(r);
-        }
+        pcallCounted(function, arguments);
     }
 
     public void pcallvoid(Object function) {
-        Object[] r = state.pcall(function);
-        if (r[0] == Boolean.FALSE) {
-            countError(r);
-        }
+        pcallCounted(function, new Object[0]);
     }
 
     public void pcallvoid(Object function, Object arg1) {
-        Object[] r = state.pcall(function, arg1);
-        if (r[0] == Boolean.FALSE) {
-            countError(r);
-        }
+        pcallCounted(function, new Object[] {arg1});
     }
 
     public void pcallvoid(Object function, Object arg1, Object arg2) {
-        Object[] r = state.pcall(function, arg1, arg2);
-        if (r[0] == Boolean.FALSE) {
-            countError(r);
-        }
+        pcallCounted(function, new Object[] {arg1, arg2});
     }
 
     public void pcallvoid(Object function, Object arg1, Object arg2, Object arg3) {
-        Object[] r = state.pcall(function, arg1, arg2, arg3);
-        if (r[0] == Boolean.FALSE) {
-            countError(r);
-        }
+        pcallCounted(function, new Object[] {arg1, arg2, arg3});
     }
 
     public Boolean pcallBoolean(Object function, Object arg1) {
@@ -271,15 +244,16 @@ public class KahluaThread {
     }
 
     private Boolean pcallBooleanImpl(Object function, Object[] arguments) {
+        Object[] r = pcallCounted(function, arguments);
+        return r[0] != Boolean.FALSE && r.length > 1 && r[1] instanceof Boolean b ? b : null;
+    }
+
+    private Object[] pcallCounted(Object function, Object[] arguments) {
         Object[] r = state.pcall(function, arguments);
         if (r[0] == Boolean.FALSE) {
             countError(r);
-            return null;
         }
-        if (r.length > 1 && r[1] instanceof Boolean b) {
-            return b;
-        }
-        return null;
+        return r;
     }
 
     private void countError(Object[] r) {

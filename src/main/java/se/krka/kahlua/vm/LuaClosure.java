@@ -44,9 +44,6 @@ public final class LuaClosure {
     }
 
     public String toString2(int level) {
-        if (isBuiltInFunction()) {
-            return "function " + prototype.name + ":" + prototype.file;
-        }
         int line = lineAt(level);
         return "function: " + (prototype.name != null ? prototype.name : "?") + " -- file: " + prototype.file + " line # " + line;
     }

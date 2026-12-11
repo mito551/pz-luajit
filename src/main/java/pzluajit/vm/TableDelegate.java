@@ -44,14 +44,7 @@ public final class TableDelegate extends AbstractMap<Object, Object> {
 
     @Override
     public Object remove(Object key) {
-        Object old = get(key);
-        KahluaTable rw = t.getRewriteTable();
-        if (rw != null) {
-            rw.rawset(key, null);
-        } else {
-            t.state.tableRawSet(t, key, null);
-        }
-        return old;
+        return put(key, null);
     }
 
     @Override

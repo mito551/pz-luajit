@@ -25,60 +25,55 @@ class AgentGatesTest {
     void allowsWhenAllGatesPass() throws Exception {
         byte[] stock = "stock-bytecode".getBytes(StandardCharsets.UTF_8);
         String cls = "se/krka/kahlua/vm/KahluaThread";
-        AgentGates.Decision d = AgentGates.evaluate(new AgentGates.Inputs(
+        String reason = AgentGates.abortReason(new AgentGates.Inputs(
                 true,
                 List.of("-Xmx4g", "-javaagent:pz-luajit.jar"),
                 indexOf(cls, stock),
                 res -> (cls + ".class").equals(res) ? stock : null,
                 List.of("java/lang/Object", "pzluajit/PreMain")));
-        assertEquals(new AgentGates.Decision.Allow(1), d);
+        assertNull(reason);
     }
 
     @Test
     void abortsOnKillSwitch() throws Exception {
-        AgentGates.Decision d = AgentGates.evaluate(new AgentGates.Inputs(
+        String reason = AgentGates.abortReason(new AgentGates.Inputs(
                 false, List.of(), Map.of(), res -> null, List.of()));
-        AgentGates.Decision.Abort abort = assertInstanceOf(AgentGates.Decision.Abort.class, d);
-        assertEquals("disabled by pz-luajit.properties", abort.reason());
+        assertEquals("disabled by pz-luajit.properties", reason);
     }
 
     @Test
     void abortsOnAotArguments() throws Exception {
         for (String flag : List.of("-XX:AOTCache=foo.aot", "-XX:AOTCacheOutput=bar.aot")) {
-            AgentGates.Decision d = AgentGates.evaluate(new AgentGates.Inputs(
+            String reason = AgentGates.abortReason(new AgentGates.Inputs(
                     true, List.of("-Xmx4g", flag), Map.of(), res -> null, List.of()));
-            AgentGates.Decision.Abort abort = assertInstanceOf(AgentGates.Decision.Abort.class, d);
-            assertTrue(abort.reason().contains("AOT argument present (" + flag + ")"), abort.reason());
+            assertTrue(reason.contains("AOT argument present (" + flag + ")"), reason);
         }
     }
 
     @Test
     void abortsWhenStockClassMissing() throws Exception {
         String cls = "se/krka/kahlua/vm/KahluaThread";
-        AgentGates.Decision d = AgentGates.evaluate(new AgentGates.Inputs(
+        String reason = AgentGates.abortReason(new AgentGates.Inputs(
                 true, List.of(), Map.of(cls, "deadbeef"), res -> null, List.of()));
-        AgentGates.Decision.Abort abort = assertInstanceOf(AgentGates.Decision.Abort.class, d);
-        assertTrue(abort.reason().contains("stock class missing: " + cls), abort.reason());
+        assertTrue(reason.contains("stock class missing: " + cls), reason);
     }
 
     @Test
     void abortsWhenStockHashDiffers() throws Exception {
         String cls = "se/krka/kahlua/vm/KahluaThread";
         byte[] actual = "different-bytes".getBytes(StandardCharsets.UTF_8);
-        AgentGates.Decision d = AgentGates.evaluate(new AgentGates.Inputs(
+        String reason = AgentGates.abortReason(new AgentGates.Inputs(
                 true, List.of(), Map.of(cls, "0000"), res -> actual, List.of()));
-        AgentGates.Decision.Abort abort = assertInstanceOf(AgentGates.Decision.Abort.class, d);
-        assertTrue(abort.reason().contains("stock class changed: " + cls), abort.reason());
+        assertTrue(reason.contains("stock class changed: " + cls), reason);
     }
 
     @Test
     void abortsWhenShadowClassLoadedTooEarly() throws Exception {
         byte[] stock = "stock-bytecode".getBytes(StandardCharsets.UTF_8);
         String cls = "se/krka/kahlua/vm/KahluaThread";
-        AgentGates.Decision d = AgentGates.evaluate(new AgentGates.Inputs(
+        String reason = AgentGates.abortReason(new AgentGates.Inputs(
                 true, List.of(), indexOf(cls, stock), res -> stock, List.of("java/lang/String", cls)));
-        AgentGates.Decision.Abort abort = assertInstanceOf(AgentGates.Decision.Abort.class, d);
-        assertTrue(abort.reason().contains("loaded too early") && abort.reason().contains(cls), abort.reason());
+        assertTrue(reason.contains("loaded too early") && reason.contains(cls), reason);
     }
 
     @Test

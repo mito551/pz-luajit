@@ -20,7 +20,7 @@ public final class TableIterator implements KahluaTableIterator {
 
     @Override
     public boolean advance() {
-        if (keys == null || keyIndex >= keys.length) {
+        if (keyIndex >= keys.length) {
             curKey = null;
             curValue = null;
             return false;

@@ -17,23 +17,11 @@ import java.util.Map;
  *  Must not reference pzluajit.vm or pzluajit.ffi (loaded later via the verifier thread). */
 public final class PreMain {
 
-    public static void log(String msg) {
-        AgentLog.log(msg);
-    }
-
     public static void premain(String args, Instrumentation inst) {
         try {
             install(inst);
         } catch (Throwable t) {
-            log("FAILED, game runs stock: " + t);
-        }
-    }
-
-    static void install(Instrumentation inst) {
-        try {
-            installInner(inst);
-        } catch (Throwable t) {
-            log("FAILED, game runs stock: " + t);
+            AgentLog.log("FAILED, game runs stock: " + t);
             mark(false, "FAILED: " + t);
         }
     }
@@ -44,7 +32,7 @@ public final class PreMain {
         if (reason != null) System.setProperty("pzluajit.reason", reason);
     }
 
-    private static void installInner(Instrumentation inst) throws Exception {
+    private static void install(Instrumentation inst) throws Exception {
         AgentConfig config = AgentConfig.loadDefault();
         List<String> jvmArgs = ProcessHandle.current().info().arguments()
                 .map(Arrays::asList)
@@ -54,16 +42,15 @@ public final class PreMain {
         for (Class<?> c : inst.getAllLoadedClasses()) {
             loaded.add(c.getName().replace('.', '/'));
         }
-        AgentGates.Decision decision = AgentGates.evaluate(new AgentGates.Inputs(
+        String abort = AgentGates.abortReason(new AgentGates.Inputs(
                 config.enabled(), jvmArgs, index, PreMain::readSystemResource, loaded));
-        if (decision instanceof AgentGates.Decision.Abort abort) {
-            log(abort.reason());
-            mark(false, abort.reason());
+        if (abort != null) {
+            AgentLog.log(abort);
+            mark(false, abort);
             return;
         }
-        int count = ((AgentGates.Decision.Allow) decision).shadowCount();
         inst.addTransformer(new ClassSwapper(index), false);
-        log("registered: " + count + " classes");
+        AgentLog.log("registered: " + index.size() + " classes");
         mark(true, null);
         Thread t = new Thread(() -> verifyLater(inst), "pz-luajit-verifier");
         t.setDaemon(true);
@@ -93,14 +80,14 @@ public final class PreMain {
                 Thread.sleep(500);
             }
             if (!found) {
-                log("verifier: KahluaThread never loaded, swap never verified");
+                AgentLog.log("verifier: KahluaThread never loaded, swap never verified");
                 return;
             }
             Class.forName("pzluajit.agent.Verifier")
                     .getMethod("run", Instrumentation.class)
                     .invoke(null, inst);
         } catch (Throwable t) {
-            log("verifier failed: " + t + (t.getCause() != null ? " caused by: " + t.getCause() : ""));
+            AgentLog.log("verifier failed: " + t + (t.getCause() != null ? " caused by: " + t.getCause() : ""));
             Runtime.getRuntime().halt(70);
         }
     }

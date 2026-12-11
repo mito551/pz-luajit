@@ -1,11 +1,8 @@
 package pzluajit.vm;
 
-/** A Lua error surfaced to Java. {@link #luaTrace} is the Kahlua-format stack trace, or null. */
+/** A Lua error surfaced to Java. */
 public class LuaException extends RuntimeException {
-    public final String luaTrace;
-
-    public LuaException(String message, String luaTrace) {
+    public LuaException(String message) {
         super(message);
-        this.luaTrace = luaTrace;
     }
 }

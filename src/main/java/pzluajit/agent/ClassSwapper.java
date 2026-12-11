@@ -2,7 +2,6 @@ package pzluajit.agent;
 
 import java.lang.instrument.ClassFileTransformer;
 
-import pzluajit.PreMain;
 import java.security.ProtectionDomain;
 import java.util.Map;
 
@@ -23,13 +22,13 @@ public final class ClassSwapper implements ClassFileTransformer {
             if (!systemLoader || name == null || !index.containsKey(name)) return null;
             byte[] bytes = ShadowIndex.stored(name);
             if (bytes == null) {
-                PreMain.log("missing in jar, left stock: " + name);
+                AgentLog.log("missing in jar, left stock: " + name);
                 return null;
             }
-            PreMain.log("swapped " + name);
+            AgentLog.log("swapped " + name);
             return bytes;
         } catch (Throwable t) {
-            PreMain.log("swap failed, left stock: " + name + " (" + t + ")");
+            AgentLog.log("swap failed, left stock: " + name + " (" + t + ")");
             return null;
         }
     }

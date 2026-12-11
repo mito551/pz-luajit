@@ -46,8 +46,8 @@ public final class Marshal {
         }
         if (t == LuaJit.LUA_TNUMBER) {
             double d = LuaJit.toNumber(l, idx);
-            // stock BoxedStaticValues.toDouble caches integer |x|<10000, which normalizes -0.0 to +0.0
-            if (d == 0.0 && Math.abs(d) < 10000.0) {
+            // stock BoxedStaticValues.toDouble caches small integers, which normalizes -0.0 to +0.0
+            if (d == 0.0) {
                 d = 0.0;
             }
             return d;

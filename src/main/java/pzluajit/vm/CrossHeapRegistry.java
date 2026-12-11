@@ -212,8 +212,7 @@ final class CrossHeapRegistry {
     }
 
     private WeakReference<Object> proxyByIdGet(int id) {
-        padProxyList(id);
-        return proxyById.get(id);
+        return id < proxyById.size() ? proxyById.get(id) : null;
     }
 
     private void proxyByIdSet(int id, WeakReference<Object> wr) {

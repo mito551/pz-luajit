@@ -429,6 +429,13 @@ final class LuaBridge {
         }
     }
 
+    /** Pushes (false, msg): the bridge.lua upcall error shape. */
+    private static int fail(MemorySegment l, LuaState s, Object msg) {
+        Marshal.push(l, s, Boolean.FALSE);
+        Marshal.push(l, s, msg);
+        return 2;
+    }
+
     private static int upcallDispatchInner(MemorySegment l, LuaState s) {
         s.lastJavaThrowable = null;
         try {
@@ -436,9 +443,7 @@ final class LuaBridge {
             int nargs = LuaJit.getTop(l) - 1;
             Object fn = s.registry.getHandle(id);
             if (!(fn instanceof JavaFunction jf)) {
-                Marshal.push(l, s, Boolean.FALSE);
-                Marshal.push(l, s, "pz-luajit: handle " + id + " is not a JavaFunction");
-                return 2;
+                return fail(l, s, "pz-luajit: handle " + id + " is not a JavaFunction");
             }
             Marshal.push(l, s, Boolean.TRUE);
             LuaCallFrame frame = new LuaCallFrame(s, l, 2, nargs, null);
@@ -447,9 +452,7 @@ final class LuaBridge {
             return rc + 1;
         } catch (Throwable t) {
             s.lastJavaThrowable = t;
-            Marshal.push(l, s, Boolean.FALSE);
-            Marshal.push(l, s, t.toString());
-            return 2;
+            return fail(l, s, t.toString());
         }
     }
 
@@ -472,9 +475,7 @@ final class LuaBridge {
         }
         int id = LuaJit.readUserdataIntAt(l, 1);
         if (id < 0) {
-            Marshal.push(l, s, Boolean.FALSE);
-            Marshal.push(l, s, "attempt to index a non-userdata value");
-            return 2;
+            return fail(l, s, "attempt to index a non-userdata value");
         }
         Object o = s.registry.getHandle(id);
         Object k = Marshal.pop(l, s, 2);
@@ -488,9 +489,7 @@ final class LuaBridge {
         }
         int id = LuaJit.readUserdataIntAt(l, 1);
         if (id < 0) {
-            Marshal.push(l, s, Boolean.FALSE);
-            Marshal.push(l, s, "attempted index of non-table");
-            return 2;
+            return fail(l, s, "attempted index of non-table");
         }
         Object o = s.registry.getHandle(id);
         Object k = Marshal.pop(l, s, 2);
@@ -505,9 +504,7 @@ final class LuaBridge {
         }
         int id = foreignMarkerId(l, 1);
         if (id < 0) {
-            Marshal.push(l, s, Boolean.FALSE);
-            Marshal.push(l, s, "pz-luajit: foreign table marker missing");
-            return 2;
+            return fail(l, s, "pz-luajit: foreign table marker missing");
         }
         Object o = s.registry.getHandle(id);
         Object k = Marshal.pop(l, s, 2);
@@ -517,9 +514,7 @@ final class LuaBridge {
             Marshal.push(l, s, v);
             return 2;
         } catch (Throwable t) {
-            Marshal.push(l, s, Boolean.FALSE);
-            Marshal.push(l, s, String.valueOf(t));
-            return 2;
+            return fail(l, s, String.valueOf(t));
         }
     }
 
@@ -530,9 +525,7 @@ final class LuaBridge {
         }
         int id = foreignMarkerId(l, 1);
         if (id < 0) {
-            Marshal.push(l, s, Boolean.FALSE);
-            Marshal.push(l, s, "pz-luajit: foreign table marker missing");
-            return 2;
+            return fail(l, s, "pz-luajit: foreign table marker missing");
         }
         Object o = s.registry.getHandle(id);
         Object k = Marshal.pop(l, s, 2);
@@ -542,18 +535,14 @@ final class LuaBridge {
             Marshal.push(l, s, Boolean.TRUE);
             return 1;
         } catch (Throwable t) {
-            Marshal.push(l, s, Boolean.FALSE);
-            Marshal.push(l, s, String.valueOf(t));
-            return 2;
+            return fail(l, s, String.valueOf(t));
         }
     }
 
     private int classIndexInto(MemorySegment l, Object o, Object k) {
         KahluaTable mt = o == null ? null : classMetatableFor(o.getClass());
         if (mt == null) {
-            Marshal.push(l, state, Boolean.FALSE);
-            Marshal.push(l, state, "attempt to index a userdata value");
-            return 2;
+            return fail(l, state, "attempt to index a userdata value");
         }
         Object op = mt.rawget("__index");
         while (op instanceof KahluaTableImpl t) {
@@ -568,30 +557,19 @@ final class LuaBridge {
         if (op instanceof JavaFunction fn) {
             Object[] r = state.pcall(fn, o, k);
             if (r[0] == Boolean.FALSE) {
-                Marshal.push(l, state, Boolean.FALSE);
-                Marshal.push(l, state, r[1] == null ? "index metamethod failed" : r[1]);
-                return 2;
+                return fail(l, state, r[1] == null ? "index metamethod failed" : r[1]);
             }
-            Marshal.push(l, state, Boolean.TRUE);
-            Marshal.push(l, state, r.length > 1 ? r[1] : null);
-            return 2;
-        }
-        if (op != null) {
-            Marshal.push(l, state, Boolean.TRUE);
-            Marshal.push(l, state, op);
-            return 2;
+            op = r.length > 1 ? r[1] : null;
         }
         Marshal.push(l, state, Boolean.TRUE);
-        Marshal.push(l, state, null);
+        Marshal.push(l, state, op);
         return 2;
     }
 
     private int classSetInto(MemorySegment l, Object o, Object k, Object v) {
         KahluaTable mt = o == null ? null : classMetatableFor(o.getClass());
         if (mt == null) {
-            Marshal.push(l, state, Boolean.FALSE);
-            Marshal.push(l, state, "attempted index of non-table");
-            return 2;
+            return fail(l, state, "attempted index of non-table");
         }
         Object op = mt.rawget("__newindex");
         while (op instanceof KahluaTableImpl t) {
@@ -606,15 +584,11 @@ final class LuaBridge {
         if (op instanceof JavaFunction fn) {
             Object[] r = state.pcall(fn, o, k, v);
             if (r[0] == Boolean.FALSE) {
-                Marshal.push(l, state, Boolean.FALSE);
-                Marshal.push(l, state, r[1] == null ? "newindex metamethod failed" : r[1]);
-                return 2;
+                return fail(l, state, r[1] == null ? "newindex metamethod failed" : r[1]);
             }
             Marshal.push(l, state, Boolean.TRUE);
             return 1;
         }
-        Marshal.push(l, state, Boolean.FALSE);
-        Marshal.push(l, state, "attempted index of non-table");
-        return 2;
+        return fail(l, state, "attempted index of non-table");
     }
 }

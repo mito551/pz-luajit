@@ -1,6 +1,5 @@
 package pzluajit.vm;
 
-import se.krka.kahlua.j2se.KahluaTableImpl;
 import se.krka.kahlua.vm.KahluaTable;
 import se.krka.kahlua.vm.KahluaTableIterator;
 
@@ -32,17 +31,9 @@ public final class TableWireCodec {
         saveTable(table, new ByteBufferOut(bb));
     }
 
-    public static void load(KahluaTableImpl table, ByteBuffer bb, int version, int nesting) throws IOException {
-        load(table, bb, version, nesting, table.state::newTable);
-    }
-
     public static void load(KahluaTable table, ByteBuffer bb, int version, int nesting,
             Supplier<? extends KahluaTable> newTable) throws IOException {
         loadTable(table, new ByteBufferIn(bb), version, nesting, newTable);
-    }
-
-    public static Object loadValue(LuaState state, ByteBuffer bb, int version, byte tag) throws IOException {
-        return loadValue(bb, version, tag, state::newTable);
     }
 
     public static Object loadValue(ByteBuffer bb, int version, byte tag,
@@ -56,17 +47,9 @@ public final class TableWireCodec {
         saveTable(table, new StreamOut(dos));
     }
 
-    public static void load(KahluaTableImpl table, DataInputStream dis, int version, int nesting) throws IOException {
-        load(table, dis, version, nesting, table.state::newTable);
-    }
-
     public static void load(KahluaTable table, DataInputStream dis, int version, int nesting,
             Supplier<? extends KahluaTable> newTable) throws IOException {
         loadTable(table, new StreamIn(dis), version, nesting, newTable);
-    }
-
-    public static Object loadValue(LuaState state, DataInputStream dis, int version, byte tag) throws IOException {
-        return loadValue(dis, version, tag, state::newTable);
     }
 
     public static Object loadValue(DataInputStream dis, int version, byte tag,

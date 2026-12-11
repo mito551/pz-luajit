@@ -334,18 +334,7 @@ public final class LuaState implements AutoCloseable {
 
     public Object[] doString(String chunkName, byte[] src) throws LuaException {
         try (LuaFrame f = enter()) {
-            lastJavaThrowable = null;
-            bridge.pushErrcap(L);
-            int status = LuaJit.loadBuffer(L, src, "@" + chunkName);
-            if (status == LuaJit.LUA_OK) {
-                status = LuaJit.pcall(L, 0, LuaJit.LUA_MULTRET, f.base + 1);
-            }
-            if (status != LuaJit.LUA_OK) {
-                Object errObj = Marshal.pop(L, this, f.base + 2);
-                LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
-                throw new LuaException(failure.message(), failure.trace());
-            }
-            int n = LuaJit.getTop(L) - (f.base + 1);
+            int n = runChunk(f, chunkName, src);
             Object[] out = new Object[n];
             for (int i = 0; i < n; i++) {
                 out[i] = Marshal.pop(L, this, f.base + 2 + i);
@@ -356,24 +345,28 @@ public final class LuaState implements AutoCloseable {
 
     public byte[][] doStringRaw(String chunkName, byte[] src) throws LuaException {
         try (LuaFrame f = enter()) {
-            lastJavaThrowable = null;
-            bridge.pushErrcap(L);
-            int status = LuaJit.loadBuffer(L, src, "@" + chunkName);
-            if (status == LuaJit.LUA_OK) {
-                status = LuaJit.pcall(L, 0, LuaJit.LUA_MULTRET, f.base + 1);
-            }
-            if (status != LuaJit.LUA_OK) {
-                Object errObj = Marshal.pop(L, this, f.base + 2);
-                LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
-                throw new LuaException(failure.message(), failure.trace());
-            }
-            int n = LuaJit.getTop(L) - (f.base + 1);
+            int n = runChunk(f, chunkName, src);
             byte[][] results = new byte[n][];
             for (int i = 0; i < n; i++) {
                 results[i] = LuaJit.toLStringBytes(L, f.base + 2 + i);
             }
             return results;
         }
+    }
+
+    /** Loads and runs src under errcap; returns the result count (results start at f.base + 2). */
+    private int runChunk(LuaFrame f, String chunkName, byte[] src) {
+        lastJavaThrowable = null;
+        bridge.pushErrcap(L);
+        int status = LuaJit.loadBuffer(L, src, "@" + chunkName);
+        if (status == LuaJit.LUA_OK) {
+            status = LuaJit.pcall(L, 0, LuaJit.LUA_MULTRET, f.base + 1);
+        }
+        if (status != LuaJit.LUA_OK) {
+            Object errObj = Marshal.pop(L, this, f.base + 2);
+            throw new LuaException(traces.captureError(errObj, lastJavaThrowable).message());
+        }
+        return LuaJit.getTop(L) - (f.base + 1);
     }
 
     /** Loads a chunk with lua_setfenv onto env and returns the proxy closure. */
@@ -406,11 +399,11 @@ public final class LuaState implements AutoCloseable {
                     sanitized = stripUnknownLuaEscapes(text);
                 }
                 if (sanitized.equals(text)) {
-                    throw new LuaException(message, null);
+                    throw new LuaException(message);
                 }
                 current = sanitized.getBytes(StandardCharsets.UTF_8);
             }
-            throw new LuaException("pz-luajit: load error", null);
+            throw new LuaException("pz-luajit: load error");
         }
     }
 

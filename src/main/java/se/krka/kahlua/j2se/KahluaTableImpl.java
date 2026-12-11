@@ -62,8 +62,6 @@ public final class KahluaTableImpl implements KahluaTable {
     }
 
     public void rawset(Object key, Object value) {
-        if (key == null) throw new IllegalArgumentException("pz-luajit: nil key");
-        if (key instanceof Double d && d.isNaN()) throw new IllegalArgumentException("pz-luajit: NaN key");
         if (reloadReplace != null) {
             reloadReplace.rawset(key, value);
             return;
@@ -122,9 +120,7 @@ public final class KahluaTableImpl implements KahluaTable {
     }
 
     public KahluaTableIterator iterator() {
-        List<Object> keys = keySnapshot();
-        if (keys.isEmpty()) return new pzluajit.vm.TableIterator(this, null);
-        return new pzluajit.vm.TableIterator(this, keys.toArray());
+        return new pzluajit.vm.TableIterator(this, keySnapshot().toArray());
     }
 
     public void wipe() {
@@ -150,16 +146,16 @@ public final class KahluaTableImpl implements KahluaTable {
     }
 
     public void load(ByteBuffer bb, int version) throws IOException {
-        TableWireCodec.load(this, bb, version, 0);
+        TableWireCodec.load(this, bb, version, 0, state::newTable);
     }
 
     public void load(ByteBuffer bb, int version, int nesting) throws IOException {
-        TableWireCodec.load(this, bb, version, nesting);
+        TableWireCodec.load(this, bb, version, nesting, state::newTable);
     }
 
     /** Server-build descriptor (older Kahlua revision): load one tagged value. */
     public Object load(ByteBuffer bb, int version, byte tag) throws IOException {
-        return TableWireCodec.loadValue(state, bb, version, tag);
+        return TableWireCodec.loadValue(bb, version, tag, state::newTable);
     }
 
     public void save(DataOutputStream dos) throws IOException {
@@ -167,16 +163,16 @@ public final class KahluaTableImpl implements KahluaTable {
     }
 
     public void load(DataInputStream dis, int version, int nesting) throws IOException {
-        TableWireCodec.load(this, dis, version, nesting);
+        TableWireCodec.load(this, dis, version, nesting, state::newTable);
     }
 
     public void load(DataInputStream dis, int version) throws IOException {
-        TableWireCodec.load(this, dis, version, 0);
+        TableWireCodec.load(this, dis, version, 0, state::newTable);
     }
 
     /** Server-build descriptor (older Kahlua revision): load one tagged value. */
     public Object load(DataInputStream dis, int version, byte tag) throws IOException {
-        return TableWireCodec.loadValue(state, dis, version, tag);
+        return TableWireCodec.loadValue(dis, version, tag, state::newTable);
     }
 
     // ------------------------------------------------------------------ internals
