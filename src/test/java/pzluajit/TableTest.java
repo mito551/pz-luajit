@@ -108,6 +108,22 @@ class TableTest {
     }
 
     @Test
+    void luaSideSetmetatableVisibleToJava() throws Exception {
+        Object[] r = run("mt.lua", "local mt = {Type='X'}; local o = setmetatable({}, mt); return o, mt");
+        KahluaTableImpl o = (KahluaTableImpl) r[0];
+        assertSame(r[1], o.getMetatable());
+        assertEquals("X", o.getMetatable().getString("Type"));
+    }
+
+    @Test
+    void javaRawgetFallsBackToMetatable() throws Exception {
+        Object[] r = run("mt2.lua", "local C = {m = function() end}; C.__index = C; return setmetatable({own=1}, C)");
+        KahluaTableImpl o = (KahluaTableImpl) r[0];
+        assertNotNull(o.rawget("m"));
+        assertNull(o.rawget("absent"));
+    }
+
+    @Test
     void sameLuaTableSameProxy() throws Exception {
         Object[] r = run("t.lua", "t = {}; return t, t");
         assertSame(r[0], r[1]);

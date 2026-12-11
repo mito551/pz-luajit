@@ -35,7 +35,6 @@ public final class KahluaTableImpl implements KahluaTable {
 
     public final Map<Object, Object> delegate = new pzluajit.vm.TableDelegate(this);
 
-    private KahluaTable metatable;
     private KahluaTable reloadReplace;
 
     /** Internal: proxy created by CrossHeapRegistry for an existing Lua table. */
@@ -51,8 +50,8 @@ public final class KahluaTableImpl implements KahluaTable {
         state.initTableFromMap(this, m);
     }
 
-    public void setMetatable(KahluaTable mt) { metatable = mt; }
-    public KahluaTable getMetatable() { return metatable; }
+    public void setMetatable(KahluaTable mt) { state.tableSetMetatable(this, mt); }
+    public KahluaTable getMetatable() { return state.tableGetMetatable(this); }
 
     public int size() {
         return state.tableSize(this);
@@ -78,7 +77,12 @@ public final class KahluaTableImpl implements KahluaTable {
 
     public Object rawget(Object key) {
         if (reloadReplace != null) return reloadReplace.rawget(key);
-        return state.tableRawGet(this, key);
+        Object v = state.tableRawGet(this, key);
+        if (v != null) return v;
+        // the game's fork answers a missing key from the metatable (one level, not __index):
+        // Java finds Lua class methods (OnChunkLoaded, newLuaObjectAt) this way
+        KahluaTable mt = state.tableGetMetatable(this);
+        return mt != null ? mt.rawget(key) : null;
     }
 
     public Object rawget(int key) {

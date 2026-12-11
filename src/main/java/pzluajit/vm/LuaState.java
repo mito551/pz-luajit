@@ -250,6 +250,23 @@ public final class LuaState implements AutoCloseable {
         }
     }
 
+    /** The table's real Lua metatable (Lua-side setmetatable included), or null. */
+    public KahluaTable tableGetMetatable(KahluaTableImpl table) {
+        try (LuaFrame ignored = enter()) {
+            LuaJit.rawGetI(L, LuaJit.LUA_REGISTRYINDEX, table.ref);
+            if (!LuaJit.getMetatable(L, -1)) return null;
+            return (KahluaTable) Marshal.pop(L, this, -1);
+        }
+    }
+
+    public void tableSetMetatable(KahluaTableImpl table, KahluaTable mt) {
+        try (LuaFrame ignored = enter()) {
+            LuaJit.rawGetI(L, LuaJit.LUA_REGISTRYINDEX, table.ref);
+            if (mt == null) LuaJit.pushNil(L); else Marshal.push(L, this, mt);
+            LuaJit.setMetatable(L, -2);
+        }
+    }
+
     public List<Object> tableKeySnapshot(KahluaTableImpl table) {
         try (LuaFrame ignored = enter()) {
             LuaJit.rawGetI(L, LuaJit.LUA_REGISTRYINDEX, table.ref);
