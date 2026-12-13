@@ -1,0 +1,22 @@
+--- a/src/lj_meta.c	2026-12-12 15:50:45.878407237 +0100
++++ b/src/lj_meta.c	2026-12-12 15:50:53.148974169 +0100
+@@ -202,7 +202,7 @@
+ 	lj_gc_anybarriert(L, t);
+ 	if (tv != niltv(L))
+ 	  return (TValue *)tv;
+-	if (tvisnil(k)) lj_err_msg(L, LJ_ERR_NILIDX);
++	if (tvisnil(k)) return &G(L)->tmptv;  /* pz-luajit D17: newkey must never see nil. */
+ 	else if (tvisint(k)) { setnumV(&tmp, (lua_Number)intV(k)); k = &tmp; }
+ 	else if (tvisnum(k) && tvisnan(k)) lj_err_msg(L, LJ_ERR_NANIDX);
+ 	return lj_tab_newkey(L, t, k);
+--- a/src/lj_tab.c	2026-12-12 15:50:45.876709431 +0100
++++ b/src/lj_tab.c	2026-12-12 15:50:45.958762949 +0100
+@@ -566,7 +566,7 @@
+       lj_err_msg(L, LJ_ERR_NANIDX);
+     /* Else use the generic lookup. */
+   } else if (tvisnil(key)) {
+-    lj_err_msg(L, LJ_ERR_NILIDX);
++    return &G(L)->tmptv;  /* pz-luajit D17: Kahlua drops writes to a nil key. */
+   }
+   n = hashkey(t, key);
+   do {

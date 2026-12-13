@@ -168,6 +168,9 @@ Metamethods are inherited through a metatable's own metatable (D16), as in the
 game's Kahlua: `setmetatable(o, setmetatable({}, Base))` finds `Base.__index`,
 `Base.__tostring`, ... (plain Lua only looks at `o`'s direct metatable).
 
+Writing to a `nil` key (D17) is silently dropped, not an error: stock Kahlua
+accepts `{[SomeEnum.MISSING] = 1}` and reads `t[nil]` back as `nil`.
+
 A table from another Lua state (for example one built before the game
 environment existed) can be passed into Lua and used as a metatable from Java:
 it crosses as a live view of the same object. Lua functions and coroutines

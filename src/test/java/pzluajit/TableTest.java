@@ -53,6 +53,16 @@ class TableTest {
         assertArrayEquals(new Object[]{300.0, "B", "late"}, r);
     }
 
+    @Test
+    void nilKeyWriteDoesNotRaiseAsInStock() throws Exception {
+        // HorseMod builds {[CharacterTrait.MISSING] = 2}; stock Kahlua accepts the nil key
+        String src = "local k; local t = {a = 1, [k] = 2, b = 3}; "
+                + "for i = 1, 200 do t[k] = i; rawset(t, k, i) end; return t.a, t.b"; // hot loop: JIT path
+        Object[] stock = pzluajit.oracle.KahluaOracle.run(src);
+        Object[] r = run("nilkey.lua", src);
+        assertArrayEquals(new Object[]{stock[1], stock[2]}, r);
+    }
+
     static final class Indexed {}
 
     @Test
