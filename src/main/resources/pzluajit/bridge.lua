@@ -357,7 +357,7 @@ local function rebuild()
 	g.debugstacktrace = slot.scratch.debugstacktrace
 	g.loadstring = slot.scratch.loadstring
 	g.bytecodeloader = function() nat.error("bytecode not supported", 0) end
-	g.__classmetatables = {}
+	g.__classmetatables = slot.scratch.__classmetatables or {} -- keeps newrandom()/array ones
 	g._G = g
 	return g
 end
@@ -376,12 +376,16 @@ local function classDefaultMt()
 	return mt
 end
 
+local defaultMt = classDefaultMt()
+-- stock Kahlua resolves (5):intValue() through __classmetatables[Double.class]; same dispatcher
+nat.debug.setmetatable(0, {__index = defaultMt.__index})
+
 return {
 	wrap = wrap,
 	wf = wf,
 	jfids = jfids,
 	udw = udw,
-	defaultMt = classDefaultMt(),
+	defaultMt = defaultMt,
 	fwd = fwd,
 	protofn = protofn,
 	tableget = tableget,

@@ -482,11 +482,16 @@ final class LuaBridge {
         if (s == null) {
             return 0;
         }
-        int id = LuaJit.readUserdataIntAt(l, 1);
-        if (id < 0) {
-            return fail(l, s, "attempt to index a non-userdata value");
+        Object o;
+        if (LuaJit.type(l, 1) == LuaJit.LUA_TNUMBER) { // boxed Java number: Double's class metatable
+            o = Marshal.pop(l, s, 1);
+        } else {
+            int id = LuaJit.readUserdataIntAt(l, 1);
+            if (id < 0) {
+                return fail(l, s, "attempt to index a non-userdata value");
+            }
+            o = s.registry.getHandle(id);
         }
-        Object o = s.registry.getHandle(id);
         Object k = Marshal.pop(l, s, 2);
         return s.bridge.classIndexInto(l, o, k);
     }

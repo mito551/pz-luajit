@@ -79,6 +79,22 @@ class TableTest {
     }
 
     @Test
+    void userdataAndNumbersUseClassMetatables() throws Exception {
+        KahluaTableImpl env = (KahluaTableImpl) new se.krka.kahlua.j2se.J2SEPlatform().newEnvironment();
+        LuaState es = env.state;
+        // newrandom() and array userdata: their metatables are registered by the stock libs
+        Object[] r = es.doString("ud.lua", ("return newrandom():random(3, 3), getmetatable == nil"
+                ).getBytes("UTF-8"));
+        assertEquals(3.0, r[0]);
+        // stock: (5):intValue() resolves through __classmetatables[Double.class]
+        Object[] mt = es.doString("nm.lua", "return {__index = {twice = function(n) return n * 2 end}}"
+                .getBytes("UTF-8"));
+        ((KahluaTableImpl) env.rawget("__classmetatables")).rawset(Double.class, mt[0]);
+        Object[] out = es.doString("nm2.lua", "local n = 21; return n:twice()".getBytes("UTF-8"));
+        assertEquals(42.0, out[0]);
+    }
+
+    @Test
     void otherThreadTableLandsInEnvironmentState() throws Exception {
         se.krka.kahlua.j2se.J2SEPlatform p = new se.krka.kahlua.j2se.J2SEPlatform();
         KahluaTableImpl env = (KahluaTableImpl) p.newEnvironment();
