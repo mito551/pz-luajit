@@ -15,7 +15,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Child-JVM tests of the delivery agent. Each child runs on the host JDK with the agent jar. */
 final class PreMainTest {
-    static final String PZ_GAME = "/home/mitori/.steam/steam/steamapps/common/ProjectZomboid";
+    static final String PZ_GAME = System.getenv().getOrDefault("PZ_GAME", "/home/mitori/.steam/steam/steamapps/common/ProjectZomboid");
     static final String ROOT = repoRoot();
     static final String JAVA = System.getProperty("java.home") + "/bin/java";
     static String agentJar;
