@@ -1,13 +1,15 @@
 package se.krka.kahlua.vm;
 
 import java.io.PrintStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.HashMap;
 
 import pzluajit.vm.LuaState;
 
 /**
- * LuaJIT-backed replacement for the Kahlua VM thread. The real interpreter lives
+ * LuaJIT-backed shadow class for the Kahlua VM thread. The real interpreter lives
  * in LuaJIT; this class keeps the Kahlua API surface game code and stock classes
  * consume. Members not listed in docs/consumed-kahlua-api.md throw UOE.
  */
@@ -82,17 +84,21 @@ public class KahluaThread {
         if (currentError != null) {
             String msg = currentError.toString().stripTrailing();
             currentError = null;
-            try {
-                zombie.debug.DebugType.General.error(msg);
-            } catch (Throwable noGameLog) {   // unit tests without the game's logging
-                System.err.println(msg);
-            }
-            while (m_errors_list.size() >= 40) {
-                m_errors_list.remove(0);
-            }
-            m_errors_list.add(msg);
-            errorCount++;
+            logAndRecordError(msg);
         }
+    }
+
+    private static void logAndRecordError(String msg) {
+        try {
+            zombie.debug.DebugType.General.error(msg);
+        } catch (Throwable noGameLog) {   // unit tests without the game's logging
+            System.err.println(msg);
+        }
+        while (m_errors_list.size() >= 40) {
+            m_errors_list.remove(0);
+        }
+        m_errors_list.add(msg);
+        errorCount++;
     }
 
     public void doStacktraceProper(LuaCallFrame callFrame) {
@@ -128,8 +134,9 @@ public class KahluaThread {
     }
 
     public void debugException(Throwable t) {
-        m_errors_list.add(t.toString());
-        errorCount++;
+        StringWriter sw = new StringWriter();
+        t.printStackTrace(new PrintWriter(sw));
+        logAndRecordError(sw.toString().stripTrailing());
     }
 
     protected Object getMetaOp(Object obj, String op) {

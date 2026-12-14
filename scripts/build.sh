@@ -7,7 +7,10 @@ PZ_JAR="${PZ_JAR:-$PZ_GAME/projectzomboid.jar}"
 rm -rf "$ROOT/build/classes"
 mkdir -p "$ROOT/build/classes"
 find "$ROOT/src/main/java" -name '*.java' > "$ROOT/build/main-sources.txt"
-javac --release 25 -cp "$PZ_GAME/projectzomboid.jar" -d "$ROOT/build/classes" @"$ROOT/build/main-sources.txt"
+javac --release 25 -cp "$PZ_JAR" -d "$ROOT/build/classes" @"$ROOT/build/main-sources.txt"
+java "$ROOT/tools/ShapeCheck.java" "$PZ_JAR" \
+  "$ROOT/build/classes/se/krka/kahlua/j2se/J2SEPlatform.class" \
+  "$ROOT/build/classes/se/krka/kahlua/vm/KahluaThread\$Entry.class"
 if [ -d "$ROOT/src/main/resources" ]; then
   cp -r "$ROOT/src/main/resources/." "$ROOT/build/classes/"
 fi

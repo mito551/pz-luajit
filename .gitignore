@@ -3,5 +3,8 @@ build/
 lib/
 native/*/
 !native/patches/
+!native/loader/
+native/loader/*
+!native/loader/*.c
 spike/
 .serena/

@@ -288,4 +288,38 @@ class TraceTest {
         assertEquals(42.0, seen.get("alpha"));
         assertEquals("hello", seen.get("beta"));
     }
+
+    @Test
+    void coroutineGetTopMatchesObjectStackLength() throws Exception {
+        String src = "local alpha, beta = 42, 'hello'\nlocal function f() local r = probe() return r end\nf()\n";
+        int[] topAndLen = new int[2];
+        JavaFunction probe = (frame, nargs) -> {
+            Coroutine co = thread.getCurrentCoroutine();
+            LuaCallFrame outer = co.getCallFrame(0);
+            topAndLen[0] = co.getTop();
+            topAndLen[1] = outer.getLocalVarCount();
+            for (int i = 0; i < co.getTop(); i++) {
+                assertNotNull(co.getObjectFromStack(i));
+            }
+            return frame.push(1.0);
+        };
+        state.setGlobal("probe", probe);
+        Object[] r = caller.pcall(thread, load(src, "top.lua"), new Object[0]);
+        assertEquals(Boolean.TRUE, r[0]);
+        assertEquals(topAndLen[1], topAndLen[0]);
+        assertTrue(topAndLen[0] >= 2);
+    }
+
+    @Test
+    void debugExceptionLogsStackTraceAndBoundsErrorList() {
+        int before = KahluaThread.errorCount;
+        for (int i = 0; i < 45; i++) {
+            thread.debugException(new IllegalStateException("dbg-" + i));
+        }
+        assertEquals(before + 45, KahluaThread.errorCount);
+        assertTrue(KahluaThread.m_errors_list.size() <= 40,
+                "m_errors_list unbounded: " + KahluaThread.m_errors_list.size());
+        String last = KahluaThread.m_errors_list.get(KahluaThread.m_errors_list.size() - 1);
+        assertTrue(last.contains("IllegalStateException: dbg-44") && last.contains("TraceTest"), last);
+    }
 }

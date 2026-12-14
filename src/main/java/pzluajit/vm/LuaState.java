@@ -8,6 +8,8 @@ import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.ref.Cleaner;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -15,6 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -24,7 +27,8 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class LuaState implements AutoCloseable {
     private static final boolean THREADCHECK = Boolean.getBoolean("pzluajit.threadcheck");
     private static final long CROSS_STATE_WAIT_MS = 5_000;
-    private static final Map<Long, LuaState> STATES = new ConcurrentHashMap<>();
+    private static final Cleaner CLEANER = Cleaner.create();
+    private static final Map<Long, WeakReference<LuaState>> STATES = new ConcurrentHashMap<>();
 
     // Thread-local: the verifier thread creates its own environment concurrently with
     // test/game init; a shared CURRENT would hand one thread's table to another state.
@@ -39,7 +43,9 @@ public final class LuaState implements AutoCloseable {
     final LuaBridge bridge = new LuaBridge(this);
 
     private MemorySegment L;
-    private boolean closed;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private Cleaner.Cleanable cleanable;
+    private boolean draining;
     /** Chunk name (without '@') to the ChunkOrigin it was loaded with (42.23 mod attribution). */
     private final ConcurrentHashMap<String, se.krka.kahlua.vm.ChunkOrigin> origins = new ConcurrentHashMap<>();
     private final Set<String> loggedThreads = ConcurrentHashMap.newKeySet();
@@ -47,6 +53,32 @@ public final class LuaState implements AutoCloseable {
 
     /** The KahluaThread using this state; stock stdlib resolves the thread via frame.getThread(). */
     public se.krka.kahlua.vm.KahluaThread currentKahluaThread;
+
+    /** Static cleanup action holding no reference to {@link LuaState} so GC can reclaim unreachable states. */
+    private static final class StateFinalizer implements Runnable {
+        private final ReentrantLock lock;
+        private final MemorySegment nativeState;
+        private final AtomicBoolean closed;
+
+        StateFinalizer(ReentrantLock lock, MemorySegment nativeState, AtomicBoolean closed) {
+            this.lock = lock;
+            this.nativeState = nativeState;
+            this.closed = closed;
+        }
+
+        @Override
+        public void run() {
+            lock.lock();
+            try {
+                if (closed.compareAndSet(false, true)) {
+                    STATES.remove(nativeState.address());
+                    LuaJit.close(nativeState);
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
 
     /** Scoped entry guard: checks open, logs threadcheck, acquires lock, and always restores Lua stack top. */
     final class LuaFrame implements AutoCloseable {
@@ -59,7 +91,7 @@ public final class LuaState implements AutoCloseable {
         @Override
         public void close() {
             try {
-                if (!closed) {
+                if (!closed.get()) {
                     LuaJit.setTop(L, base);
                 }
             } finally {
@@ -69,11 +101,23 @@ public final class LuaState implements AutoCloseable {
     }
 
     LuaFrame enter() {
+        return enter(true);
+    }
+
+    private LuaFrame enter(boolean drain) {
         checkOpen();
         takeLock();
         acquire();
         try {
             checkOpen();
+            if (drain && lock.getHoldCount() == 1 && !draining) {
+                draining = true;
+                try {
+                    registry.drainReleases(L);
+                } finally {
+                    draining = false;
+                }
+            }
             return new LuaFrame(LuaJit.getTop(L));
         } catch (Throwable t) {
             lock.unlock();
@@ -82,7 +126,23 @@ public final class LuaState implements AutoCloseable {
     }
 
     static LuaState stateForUpcall(MemorySegment l) {
-        return STATES.get(LuaJit.upvalueStateAddress(l));
+        WeakReference<LuaState> wr = STATES.get(LuaJit.upvalueStateAddress(l));
+        return wr != null ? wr.get() : null;
+    }
+
+    /** Best open state for the background stats daemon (never relies on ThreadLocal). */
+    static LuaState activeStateForStats() {
+        LuaState p = PRIMARY;
+        if (p != null && !p.isClosed()) {
+            return p;
+        }
+        for (WeakReference<LuaState> wr : STATES.values()) {
+            LuaState s = wr.get();
+            if (s != null && !s.isClosed()) {
+                return s;
+            }
+        }
+        return null;
     }
 
     /** One shared state for early callers (game statistics) that run before any newEnvironment(). */
@@ -105,11 +165,11 @@ public final class LuaState implements AutoCloseable {
     /** Current thread's LuaState, lazily falling back to {@link #sharedFallback()} when unset. */
     public static LuaState currentOrFallback() {
         LuaState s = CURRENT.get();
-        if (s == null || (s == FALLBACK && PRIMARY != null && !PRIMARY.closed)) {
+        if (s == null || (s == FALLBACK && PRIMARY != null && !PRIMARY.isClosed())) {
             // Other game threads (world load) must build tables in the game's environment state,
             // not a private fallback, or the table can't be handed back into Lua.
             s = PRIMARY;
-            if (s != null && !s.closed) {
+            if (s != null && !s.isClosed()) {
                 CURRENT.set(s);
                 return s;
             }
@@ -130,7 +190,8 @@ public final class LuaState implements AutoCloseable {
             throw new OutOfMemoryError("pz-luajit: luaL_newstate returned null");
         }
         LuaJit.openLibs(s.L);
-        STATES.put(s.L.address(), s);
+        STATES.put(s.L.address(), new WeakReference<>(s));
+        s.cleanable = CLEANER.register(s, new StateFinalizer(s.lock, s.L, s.closed));
         Stats.maybeStart();
         s.bridge.install();
         CURRENT.set(s);
@@ -138,7 +199,7 @@ public final class LuaState implements AutoCloseable {
     }
 
     public boolean isClosed() {
-        return closed;
+        return closed.get();
     }
 
     public MemorySegment L() {
@@ -336,6 +397,11 @@ public final class LuaState implements AutoCloseable {
         return traces.allFrames();
     }
 
+    public String currentStackTrace() {
+        checkOpen();
+        return traces.currentStackTrace();
+    }
+
     public LuaCallFrame callFrameAt(int kahluaDepth) {
         checkOpen();
         return traces.frameAt(kahluaDepth);
@@ -373,7 +439,8 @@ public final class LuaState implements AutoCloseable {
         }
         if (status != LuaJit.LUA_OK) {
             Object errObj = Marshal.pop(L, this, f.base + 2);
-            throw new LuaException(traces.captureError(errObj, lastJavaThrowable).message());
+            LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
+            throw new LuaException(failure.message(), failure.trace());
         }
         return LuaJit.getTop(L) - (f.base + 1);
     }
@@ -447,12 +514,7 @@ public final class LuaState implements AutoCloseable {
                 // D14/D15: stock Kahlua accepts Java-style float suffixes (0.0f) and
                 // Lua 5.1 unknown string escapes (\., \T). Sanitize on demand and retry.
                 String text = new String(current, StandardCharsets.UTF_8);
-                String sanitized = text;
-                if (message.contains("malformed number")) {
-                    sanitized = text.replaceAll("(?<=\\d)[fF]\\b", "");
-                } else if (message.contains("invalid escape sequence")) {
-                    sanitized = stripUnknownLuaEscapes(text);
-                }
+                String sanitized = LuaSourceSanitizer.sanitizeForError(text, message);
                 if (sanitized.equals(text)) {
                     throw new LuaException(message);
                 }
@@ -460,129 +522,6 @@ public final class LuaState implements AutoCloseable {
             }
             throw new LuaException("pz-luajit: load error");
         }
-    }
-
-    /**
-     * Lua 5.1 / Kahlua silently drops the backslash on unknown escape sequences inside
-     * quoted strings (e.g. {@code '\.'} -> {@code '.'}, {@code "\T"} -> {@code "T"}),
-     * whereas LuaJIT 2.1 enforces Lua 5.2 strict escape validation.
-     * Leaves comments, long strings {@code [[...]]}, and valid LuaJIT escapes untouched.
-     */
-    static String stripUnknownLuaEscapes(String src) {
-        int len = src.length();
-        StringBuilder out = new StringBuilder(len);
-        int i = 0;
-        while (i < len) {
-            char c = src.charAt(i);
-            // Comments: --[=[...]=] or --...\n
-            if (c == '-' && i + 1 < len && src.charAt(i + 1) == '-') {
-                int lb = longBracketLevel(src, i + 2);
-                if (lb >= 0) {
-                    int end = skipLongBracket(src, i + 2, lb);
-                    out.append(src, i, end);
-                    i = end;
-                } else {
-                    int nl = src.indexOf('\n', i + 2);
-                    int end = nl < 0 ? len : nl + 1;
-                    out.append(src, i, end);
-                    i = end;
-                }
-                continue;
-            }
-            // Long strings: [=[...]=]
-            if (c == '[') {
-                int lb = longBracketLevel(src, i);
-                if (lb >= 0) {
-                    int end = skipLongBracket(src, i, lb);
-                    out.append(src, i, end);
-                    i = end;
-                    continue;
-                }
-            }
-            // Short quoted strings: '...' or "..."
-            if (c == '"' || c == '\'') {
-                char quote = c;
-                out.append(quote);
-                i++;
-                while (i < len) {
-                    char sc = src.charAt(i);
-                    if (sc == quote) {
-                        out.append(sc);
-                        i++;
-                        break;
-                    }
-                    if (sc == '\n' || sc == '\r') {
-                        out.append(sc);
-                        i++;
-                        break;
-                    }
-                    if (sc == '\\' && i + 1 < len) {
-                        char next = src.charAt(i + 1);
-                        if (isValidLuaJitEscape(src, i + 1, next)) {
-                            out.append('\\').append(next);
-                            i += 2;
-                        } else {
-                            // Lua 5.1 drops the unknown backslash and emits the character verbatim
-                            out.append(next);
-                            i += 2;
-                        }
-                        continue;
-                    }
-                    out.append(sc);
-                    i++;
-                }
-                continue;
-            }
-            out.append(c);
-            i++;
-        }
-        return out.toString();
-    }
-
-    private static boolean isValidLuaJitEscape(String s, int nextIdx, char next) {
-        return switch (next) {
-            case 'a', 'b', 'f', 'n', 'r', 't', 'v', '\\', '"', '\'', 'z', '\n', '\r' -> true;
-            case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> true;
-            case 'x' -> nextIdx + 2 < s.length()
-                    && isHex(s.charAt(nextIdx + 1)) && isHex(s.charAt(nextIdx + 2));
-            case 'u' -> nextIdx + 1 < s.length() && s.charAt(nextIdx + 1) == '{';
-            default -> false;
-        };
-    }
-
-    private static boolean isHex(char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-    }
-
-    private static int longBracketLevel(String s, int pos) {
-        if (pos >= s.length() || s.charAt(pos) != '[') {
-            return -1;
-        }
-        int p = pos + 1;
-        while (p < s.length() && s.charAt(p) == '=') {
-            p++;
-        }
-        return (p < s.length() && s.charAt(p) == '[') ? (p - pos - 1) : -1;
-    }
-
-    private static int skipLongBracket(String s, int pos, int level) {
-        int i = pos + level + 2; // past [===[
-        int len = s.length();
-        while (i < len) {
-            if (s.charAt(i) == ']') {
-                int p = i + 1;
-                int eq = 0;
-                while (eq < level && p < len && s.charAt(p) == '=') {
-                    eq++;
-                    p++;
-                }
-                if (eq == level && p < len && s.charAt(p) == ']') {
-                    return p + 1;
-                }
-            }
-            i++;
-        }
-        return len;
     }
 
     public void setGlobal(String name, Object v) {
@@ -594,21 +533,14 @@ public final class LuaState implements AutoCloseable {
 
     /** Releases every handle whose userdata ran __gc and every dead proxy since the last drain. */
     public int drainReleases() {
-        try (LuaFrame ignored = enter()) {
+        try (LuaFrame ignored = enter(false)) {
             return registry.drainReleases(L);
         }
     }
 
     public void close() {
-        lock.lock();
-        try {
-            if (!closed) {
-                closed = true;
-                STATES.remove(L.address());
-                LuaJit.close(L);
-            }
-        } finally {
-            lock.unlock();
+        if (cleanable != null) {
+            cleanable.clean();
         }
     }
 
@@ -635,8 +567,9 @@ public final class LuaState implements AutoCloseable {
     }
 
     private boolean holdsOtherState() {
-        for (LuaState o : STATES.values()) {
-            if (o != this && o.lock.isHeldByCurrentThread()) {
+        for (WeakReference<LuaState> wr : STATES.values()) {
+            LuaState o = wr.get();
+            if (o != null && o != this && o.lock.isHeldByCurrentThread()) {
                 return true;
             }
         }
@@ -658,7 +591,7 @@ public final class LuaState implements AutoCloseable {
     }
 
     private void checkOpen() {
-        if (closed) {
+        if (closed.get()) {
             throw new IllegalStateException("pz-luajit: state closed");
         }
     }

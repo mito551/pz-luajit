@@ -43,11 +43,14 @@ final class CrossHeapRegistry {
     private final List<Integer> handleFreeIds = new ArrayList<>();
     private final List<Integer> pendingHandleReleases = new ArrayList<>();
 
+    private record ReleasedProxy(int ref, int id) {
+    }
+
     // Lua -> Java proxies
     private int proxyCounter;
     private final ArrayList<Integer> proxyFreeIds = new ArrayList<>();
     private final ArrayList<WeakReference<Object>> proxyById = new ArrayList<>();
-    private final Queue<int[]> proxyReleaseQueue = new ConcurrentLinkedQueue<>();
+    private final Queue<ReleasedProxy> proxyReleaseQueue = new ConcurrentLinkedQueue<>();
 
     CrossHeapRegistry(LuaState state) {
         this.state = state;
@@ -174,10 +177,10 @@ final class CrossHeapRegistry {
         }
         pendingHandleReleases.clear();
 
-        int[] entry;
+        ReleasedProxy entry;
         while ((entry = proxyReleaseQueue.poll()) != null) {
-            int ref = entry[0];
-            int id = entry[1];
+            int ref = entry.ref();
+            int id = entry.id();
             LuaJit.unref(l, LUA_REGISTRYINDEX, ref);
             WeakReference<Object> current = id < proxyById.size() ? proxyById.get(id) : null;
             if (current == null || current.get() == null) {
@@ -200,8 +203,8 @@ final class CrossHeapRegistry {
     }
 
     private void registerCleanable(Object proxy, int ref, int id) {
-        Queue<int[]> queue = this.proxyReleaseQueue;
-        CLEANER.register(proxy, () -> queue.add(new int[]{ref, id}));
+        Queue<ReleasedProxy> queue = this.proxyReleaseQueue;
+        CLEANER.register(proxy, () -> queue.add(new ReleasedProxy(ref, id)));
     }
 
     private int allocateProxyId() {

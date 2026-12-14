@@ -24,23 +24,26 @@ final class Stats {
         }
     }
 
+    static String sample(LuaState s) {
+        int live = s.liveProxyCount();
+        int handles = s.liveHandleCount();
+        long luaKB = 0;
+        byte[][] r = s.doStringRaw("stats", "return collectgarbage('count')".getBytes(StandardCharsets.UTF_8));
+        if (r.length > 0 && r[0] != null) {
+            luaKB = Math.round(Double.parseDouble(new String(r[0], StandardCharsets.UTF_8).trim()));
+        }
+        return "stats: handles=" + handles + " proxies=" + live + " luaKB=" + luaKB;
+    }
+
     private static void loop() {
         while (true) {
             try {
                 Thread.sleep(10_000);
-                LuaState s = LuaState.current();
+                LuaState s = LuaState.activeStateForStats();
                 if (s == null || s.isClosed()) {
                     continue;
                 }
-                int live = s.liveProxyCount();
-                int handles = s.liveHandleCount();
-                long luaKB = 0;
-                byte[][] r = s.doStringRaw("stats", "return collectgarbage('count')".getBytes(StandardCharsets.UTF_8));
-                if (r.length > 0 && r[0] != null) {
-                    luaKB = Long.parseLong(new String(r[0], StandardCharsets.UTF_8).trim());
-                }
-                AgentLog.log("stats: handles=" + handles
-                        + " proxies=" + live + " luaKB=" + luaKB);
+                AgentLog.log(sample(s));
             } catch (InterruptedException e) {
                 return;
             } catch (Throwable t) {

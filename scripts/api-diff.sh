@@ -74,15 +74,6 @@ collect zombiebuddy "$PZ_GAME/ZombieBuddy.jar" "$zb_list" > "$WORK/zb.raw" &
 [ -n "$mod_list" ] && collect mods "$(echo "$mod_jars" | tr '\n' ':')" "$mod_list" > "$WORK/mods.raw" &
 wait
 
-# subclass resolution: rows owned by a game class that extends/implements a
-# Kahlua type — attribute the member to the Kahlua superclass
-resolve_subclass() {
-  local owner="$1"
-  javap -p -cp "$GAME_CLASSES" "$owner" 2>/dev/null </dev/null | head -2 \
-    | grep -oE 'extends [a-zA-Z0-9_.$]+|implements [a-zA-Z0-9_.$, ]+' \
-    | grep -oE '(se\.krka\.kahlua|org\.luaj)[a-zA-Z0-9_.$]*'
-}
-
 cat "$WORK"/*.raw 2>/dev/null | sort -u -t'|' -k2,2 -k3,3 -k4,4 -k5,5 > "$WORK/all.raw"
 
 # game-group count check (all rows owned by any Kahlua class)

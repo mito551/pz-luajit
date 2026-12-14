@@ -57,18 +57,19 @@ public final class TableWireCodec {
         return readValue(new StreamIn(dis), version, tag, 0, newTable);
     }
 
+    private record WireEntry(byte keyTag, Object key, byte valueTag, Object value) {
+    }
+
     // ---- Unified wire algorithm ----
 
     private static void saveTable(KahluaTable table, WireOut out) throws IOException {
-        List<Object[]> entries = saveableEntries(table);
+        List<WireEntry> entries = saveableEntries(table);
         out.writeInt(entries.size());
-        for (Object[] e : entries) {
-            byte keyTag = (byte) e[0];
-            byte valueTag = (byte) e[2];
-            out.writeByte(keyTag);
-            writeValue(out, keyTag, e[1]);
-            out.writeByte(valueTag);
-            writeValue(out, valueTag, e[3]);
+        for (WireEntry e : entries) {
+            out.writeByte(e.keyTag());
+            writeValue(out, e.keyTag(), e.key());
+            out.writeByte(e.valueTag());
+            writeValue(out, e.valueTag(), e.value());
         }
     }
 
@@ -123,8 +124,8 @@ public final class TableWireCodec {
         };
     }
 
-    private static List<Object[]> saveableEntries(KahluaTable table) {
-        List<Object[]> out = new ArrayList<>();
+    private static List<WireEntry> saveableEntries(KahluaTable table) {
+        List<WireEntry> out = new ArrayList<>();
         KahluaTableIterator it = table.iterator();
         if (it == null) {
             return out;
@@ -137,7 +138,7 @@ public final class TableWireCodec {
             if (keyTag == -1 || valueTag == -1) {
                 continue;
             }
-            out.add(new Object[]{keyTag, k, valueTag, v});
+            out.add(new WireEntry(keyTag, k, valueTag, v));
         }
         return out;
     }

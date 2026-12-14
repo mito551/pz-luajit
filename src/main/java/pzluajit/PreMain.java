@@ -7,11 +7,14 @@ import pzluajit.agent.ClassSwapper;
 import pzluajit.agent.ShadowIndex;
 
 import java.lang.instrument.Instrumentation;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Agent entry. Logs to ~/Zomboid/pz-luajit.log only; never touches stdout/stderr.
  *  Must not reference pzluajit.vm or pzluajit.ffi (loaded later via the verifier thread). */
@@ -34,9 +37,7 @@ public final class PreMain {
 
     private static void install(Instrumentation inst) throws Exception {
         AgentConfig config = AgentConfig.loadDefault();
-        List<String> jvmArgs = ProcessHandle.current().info().arguments()
-                .map(Arrays::asList)
-                .orElse(Collections.emptyList());
+        List<String> jvmArgs = collectJvmArgs();
         Map<String, String> index = config.enabled() ? ShadowIndex.read() : Collections.emptyMap();
         List<String> loaded = new ArrayList<>();
         for (Class<?> c : inst.getAllLoadedClasses()) {
@@ -55,6 +56,18 @@ public final class PreMain {
         Thread t = new Thread(() -> verifyLater(inst), "pz-luajit-verifier");
         t.setDaemon(true);
         t.start();
+    }
+
+    /** Collects JVM input arguments (including launcher JSON vmArgs) plus OS argv. */
+    static List<String> collectJvmArgs() {
+        Set<String> all = new LinkedHashSet<>();
+        try {
+            all.addAll(ManagementFactory.getRuntimeMXBean().getInputArguments());
+        } catch (Throwable ignored) {
+            // fallback to ProcessHandle if java.management is unavailable
+        }
+        ProcessHandle.current().info().arguments().ifPresent(a -> all.addAll(Arrays.asList(a)));
+        return new ArrayList<>(all);
     }
 
     private static byte[] readSystemResource(String name) {

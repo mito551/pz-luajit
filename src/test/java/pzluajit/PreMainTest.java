@@ -204,6 +204,34 @@ final class PreMainTest {
                 Files.readString(json));
     }
 
+    @Test
+    void installAgentUsesAgentpathOnWindowsLayout(@TempDir Path tmp) throws Exception {
+        Process pg = new ProcessBuilder("pgrep", "-f", "ProjectZomboid64").start();
+        if (pg.waitFor() == 0) {
+            return;
+        }
+        Files.createDirectories(tmp.resolve("jre64/bin"));
+        Files.writeString(tmp.resolve("jre64/bin/instrument.dll"), "fake");
+        Path json = tmp.resolve("ProjectZomboid64.json");
+        String original = "{\"vmArgs\":[\"-Xmx7680m\",\"-agentlib:zbNative\",\"-XX:AOTCacheOutput=x\"]}";
+        Files.writeString(json, original);
+        runInstall(json, null);
+        String after = Files.readString(json);
+        assertTrue(after.contains("-agentpath:"), after);
+        assertFalse(after.contains("-javaagent:"), after);
+        assertFalse(after.contains("AOTCacheOutput"), after);
+        assertTrue(Files.isRegularFile(tmp.resolve("pz-luajit-agent.dll")), "loader DLL extracted");
+        runInstall(json, "--remove");
+        assertEquals(original, Files.readString(json));
+    }
+
+    @Test
+    void collectJvmArgsIncludesRuntimeInputArguments() {
+        java.util.List<String> expected = java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments();
+        java.util.List<String> actual = PreMain.collectJvmArgs();
+        assertTrue(actual.containsAll(expected), "missing runtime input args: " + expected + " vs " + actual);
+    }
+
     static void runInstall(Path json, String mode) throws Exception {
         var pb = new ProcessBuilder("bash", ROOT + "/scripts/install-agent.sh");
         if (mode != null) pb.command().add(mode);

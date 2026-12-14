@@ -1,5 +1,6 @@
 package se.krka.kahlua.vm;
 
+import pzluajit.ffi.LuaJit;
 import pzluajit.vm.LuaState;
 import pzluajit.vm.Marshal;
 
@@ -22,6 +23,7 @@ public class LuaCallFrame {
     private final LuaState state;
     private final MemorySegment l; // the thread the upcall runs on; may be a coroutine or the finalizer thread
     private final int argBase;
+    private final int resultBase; // first result slot (just above the Boolean.TRUE upcall marker)
     public final int nArguments; // public like stock
     private final Platform platform;
 
@@ -29,6 +31,7 @@ public class LuaCallFrame {
         this.state = state;
         this.l = l;
         this.argBase = argBase;
+        this.resultBase = argBase + nArguments + 1;
         this.localBase = argBase;
         this.nArguments = nArguments;
         this.platform = platform;
@@ -44,6 +47,7 @@ public class LuaCallFrame {
         this.state = state;
         this.l = null;
         this.argBase = 0;
+        this.resultBase = 0;
         this.localBase = 0;
         this.nArguments = 0;
         this.platform = null;
@@ -133,8 +137,24 @@ public class LuaCallFrame {
     public void init() { }
     public boolean isLua() { return closure != null; }
     public int pushNil() { return push(null); }
-    public void set(int index, Object value) { }
-    public void setTop(int top) { }
+    public void set(int index, Object value) {
+        if (l == null || index < 0) {
+            return;
+        }
+        int slot = resultBase + index;
+        if (LuaJit.getTop(l) < slot) {
+            LuaJit.setTop(l, slot);
+        }
+        Marshal.push(l, state, value);
+        LuaJit.replace(l, slot);
+    }
+
+    public void setTop(int top) {
+        if (l == null || top < 0) {
+            return;
+        }
+        LuaJit.setTop(l, resultBase + top - 1);
+    }
     public java.lang.StackTraceElement toStackTraceElement() {
         return closure == null ? null : closure.toStackTraceElement(pc);
     }

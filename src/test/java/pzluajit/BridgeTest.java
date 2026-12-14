@@ -157,4 +157,36 @@ class BridgeTest {
         assertEquals(1.0, r[0], "pushNil() must push 1 nil result");
         assertEquals(Boolean.TRUE, r[1]);
     }
+
+    @Test
+    void exposedObjectUserdataReleasedAutomaticallyOnNextEntry() throws Exception {
+        se.krka.kahlua.j2se.J2SEPlatform p = new se.krka.kahlua.j2se.J2SEPlatform();
+        se.krka.kahlua.j2se.KahluaTableImpl env = (se.krka.kahlua.j2se.KahluaTableImpl) p.newEnvironment();
+        LuaState st = env.state;
+        se.krka.kahlua.j2se.KahluaTableImpl cm = (se.krka.kahlua.j2se.KahluaTableImpl) env.rawget("__classmetatables");
+        se.krka.kahlua.j2se.KahluaTableImpl mt = st.newTable();
+        mt.rawset("__index", st.newTable());
+        cm.rawset(Holder.class, mt);
+
+        int baseline = st.liveHandleCount();
+        for (int i = 0; i < 500; i++) {
+            st.setGlobal("h", new Holder());
+        }
+        st.setGlobal("h", null);
+        // collectgarbage() queues __gc releases; the next Java entry (doString) drains them automatically
+        st.doString("gc.lua", "collectgarbage() collectgarbage()".getBytes());
+        st.doString("tick.lua", "return 1".getBytes());
+        assertTrue(st.liveHandleCount() <= baseline + 50,
+                "exposed userdata handles leaked: " + st.liveHandleCount() + " (baseline=" + baseline + ")");
+        st.close();
+    }
+
+    @Test
+    void luaExceptionCarriesLuaTrace() {
+        pzluajit.vm.LuaException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                pzluajit.vm.LuaException.class,
+                () -> s.doString("boom.lua", "local function f() error('kapow', 0) end\nlocal r = f()\nreturn r".getBytes()));
+        assertTrue(ex.getMessage().contains("kapow"), ex.getMessage());
+        assertTrue(ex.luaTrace != null && ex.luaTrace.contains("at f:1"), "trace=" + ex.luaTrace);
+    }
 }

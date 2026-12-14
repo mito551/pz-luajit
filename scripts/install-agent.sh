@@ -1,5 +1,7 @@
 #!/bin/bash
-# Installs the pz-luajit agent as the first vmArgs entry of the launcher JSON.
+# Installs the pz-luajit agent as the first vmArgs entry of the launcher JSON
+# via pzluajit.agent.LauncherJson (single source of truth for AOT stripping and
+# Windows/Proton -agentpath loader DLL extraction).
 # Refuses while the game is running; --remove restores the backup.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,25 +31,14 @@ if [ ! -f "$JAR" ]; then
   exit 1
 fi
 
-WINPATH="Z:/${JAR#/}"
-
-if [ ! -f "$BACKUP" ]; then
-  cp "$JSON" "$BACKUP"
-  echo "pz-luajit: backed up $JSON to $BACKUP"
+GAME_DIR="$(cd "$(dirname "$JSON")" && pwd)"
+if [ -f "$GAME_DIR/jre64/bin/instrument.dll" ]; then
+  # Windows/Proton build: jar sits beside the JSON so LauncherJson writes
+  # -agentpath:Z:<dir>/pz-luajit-agent.dll=Z:<dir>/pz-luajit.jar
+  cp "$JAR" "$GAME_DIR/pz-luajit.jar"
+  AGENT_JAR="Z:${GAME_DIR}/pz-luajit.jar"
+else
+  AGENT_JAR="$JAR"
 fi
 
-python3 - "$JSON" "$WINPATH" << 'EOF'
-import json, re, sys
-path, winpath = sys.argv[1], sys.argv[2]
-with open(path) as f:
-    doc = json.load(f)
-vm = doc.get("vmArgs", [])
-aot = re.compile(r"^-XX:AOTCache=|^-XX:AOTCacheOutput=|^-Dpzoptpreloader\.aotManaged=|^-Xlog:aot|^-XX:-AOTClassLinking$")
-vm = [a for a in vm if not aot.match(a)]
-agent = "-javaagent:" + winpath
-vm = [a for a in vm if not a.startswith("-javaagent:") or not "pz-luajit" in a]
-doc["vmArgs"] = [agent] + vm
-with open(path, "w") as f:
-    json.dump(doc, f, indent=2)
-print("pz-luajit: agent installed as first vmArgs entry")
-EOF
+exec "${JAVA:-java}" -cp "$JAR" pzluajit.agent.LauncherJson install "$JSON" "$AGENT_JAR"

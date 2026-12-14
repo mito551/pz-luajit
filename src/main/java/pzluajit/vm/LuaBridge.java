@@ -51,11 +51,12 @@ final class LuaBridge {
     private final LuaState state;
 
     private int wrapRef;
-    private int wfRef;
-    private int jfidsRef;
-    private int udwRef;
-    private int mtRef;
-    private int fwdRef;
+    private int wrappedFuncsRef;
+    private int javaFuncIdsRef;
+    private int userdataByHandleRef;
+    private int defaultMtRef;
+    private int gcFnRef;
+    private int forwardProxyIdsRef;
     private int protofnRef;
     private int tablegetRef;
     private int tablesetRef;
@@ -64,10 +65,10 @@ final class LuaBridge {
     private int errcapRef;
     private int snapshotRef;
     private int tostrRef;
-    private int fztdRef;
-    private int fzRef;
-    private int fznewRef;
-    private int fznextRef;
+    private int foreignTablesRef;
+    private int foreignDispatchRef;
+    private int newForeignFrontRef;
+    private int foreignNextRef;
 
     private KahluaTableImpl classCmTable;
     private final Map<Class<?>, Object> classMtCache = new ConcurrentHashMap<>();
@@ -107,11 +108,12 @@ final class LuaBridge {
             LuaJit.rawGetI(l, LUA_REGISTRYINDEX, bridgeRef);
             int bIdx = f.base + 1;
             wrapRef = refMember(l, bIdx, "wrap");
-            wfRef = refMember(l, bIdx, "wf");
-            jfidsRef = refMember(l, bIdx, "jfids");
-            udwRef = refMember(l, bIdx, "udw");
-            mtRef = refMember(l, bIdx, "defaultMt");
-            fwdRef = refMember(l, bIdx, "fwd");
+            wrappedFuncsRef = refMember(l, bIdx, "wrappedFuncs");
+            javaFuncIdsRef = refMember(l, bIdx, "javaFuncIds");
+            userdataByHandleRef = refMember(l, bIdx, "userdataByHandle");
+            defaultMtRef = refMember(l, bIdx, "defaultMt");
+            gcFnRef = refMember(l, bIdx, "gcfn");
+            forwardProxyIdsRef = refMember(l, bIdx, "forwardProxyIds");
             protofnRef = refMember(l, bIdx, "protofn");
             tablegetRef = refMember(l, bIdx, "tableget");
             tablesetRef = refMember(l, bIdx, "tableset");
@@ -120,20 +122,20 @@ final class LuaBridge {
             errcapRef = refMember(l, bIdx, "errcap");
             snapshotRef = refMember(l, bIdx, "snapshot");
             tostrRef = refMember(l, bIdx, "tostr");
-            fztdRef = refMember(l, bIdx, "ftd");
-            fzRef = refMember(l, bIdx, "fz");
-            fznewRef = refMember(l, bIdx, "fznew");
+            foreignTablesRef = refMember(l, bIdx, "foreignTables");
+            foreignDispatchRef = refMember(l, bIdx, "foreignDispatch");
+            newForeignFrontRef = refMember(l, bIdx, "newForeignFront");
 
             // Attach Java-side class-metatable dispatchers to defaultMt.
-            LuaJit.rawGetI(l, LUA_REGISTRYINDEX, mtRef);
+            LuaJit.rawGetI(l, LUA_REGISTRYINDEX, defaultMtRef);
             pushStateClosure(l, CLASSIDX_STUB);
             LuaJit.setField(l, -2, "classidx");
             pushStateClosure(l, CLASSSET_STUB);
             LuaJit.setField(l, -2, "classset");
             LuaJit.pop(l, 1);
 
-            // Attach foreign-table dispatchers to fz.
-            LuaJit.rawGetI(l, LUA_REGISTRYINDEX, fzRef);
+            // Attach foreign-table dispatchers to foreignDispatch.
+            LuaJit.rawGetI(l, LUA_REGISTRYINDEX, foreignDispatchRef);
             pushStateClosure(l, FZIDX_STUB);
             LuaJit.setField(l, -2, "fzidx");
             pushStateClosure(l, FZSET_STUB);
@@ -162,14 +164,14 @@ final class LuaBridge {
                 return 1;
             };
             pushJavaFunction(l, fznext);
-            fznextRef = LuaJit.ref(l, LUA_REGISTRYINDEX);
+            foreignNextRef = LuaJit.ref(l, LUA_REGISTRYINDEX);
         }
     }
 
     // ---- Semantic entry points for internal vm modules ----
 
     void pushForwardTable(MemorySegment l) {
-        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, fwdRef);
+        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, forwardProxyIdsRef);
     }
 
     void pushErrcap(MemorySegment l) {
@@ -203,7 +205,7 @@ final class LuaBridge {
         slot.rawset("string", scratch.rawget("string"));
         slot.rawset("table", scratch.rawget("table"));
         slot.rawset("tostring", scratch.rawget("tostring"));
-        slot.rawset("fznext", registryValue(fznextRef));
+        slot.rawset("fznext", registryValue(foreignNextRef));
 
         KahluaTableImpl globals = state.globals();
         globals.wipe();
@@ -219,7 +221,7 @@ final class LuaBridge {
 
     void pushJavaFunction(MemorySegment l, JavaFunction fn) {
         int id = state.registry.putHandle(fn);
-        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, wfRef);
+        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, wrappedFuncsRef);
         LuaJit.rawGetI(l, -1, id);
         if (LuaJit.type(l, -1) == LuaJit.LUA_TNIL) {
             LuaJit.pop(l, 1);
@@ -238,7 +240,7 @@ final class LuaBridge {
         int base = LuaJit.getTop(l);
         int abs = idx < 0 ? base + 1 + idx : idx;
         try {
-            LuaJit.rawGetI(l, LUA_REGISTRYINDEX, jfidsRef);
+            LuaJit.rawGetI(l, LUA_REGISTRYINDEX, javaFuncIdsRef);
             LuaJit.pushValue(l, abs);
             LuaJit.rawGet(l, -2);
             if (LuaJit.type(l, -1) != LuaJit.LUA_TNUMBER) {
@@ -257,7 +259,7 @@ final class LuaBridge {
 
     void pushUserdata(MemorySegment l, Object v) {
         int id = state.registry.putHandle(v);
-        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, udwRef);
+        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, userdataByHandleRef);
         LuaJit.rawGetI(l, -1, id);
         if (LuaJit.type(l, -1) == LuaJit.LUA_TNIL) {
             LuaJit.pop(l, 1);
@@ -265,8 +267,9 @@ final class LuaBridge {
             KahluaTable cmt = classMetatableFor(v.getClass());
             if (cmt != null) {
                 Marshal.push(l, state, cmt);
+                ensureGcMetamethod(l);
             } else {
-                LuaJit.rawGetI(l, LUA_REGISTRYINDEX, mtRef);
+                LuaJit.rawGetI(l, LUA_REGISTRYINDEX, defaultMtRef);
             }
             LuaJit.setMetatable(l, -2);
             LuaJit.pushValue(l, -1);
@@ -275,21 +278,35 @@ final class LuaBridge {
         LuaJit.replace(l, -2);
     }
 
+    /** Ensures a class metatable at stack top carries __gc = gcfn so exposed userdata release their handle on GC. */
+    private void ensureGcMetamethod(MemorySegment l) {
+        LuaJit.pushString(l, "__gc");
+        LuaJit.rawGet(l, -2);
+        if (LuaJit.type(l, -1) == LuaJit.LUA_TNIL) {
+            LuaJit.pop(l, 1);
+            LuaJit.pushString(l, "__gc");
+            LuaJit.rawGetI(l, LUA_REGISTRYINDEX, gcFnRef);
+            LuaJit.rawSet(l, -3);
+        } else {
+            LuaJit.pop(l, 1);
+        }
+    }
+
     void pushForeignTable(MemorySegment l, Object v) {
         int id = state.registry.putHandle(v);
-        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, fztdRef);
+        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, foreignTablesRef);
         LuaJit.rawGetI(l, -1, id);
         if (LuaJit.type(l, -1) == LuaJit.LUA_TTABLE) {
             LuaJit.replace(l, -2);
             return;
         }
         LuaJit.pop(l, 1);
-        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, fznewRef);
+        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, newForeignFrontRef);
         LuaJit.pushNumber(l, (double) id);
         int status = LuaJit.pcall(l, 1, 1, 0);
         if (status != LUA_OK) {
             LuaJit.pop(l, 2);
-            throw new IllegalStateException("pz-luajit: fznew failed");
+            throw new IllegalStateException("pz-luajit: newForeignFront failed");
         }
         LuaJit.replace(l, -2);
     }
@@ -415,17 +432,21 @@ final class LuaBridge {
     // ---- Upcall dispatchers (invoked from LuaJIT via static-once stubs) ----
 
     private static int upcallDispatch(MemorySegment l) {
-        LuaState s = LuaState.stateForUpcall(l);
-        if (s == null) {
-            return 0;
-        }
-        // Java code run from this state must build its tables here, whatever thread it is on.
-        LuaState prev = LuaState.current();
-        LuaState.bindCurrent(s);
         try {
-            return upcallDispatchInner(l, s);
-        } finally {
-            LuaState.bindCurrent(prev);
+            LuaState s = LuaState.stateForUpcall(l);
+            if (s == null) {
+                return 0;
+            }
+            // Java code run from this state must build its tables here, whatever thread it is on.
+            LuaState prev = LuaState.current();
+            LuaState.bindCurrent(s);
+            try {
+                return upcallDispatchInner(l, s);
+            } finally {
+                LuaState.bindCurrent(prev);
+            }
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 
@@ -466,90 +487,117 @@ final class LuaBridge {
     }
 
     private static int upcallGc(MemorySegment l) {
-        LuaState s = LuaState.stateForUpcall(l);
-        if (s == null) {
-            return 0;
-        }
-        int id = LuaJit.readUserdataIntAt(l, 1);
-        if (id >= 0) {
-            s.registry.markHandleReleased(id);
+        try {
+            LuaState s = LuaState.stateForUpcall(l);
+            if (s == null) {
+                return 0;
+            }
+            int id = LuaJit.readUserdataIntAt(l, 1);
+            if (id >= 0) {
+                s.registry.markHandleReleased(id);
+            }
+        } catch (Throwable ignored) {
+            // Never unwind a Java exception through a native LuaJIT frame.
         }
         return 0;
     }
 
     private static int upcallClassIndex(MemorySegment l) {
-        LuaState s = LuaState.stateForUpcall(l);
-        if (s == null) {
-            return 0;
-        }
-        Object o;
-        if (LuaJit.type(l, 1) == LuaJit.LUA_TNUMBER) { // boxed Java number: Double's class metatable
-            o = Marshal.pop(l, s, 1);
-        } else {
-            int id = LuaJit.readUserdataIntAt(l, 1);
-            if (id < 0) {
-                return fail(l, s, "attempt to index a non-userdata value");
+        LuaState s = null;
+        try {
+            s = LuaState.stateForUpcall(l);
+            if (s == null) {
+                return 0;
             }
-            o = s.registry.getHandle(id);
+            Object o;
+            if (LuaJit.type(l, 1) == LuaJit.LUA_TNUMBER) { // boxed Java number: Double's class metatable
+                o = Marshal.pop(l, s, 1);
+            } else {
+                int id = LuaJit.readUserdataIntAt(l, 1);
+                if (id < 0) {
+                    return fail(l, s, "attempt to index a non-userdata value");
+                }
+                o = s.registry.getHandle(id);
+            }
+            Object k = Marshal.pop(l, s, 2);
+            return s.bridge.classIndexInto(l, o, k);
+        } catch (Throwable t) {
+            return safeFail(l, s, t);
         }
-        Object k = Marshal.pop(l, s, 2);
-        return s.bridge.classIndexInto(l, o, k);
     }
 
     private static int upcallClassSet(MemorySegment l) {
-        LuaState s = LuaState.stateForUpcall(l);
-        if (s == null) {
-            return 0;
+        LuaState s = null;
+        try {
+            s = LuaState.stateForUpcall(l);
+            if (s == null) {
+                return 0;
+            }
+            int id = LuaJit.readUserdataIntAt(l, 1);
+            if (id < 0) {
+                return fail(l, s, "attempted index of non-table");
+            }
+            Object o = s.registry.getHandle(id);
+            Object k = Marshal.pop(l, s, 2);
+            Object v = Marshal.pop(l, s, 3);
+            return s.bridge.classSetInto(l, o, k, v);
+        } catch (Throwable t) {
+            return safeFail(l, s, t);
         }
-        int id = LuaJit.readUserdataIntAt(l, 1);
-        if (id < 0) {
-            return fail(l, s, "attempted index of non-table");
-        }
-        Object o = s.registry.getHandle(id);
-        Object k = Marshal.pop(l, s, 2);
-        Object v = Marshal.pop(l, s, 3);
-        return s.bridge.classSetInto(l, o, k, v);
     }
 
     private static int upcallFzIdx(MemorySegment l) {
-        LuaState s = LuaState.stateForUpcall(l);
-        if (s == null) {
-            return 0;
-        }
-        int id = foreignMarkerId(l, 1);
-        if (id < 0) {
-            return fail(l, s, "pz-luajit: foreign table marker missing");
-        }
-        Object o = s.registry.getHandle(id);
-        Object k = Marshal.pop(l, s, 2);
+        LuaState s = null;
         try {
+            s = LuaState.stateForUpcall(l);
+            if (s == null) {
+                return 0;
+            }
+            int id = foreignMarkerId(l, 1);
+            if (id < 0) {
+                return fail(l, s, "pz-luajit: foreign table marker missing");
+            }
+            Object o = s.registry.getHandle(id);
+            Object k = Marshal.pop(l, s, 2);
             Object v = ((KahluaTable) o).rawget(k);
             Marshal.push(l, s, Boolean.TRUE);
             Marshal.push(l, s, v);
             return 2;
         } catch (Throwable t) {
-            return fail(l, s, String.valueOf(t));
+            return safeFail(l, s, t);
         }
     }
 
     private static int upcallFzSet(MemorySegment l) {
-        LuaState s = LuaState.stateForUpcall(l);
-        if (s == null) {
-            return 0;
-        }
-        int id = foreignMarkerId(l, 1);
-        if (id < 0) {
-            return fail(l, s, "pz-luajit: foreign table marker missing");
-        }
-        Object o = s.registry.getHandle(id);
-        Object k = Marshal.pop(l, s, 2);
-        Object v = Marshal.pop(l, s, 3);
+        LuaState s = null;
         try {
+            s = LuaState.stateForUpcall(l);
+            if (s == null) {
+                return 0;
+            }
+            int id = foreignMarkerId(l, 1);
+            if (id < 0) {
+                return fail(l, s, "pz-luajit: foreign table marker missing");
+            }
+            Object o = s.registry.getHandle(id);
+            Object k = Marshal.pop(l, s, 2);
+            Object v = Marshal.pop(l, s, 3);
             ((KahluaTable) o).rawset(k, v);
             Marshal.push(l, s, Boolean.TRUE);
             return 1;
         } catch (Throwable t) {
+            return safeFail(l, s, t);
+        }
+    }
+
+    private static int safeFail(MemorySegment l, LuaState s, Throwable t) {
+        if (s == null) {
+            return 0;
+        }
+        try {
             return fail(l, s, String.valueOf(t));
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 

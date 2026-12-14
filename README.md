@@ -107,76 +107,47 @@ remove the `-javaagent` line from `ProjectZomboid64.json`.
 
 ## Known differences from Kahlua
 
-`pairs` order on non-array keys (D1, performance):
+Most VM-level differences (D1–D6, D11, D13–D17) are caught or approximated by the
+LuaJIT patch series (`native/patches/0001–0007`) and `bridge.lua` shims; see
+`docs/lib-diff.md` for the exact table and test corpus. The remaining visible
+differences or approximation limits are:
 
-```lua
--- Kahlua: insertion order; pz-luajit: hash order
-for k in pairs({x=1, a=2, m=3}) do io.write(k) end
-```
+- `pairs` order on non-array keys (D1, caught with limits): the patched VM
+  numbers new hash keys so `pairs` walks the array part ascending and then hash
+  keys in insertion order; integer keys in the array part remain ascending rather
+  than insertion-ordered, and a key set to `nil` then re-inserted keeps its
+  original slot.
+- `#` on tables with holes (D3, approximated): the patched VM runs Kahlua's
+  border search for tables up to 64 slots; larger tables with holes fall back to
+  LuaJIT's binary search (which still matches whenever `1..n` has no holes).
+- Non-ASCII `#s` and number-to-string `..` (D4, approximated): non-ASCII strings
+  are flagged at creation so `#` and `string.len` count UTF-16 units (a
+  malformed UTF-8 byte counts as 1 rather than merging runs), and default number
+  formatting matches `KahluaUtil.numberToString`.
+- String functions on non-ASCII text (D6): native by bytes for ASCII; any string
+  argument with bytes >= 0x80 routes to the stock Kahlua string library
+  (UTF-16 semantics, Java upper/lower).
+- Error text and stack traces (D7): LuaJIT's message text, with traces built in
+  Kahlua's `at <name>:<line>` line format.
+- `bytecodeloader` (D8): raises `bytecode not supported` (never loads Kahlua
+  bytecode).
+- Tail-call elimination (D12): LuaJIT removes frames Kahlua keeps, so stack
+  traces and debug depth (`getCallframeTop` / `getCallframeStack`) can be
+  shorter after a tail call.
 
-`%` with a negative operand (D2):
-
-```lua
--- Kahlua: -1 (truncates); pz-luajit: 2 (floors)
-return -7 % 3
-```
-
-`#` on a table with holes (D3):
-
-```lua
--- Kahlua: 2; pz-luajit: 4
-return #{1, 2, nil, 4}
-```
-
-String bytes vs UTF-16 units; number-to-string formats (D4; tostring of
-non-integer numbers is shimmed back to Kahlua's format, D5):
-
-```lua
--- Kahlua: 1, "1.0E15"; pz-luajit: 2, "1e+15"
-return #"é", 1e15 .. ""
-```
-
-String functions on non-ASCII text (D6): native by bytes/ASCII; any string
-argument with bytes >= 0x80 routes to the stock Kahlua string library
-(UTF-16 semantics, Java upper/lower).
-
-Error text and stack traces (D7): LuaJIT's message text, but traces are built
-in Kahlua's `at <name>:<line>` line format.
-
-`bytecodeloader` (D8): raises `bytecode not supported` (never loads Kahlua
-bytecode).
-
-`tonumber` of hex strings (D11):
-
-```lua
--- Kahlua: nil; pz-luajit: 16
-return tonumber("0x10")
-```
-
-Tail-call elimination (D12): LuaJIT removes frames Kahlua keeps, so stack
-traces and debug depth can be shorter after a tail call.
-
-`#` on a foreign Java `KahluaTable` (D13, network/mod tables): the front table
-is empty, so `#t` is 0 where Kahlua's binary search could return more.
-
-Java-style numeric suffixes (D14) and unknown string escapes (D15): `0.0f` and
-Lua 5.1 unknown escapes inside string literals (e.g. `'\.'`, `"\T"`) are
-accepted (stock Kahlua accepts both; on syntax error the port sanitizes them and
-re-parses once).
-
-Metamethods are inherited through a metatable's own metatable (D16), as in the
-game's Kahlua: `setmetatable(o, setmetatable({}, Base))` finds `Base.__index`,
-`Base.__tostring`, ... (plain Lua only looks at `o`'s direct metatable).
-
-Writing to a `nil` key (D17) is silently dropped, not an error: stock Kahlua
-accepts `{[SomeEnum.MISSING] = 1}` and reads `t[nil]` back as `nil`.
+Caught to match Kahlua: `%` with negative operands truncates (D2), `tonumber`
+rejects unbased `0x` hex strings (D11), `#` on foreign Java `KahluaTable`s calls
+`len()` via `__pzforeign` (D13), Java-style float suffixes (`0.0f`) and Lua 5.1
+unknown string escapes (`'\.'`, `"\T"`) are accepted on retry (D14/D15),
+metamethods inherit through a metatable's own metatable (D16), and writes to a
+`nil` key are silently dropped (D17).
 
 A table from another Lua state (for example one built before the game
 environment existed) can be passed into Lua and used as a metatable from Java:
 it crosses as a live view of the same object. Lua functions and coroutines
 cannot cross between states.
 
-Not different: `__eq` with a shared metatable, `#` ignoring `__len`, `-0.0`
-round-tripping as `0.0`, and the sandbox (no `io`, `ffi`, `jit`, `bit`,
-`debug`, `require`, `load`/`loadfile`/`dofile`, `os.execute`, bytecode in
+Not different: `__eq` with a shared metatable, `#` ignoring `__len` on plain
+tables, `-0.0` round-tripping as `0.0`, and the sandbox (no `io`, `ffi`, `jit`,
+`bit`, `debug`, `require`, `load`/`loadfile`/`dofile`, `os.execute`, bytecode in
 `loadstring`).

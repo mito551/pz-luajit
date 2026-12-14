@@ -21,24 +21,24 @@ local function finish(ok, ...)
 	error((...), 0)
 end
 
-local wf = setmetatable({}, {__mode = "v"})
-local jfids = setmetatable({}, {__mode = "k"})
+local wrappedFuncs = setmetatable({}, {__mode = "v"})
+local javaFuncIds = setmetatable({}, {__mode = "k"})
 
 local function wrap(id)
-	local f = wf[id]
+	local f = wrappedFuncs[id]
 	if f == nil then
 		f = function(...) return finish(dispatch(id, ...)) end
-		wf[id] = f
-		jfids[f] = id
+		wrappedFuncs[id] = f
+		javaFuncIds[f] = id
 	end
 	return f
 end
 
 -- id -> userdata, weak values: the userdata itself is not kept alive by us.
-local udw = setmetatable({}, {__mode = "v"})
+local userdataByHandle = setmetatable({}, {__mode = "v"})
 
 -- Lua object -> proxy id, weak keys so dead Lua objects drop their id.
-local fwd = setmetatable({}, {__mode = "k"})
+local forwardProxyIds = setmetatable({}, {__mode = "k"})
 
 local function protofn(f)
 	local i = nat.debug.getinfo(f, "Su")
@@ -123,25 +123,25 @@ local function tostr(v) return nat.tostring(v) end
 
 -- Foreign KahluaTable front tables (Task 11): a real Lua table per Java object,
 -- reading/writing through the object's rawget/rawset via the fzidx/fzset C closures.
-local ftd = setmetatable({}, { __mode = "v" })
-local fz = {}
-local function fznew(id)
+local foreignTables = setmetatable({}, { __mode = "v" })
+local foreignDispatch = {}
+local function newForeignFront(id)
 	local t = {}
 	local mt = {
 		__index = function(tt, k)
-			local ok, v = fz.fzidx(tt, k)
+			local ok, v = foreignDispatch.fzidx(tt, k)
 			if ok then return v end
 			nat.error(v, 0)
 		end,
 		__newindex = function(tt, k, v)
-			local ok, err = fz.fzset(tt, k, v)
+			local ok, err = foreignDispatch.fzset(tt, k, v)
 			if not ok then nat.error(err, 0) end
 		end,
-		__len = fz.fzlen,   -- D13: honoured by the patched VM because of __pzforeign
+		__len = foreignDispatch.fzlen,   -- D13: honoured by the patched VM because of __pzforeign
 		__pzforeign = id,
 	}
 	nat.setmetatable(t, mt)
-	ftd[id] = t
+	foreignTables[id] = t
 	return t
 end
 
@@ -383,20 +383,21 @@ nat.debug.setmetatable(0, {__index = defaultMt.__index})
 
 return {
 	wrap = wrap,
-	wf = wf,
-	jfids = jfids,
-	udw = udw,
+	wrappedFuncs = wrappedFuncs,
+	javaFuncIds = javaFuncIds,
+	userdataByHandle = userdataByHandle,
 	defaultMt = defaultMt,
-	fwd = fwd,
+	gcfn = gcfn,
+	forwardProxyIds = forwardProxyIds,
 	protofn = protofn,
 	tableget = tableget,
 	tableset = tableset,
 	errcap = errcap,
 	snapshot = snapshot,
 	tostr = tostr,
-	ftd = ftd,
-	fz = fz,
-	fznew = fznew,
+	foreignTables = foreignTables,
+	foreignDispatch = foreignDispatch,
+	newForeignFront = newForeignFront,
 	nat = nat,
 	slot = slot,
 	rebuild = rebuild,

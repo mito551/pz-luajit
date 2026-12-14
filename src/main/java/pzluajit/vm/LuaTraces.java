@@ -92,6 +92,12 @@ final class LuaTraces {
         return out;
     }
 
+    /** Formats the live Lua call stack in Kahlua "at <name>:<line>" format. */
+    String currentStackTrace() {
+        KahluaTable snap = snapshot(0, false);
+        return snap != null ? formatTrace(snap) : "";
+    }
+
     /** Populates a stock-shape Prototype via bridge.lua's protofn (debug.getinfo "Su"). Caller holds lock. */
     Prototype prototypeFor(MemorySegment l, int closureRef) {
         int base = LuaJit.getTop(l);
@@ -205,20 +211,7 @@ final class LuaTraces {
         return new LuaClosure(p, null);
     }
 
-    private static String[] arrayOfStrings(Object v) {
-        if (!(v instanceof KahluaTable t)) {
-            return new String[0];
-        }
-        int n = t.size();
-        String[] out = new String[n];
-        for (int i = 0; i < n; i++) {
-            Object e = t.rawget(i + 1);
-            out[i] = e instanceof String s ? s : String.valueOf(e);
-        }
-        return out;
-    }
-
-    private static Object[] arrayOfValues(Object v) {
+    private static Object[] tableElements(Object v) {
         if (!(v instanceof KahluaTable t)) {
             return new Object[0];
         }
@@ -230,15 +223,24 @@ final class LuaTraces {
         return out;
     }
 
-    private static int[] intArrayOf(Object v) {
-        if (!(v instanceof KahluaTable t)) {
-            return new int[0];
+    private static String[] arrayOfStrings(Object v) {
+        Object[] elems = tableElements(v);
+        String[] out = new String[elems.length];
+        for (int i = 0; i < elems.length; i++) {
+            out[i] = elems[i] instanceof String s ? s : String.valueOf(elems[i]);
         }
-        int n = t.size();
-        int[] out = new int[n];
-        for (int i = 0; i < n; i++) {
-            Object e = t.rawget(i + 1);
-            out[i] = e instanceof Double d ? d.intValue() : 0;
+        return out;
+    }
+
+    private static Object[] arrayOfValues(Object v) {
+        return tableElements(v);
+    }
+
+    private static int[] intArrayOf(Object v) {
+        Object[] elems = tableElements(v);
+        int[] out = new int[elems.length];
+        for (int i = 0; i < elems.length; i++) {
+            out[i] = elems[i] instanceof Double d ? d.intValue() : 0;
         }
         return out;
     }

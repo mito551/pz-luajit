@@ -73,14 +73,22 @@ public class Coroutine {
                 ? objectStack[index]
                 : null;
     }
-    public int getTop() { return getCallframeTop(); }
+    public int getTop() {
+        return objectStack != null ? objectStack.length : 0;
+    }
 
-    // Stock-consumed VM-internal members; minimal stubs until Task 9.
     public LuaCallFrame[] getCallframeStack() { return isRoot() ? state.callFrames() : new LuaCallFrame[0]; }
-    public String getCurrentStackTrace(int a, int b, int c) { return null; }
+    public String getCurrentStackTrace(int level, int count, int maxDepth) {
+        return isRoot() ? state.currentStackTrace() : stackTrace;
+    }
     public LuaCallFrame getParent(int depth) { return null; }
     public Coroutine getParent() { return null; }
-    public String getStatus() { return null; }
+    public String getStatus() {
+        if (state == null || state.isClosed()) {
+            return "dead";
+        }
+        return isRoot() ? "running" : "suspended";
+    }
     public LuaCallFrame pushNewCallFrame(LuaClosure closure, JavaFunction javaFunction,
             int localBase, int top, int varargs, boolean canYield, boolean setLocalVars) {
         return null;
