@@ -146,4 +146,19 @@ public class LibTest {
         assertEquals(oracle.length, mine.length);
         for (int i = 0; i < oracle.length; i++) assertEquals(oracle[i], mine[i], "element " + i);
     }
+
+    @Test
+    void tableIterIteratesJavaIterable() throws Exception {
+        KahluaTableImpl env = freshEnv();
+        LuaState s = env.state;
+        s.setGlobal("items", java.util.List.of("alpha", "beta", "gamma"));
+        Object[] r = s.doString("iter.lua", """
+                local out = {}
+                for i, v in table.iter(items) do
+                    out[i] = i .. ':' .. v
+                end
+                return table.concat(out, ',')
+                """.getBytes());
+        assertEquals("1:alpha,2:beta,3:gamma", r[0]);
+    }
 }

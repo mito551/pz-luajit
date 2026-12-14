@@ -32,6 +32,8 @@ public class LuaCallFrame {
         this.localBase = argBase;
         this.nArguments = nArguments;
         this.platform = platform;
+        this.coroutine = state != null && state.currentKahluaThread != null
+                ? state.currentKahluaThread.currentCoroutine : null;
     }
 
     private String[] localNames;
@@ -129,7 +131,7 @@ public class LuaCallFrame {
     }
     public int getTop() { return nArguments; }
     public void init() { }
-    public boolean isLua() { return false; }
+    public boolean isLua() { return closure != null; }
     public int pushNil() { return push(null); }
     public void set(int index, Object value) { }
     public void setTop(int top) { }
@@ -142,6 +144,7 @@ public class LuaCallFrame {
     }
 
     public String getFilename() {
-        return closure == null ? null : closure.prototype.filename;
+        return closure == null || closure.prototype == null || closure.prototype.origin == null
+                ? null : closure.prototype.origin.filename();
     }
 }

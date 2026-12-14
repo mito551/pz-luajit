@@ -40,6 +40,8 @@ public final class LuaState implements AutoCloseable {
 
     private MemorySegment L;
     private boolean closed;
+    /** Chunk name (without '@') to the ChunkOrigin it was loaded with (42.23 mod attribution). */
+    private final ConcurrentHashMap<String, se.krka.kahlua.vm.ChunkOrigin> origins = new ConcurrentHashMap<>();
     private final Set<String> loggedThreads = ConcurrentHashMap.newKeySet();
     Throwable lastJavaThrowable;
 
@@ -329,6 +331,11 @@ public final class LuaState implements AutoCloseable {
         return traces.frameCount();
     }
 
+    public LuaCallFrame[] callFrames() {
+        checkOpen();
+        return traces.allFrames();
+    }
+
     public LuaCallFrame callFrameAt(int kahluaDepth) {
         checkOpen();
         return traces.frameAt(kahluaDepth);
@@ -369,6 +376,52 @@ public final class LuaState implements AutoCloseable {
             throw new LuaException(traces.captureError(errObj, lastJavaThrowable).message());
         }
         return LuaJit.getTop(L) - (f.base + 1);
+    }
+
+    /** Origin registered for a chunk name, or null. */
+    public se.krka.kahlua.vm.ChunkOrigin originOf(String chunkName) {
+        return chunkName == null ? null : origins.get(chunkName);
+    }
+
+    /**
+     * Registers origin under the chunk name and returns the name to load with. Short names
+     * collide across mods, so a different origin on a taken name falls back to its full path
+     * or a disambiguated key; omitted chunk names (e.g. Lua {@code loadstring(src)}) still
+     * carry the caller's origin.
+     */
+    private String registerOrigin(String chunkName, se.krka.kahlua.vm.ChunkOrigin origin) {
+        if (origin == null || origin.equals(se.krka.kahlua.vm.ChunkOrigin.NONE)) {
+            return chunkName;
+        }
+        String key = chunkName;
+        if (key == null) {
+            key = origin.filename() != null ? origin.filename()
+                    : (origin.file() != null ? origin.file() : "stdin");
+        }
+        se.krka.kahlua.vm.ChunkOrigin prev = origins.putIfAbsent(key, origin);
+        if (prev == null || prev.equals(origin)) {
+            return key;
+        }
+        String alt = origin.filename();
+        if (alt != null && !alt.equals(key)) {
+            se.krka.kahlua.vm.ChunkOrigin prevAlt = origins.putIfAbsent(alt, origin);
+            if (prevAlt == null || prevAlt.equals(origin)) {
+                return alt;
+            }
+        }
+        String prefix = origin.modId() != null ? origin.modId() + ":" : "";
+        for (int n = 1; ; n++) {
+            String unique = prefix + key + "#" + n;
+            se.krka.kahlua.vm.ChunkOrigin existing = origins.putIfAbsent(unique, origin);
+            if (existing == null || existing.equals(origin)) {
+                return unique;
+            }
+        }
+    }
+
+    public LuaClosure loadAndWrap(byte[] src, String chunkName, KahluaTable env,
+            se.krka.kahlua.vm.ChunkOrigin origin) {
+        return loadAndWrap(src, registerOrigin(chunkName, origin), env);
     }
 
     /** Loads a chunk with lua_setfenv onto env and returns the proxy closure. */

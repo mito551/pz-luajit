@@ -78,7 +78,7 @@ wait
 # Kahlua type — attribute the member to the Kahlua superclass
 resolve_subclass() {
   local owner="$1"
-  javap -p -cp "$GAME_CLASSES" "$owner" 2>/dev/null | head -2 \
+  javap -p -cp "$GAME_CLASSES" "$owner" 2>/dev/null </dev/null | head -2 \
     | grep -oE 'extends [a-zA-Z0-9_.$]+|implements [a-zA-Z0-9_.$, ]+' \
     | grep -oE '(se\.krka\.kahlua|org\.luaj)[a-zA-Z0-9_.$]*'
 }
@@ -101,6 +101,12 @@ echo "game group: $game_kahlua_rows rows over $game_kahlua_owners Kahlua owners 
   echo "|---|---|---|---|---|---|"
   while IFS='|' read -r group kind owner name desc; do
     is_shadow "$owner" || continue
+    # A member the stock game jar itself lacks (e.g. ZombieBuddy built against an older
+    # build) would fail on stock Kahlua too; nothing for the shadow to provide.
+    if [ "$kind" = Fieldref ] && ! javap -p -cp "$GAME_CLASSES" "$owner" 2>/dev/null </dev/null \
+        | grep -qE " ${name};"; then
+      continue
+    fi
     if echo "$name" | grep -qE "^($INERT_NAMES)$"; then status=inert; else status=real; fi
     echo "| $kind | $owner | $name | $desc | $group | $status |"
   done < "$WORK/all.raw"

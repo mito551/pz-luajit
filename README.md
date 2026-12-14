@@ -5,7 +5,7 @@ Kahlua, with no edit to any game file: a small `-javaagent` jar swaps the nine
 Kahlua VM-core classes at load time and drives one native LuaJIT `lua_State`
 per Kahlua environment through Panama FFM.
 
-Verified on Build 42.21, single-player and dedicated server, Windows client
+Ported to Build 42.23 (Kahlua now carries a `ChunkOrigin` per chunk; see `docs/consumed-kahlua-api.md`). Last full in-game verification: Build 42.21, single-player and dedicated server, Windows client
 under Proton and Linux dedicated server.
 
 ## Install (client)

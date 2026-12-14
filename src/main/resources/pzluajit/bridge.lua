@@ -245,6 +245,7 @@ local function buildTable()
 	t.wipe = slot.scratch.table.wipe
 	t.isempty = slot.scratch.table.isempty
 	t.newarray = slot.scratch.table.newarray
+	t.iter = slot.scratch.table.iter
 	t.ipairs = nat.ipairs
 	t.pairs = nat.pairs
 	t.foreach = nil

@@ -235,8 +235,8 @@ class TableTest {
     void closurePrototypeFilled() throws Exception {
         Object[] r = run("media/lua/x.lua", "\n\nlocal function foo() end\nreturn foo");
         LuaClosure c = (LuaClosure) r[0];
-        assertEquals("media/lua/x.lua", c.prototype.filename);
-        assertEquals("x.lua", c.prototype.file);
+        assertEquals("media/lua/x.lua", c.prototype.origin.filename());
+        assertEquals("x.lua", c.prototype.origin.file());
         assertEquals(3, c.prototype.lines[0]);
     }
 

@@ -40,11 +40,14 @@ public final class LuaClosure {
 
     public java.lang.StackTraceElement toStackTraceElement(int level) {
         String name = prototype.name != null ? prototype.name : "main chunk";
-        return new java.lang.StackTraceElement(prototype.filename, name, prototype.file, lineAt(level));
+        ChunkOrigin o = prototype.origin != null ? prototype.origin : ChunkOrigin.NONE;
+        String declaring = o.filename() != null ? o.filename() : (o.file() != null ? o.file() : "");
+        return new java.lang.StackTraceElement(declaring, name, o.file(), lineAt(level));
     }
 
     public String toString2(int level) {
         int line = lineAt(level);
-        return "function: " + (prototype.name != null ? prototype.name : "?") + " -- file: " + prototype.file + " line # " + line;
+        ChunkOrigin o = prototype.origin != null ? prototype.origin : ChunkOrigin.NONE;
+        return "function: " + (prototype.name != null ? prototype.name : "?") + " -- file: " + o.file() + " line # " + line;
     }
 }

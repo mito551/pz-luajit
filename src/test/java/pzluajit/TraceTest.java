@@ -56,6 +56,91 @@ class TraceTest {
     }
 
     @Test
+    void chunkOriginModIdVisibleOnCallframeStack() throws Exception {
+        // 42.23 LuaManager.getCallingModId walks getCallframeStack() for Prototype.origin.modId
+        String[] seen = new String[1];
+        JavaFunction probe = (frame, nargs) -> {
+            Coroutine co = thread.getCurrentCoroutine();
+            LuaCallFrame[] stack = co.getCallframeStack();
+            for (int i = co.getCallframeTop() - 1; i >= 0; i--) {
+                LuaCallFrame f = stack[i];
+                if (f != null && f.isLua() && f.closure.prototype.origin.modId() != null) {
+                    seen[0] = f.closure.prototype.origin.modId();
+                    break;
+                }
+            }
+            return 0;
+        };
+        state.setGlobal("probe", probe);
+        se.krka.kahlua.vm.ChunkOrigin origin =
+                new se.krka.kahlua.vm.ChunkOrigin("m.lua", "mods/m/m.lua", "mymod");
+        se.krka.kahlua.vm.LuaClosure chunk = se.krka.kahlua.luaj.compiler.LuaCompiler.loadstring(
+                "local function f() probe() end\nf()\n", "m.lua", env, origin);
+        Object[] r = caller.pcall(thread, chunk, new Object[0]);
+        assertEquals(Boolean.TRUE, r[0], "r=" + java.util.Arrays.toString(r));
+        assertEquals("mymod", seen[0]);
+    }
+
+    @Test
+    void loadstringWithoutChunkNameInheritsCallerModId() throws Exception {
+        String[] seen = new String[1];
+        JavaFunction probe = (frame, nargs) -> {
+            Coroutine co = thread.getCurrentCoroutine();
+            LuaCallFrame[] stack = co.getCallframeStack();
+            for (int i = co.getCallframeTop() - 1; i >= 0; i--) {
+                LuaCallFrame f = stack[i];
+                if (f != null && f.isLua() && f.closure.prototype.origin.modId() != null) {
+                    seen[0] = f.closure.prototype.origin.modId();
+                    break;
+                }
+            }
+            return 0;
+        };
+        state.setGlobal("probe", probe);
+        se.krka.kahlua.vm.ChunkOrigin origin =
+                new se.krka.kahlua.vm.ChunkOrigin("m.lua", "mods/m/m.lua", "dynmod");
+        // non-tail call so builder's frame stays on the stack (D12 tail-call elimination)
+        // when loadstring(src) with no 2nd arg captures ChunkOrigin.ofCaller(frame);
+        // then run the returned closure outside m.lua.
+        se.krka.kahlua.vm.LuaClosure builder = se.krka.kahlua.luaj.compiler.LuaCompiler.loadstring(
+                "local fn = loadstring('local function inner() local r = probe() return r end; local r = inner() return r')\nreturn fn",
+                "m.lua", env, origin);
+        Object[] built = caller.pcall(thread, builder, new Object[0]);
+        assertEquals(Boolean.TRUE, built[0], "built=" + java.util.Arrays.toString(built));
+        Object[] ran = caller.pcall(thread, built[1], new Object[0]);
+        assertEquals(Boolean.TRUE, ran[0], "ran=" + java.util.Arrays.toString(ran));
+        assertEquals("dynmod", seen[0]);
+    }
+
+    @Test
+    void sameShortChunkNameAcrossModsKeepsDistinctOrigins() throws Exception {
+        java.util.List<String> seen = new java.util.ArrayList<>();
+        JavaFunction probe = (frame, nargs) -> {
+            Coroutine co = thread.getCurrentCoroutine();
+            LuaCallFrame[] stack = co.getCallframeStack();
+            for (int i = co.getCallframeTop() - 1; i >= 0; i--) {
+                LuaCallFrame f = stack[i];
+                if (f != null && f.isLua() && f.closure.prototype.origin.modId() != null) {
+                    seen.add(f.closure.prototype.origin.modId());
+                    break;
+                }
+            }
+            return 0;
+        };
+        state.setGlobal("probe", probe);
+        se.krka.kahlua.vm.ChunkOrigin a = new se.krka.kahlua.vm.ChunkOrigin("init.lua", "mods/a/init.lua", "modA");
+        se.krka.kahlua.vm.ChunkOrigin b = new se.krka.kahlua.vm.ChunkOrigin("init.lua", "mods/b/init.lua", "modB");
+        se.krka.kahlua.vm.ChunkOrigin c = new se.krka.kahlua.vm.ChunkOrigin("init.lua", null, "modC");
+        LuaClosure ca = se.krka.kahlua.luaj.compiler.LuaCompiler.loadstring("probe()", "init.lua", env, a);
+        LuaClosure cb = se.krka.kahlua.luaj.compiler.LuaCompiler.loadstring("probe()", "init.lua", env, b);
+        LuaClosure cc = se.krka.kahlua.luaj.compiler.LuaCompiler.loadstring("probe()", "init.lua", env, c);
+        assertEquals(Boolean.TRUE, caller.pcall(thread, ca, new Object[0])[0]);
+        assertEquals(Boolean.TRUE, caller.pcall(thread, cb, new Object[0])[0]);
+        assertEquals(Boolean.TRUE, caller.pcall(thread, cc, new Object[0])[0]);
+        assertEquals(java.util.List.of("modA", "modB", "modC"), seen);
+    }
+
+    @Test
     void frameReportsFileAndLine() throws Exception {
         // f defined on line 4, probe() called on line 7
         String src = "\n\n\nlocal function f()\n\n\n  local r = probe()\n  return r\nend\n\nf()\n";
@@ -64,7 +149,7 @@ class TraceTest {
             LuaCallFrame f = co.getCallFrame(co.getCallframeTop() - 1);
             LuaClosure c = f.closure;
             assertNotNull(c, "innermost frame has a Lua closure");
-            assertEquals("media/lua/a.lua", c.prototype.filename);
+            assertEquals("media/lua/a.lua", c.prototype.origin.filename());
             assertEquals(7, c.toStackTraceElement(f.pc).getLineNumber());
             return frame.push((double) f.pc);
         };

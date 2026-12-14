@@ -1,6 +1,7 @@
 package pzluajit.vm;
 
 import pzluajit.ffi.LuaJit;
+import se.krka.kahlua.vm.ChunkOrigin;
 import se.krka.kahlua.vm.KahluaTable;
 import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
@@ -77,6 +78,20 @@ final class LuaTraces {
         return snapshotFrame(snap, idx);
     }
 
+    /** All live Lua frames, outermost first (index 0), as Coroutine.getCallframeStack expects. */
+    LuaCallFrame[] allFrames() {
+        KahluaTable snap = snapshot(0, false);
+        if (snap == null) {
+            return new LuaCallFrame[0];
+        }
+        int top = snap.rawget("top") instanceof Double d ? d.intValue() : 0;
+        LuaCallFrame[] out = new LuaCallFrame[top];
+        for (int depth = 0; depth < top; depth++) {
+            out[depth] = snapshotFrame(snap, top - depth);
+        }
+        return out;
+    }
+
     /** Populates a stock-shape Prototype via bridge.lua's protofn (debug.getinfo "Su"). Caller holds lock. */
     Prototype prototypeFor(MemorySegment l, int closureRef) {
         int base = LuaJit.getTop(l);
@@ -92,12 +107,16 @@ final class LuaTraces {
             String filename = stripAt(srcStr != null ? srcStr : "");
             int linedefined = (int) LuaJit.toNumber(l, -2);
             int numParams = (int) LuaJit.toNumber(l, -1);
-            String file = filename;
-            int slash = filename.lastIndexOf('/');
-            if (slash >= 0) {
-                file = filename.substring(slash + 1);
+            ChunkOrigin origin = state.originOf(filename);
+            if (origin == null) {
+                String file = filename;
+                int slash = filename.lastIndexOf('/');
+                if (slash >= 0) {
+                    file = filename.substring(slash + 1);
+                }
+                origin = new ChunkOrigin(file, filename, null);
             }
-            return new Prototype(filename, file, filename, new int[]{linedefined}, numParams);
+            return new Prototype(filename, origin, new int[]{linedefined}, numParams);
         } finally {
             LuaJit.setTop(l, base);
         }
@@ -167,15 +186,18 @@ final class LuaTraces {
         return new LuaCallFrame(state, closure, pc, names, values);
     }
 
-    private static LuaClosure snapshotClosure(KahluaTable t) {
+    private LuaClosure snapshotClosure(KahluaTable t) {
         Prototype p = new Prototype();
         Object src = t.rawget("src");
         String filename = src instanceof String s ? stripAt(s) : null;
-        p.filename = filename;
-        // stack-trace prototypes keep the full path: toStackTraceElement uses file as fileName
-        p.file = filename;
+        ChunkOrigin origin = state.originOf(filename);
+        if (origin == null) {
+            // stack-trace prototypes keep the full path: toStackTraceElement uses file as fileName
+            origin = new ChunkOrigin(filename, filename, null);
+        }
+        p.origin = origin;
         Object name = t.rawget("name");
-        p.name = name instanceof String s && !s.isEmpty() ? s : p.filename;
+        p.name = name instanceof String s && !s.isEmpty() ? s : filename;
         p.lines = intArrayOf(t.rawget("lines"));
         p.numParams = 0;
         p.locvars = new String[0];

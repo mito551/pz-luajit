@@ -76,7 +76,7 @@ public class Coroutine {
     public int getTop() { return getCallframeTop(); }
 
     // Stock-consumed VM-internal members; minimal stubs until Task 9.
-    public LuaCallFrame[] getCallframeStack() { return new LuaCallFrame[0]; }
+    public LuaCallFrame[] getCallframeStack() { return isRoot() ? state.callFrames() : new LuaCallFrame[0]; }
     public String getCurrentStackTrace(int a, int b, int c) { return null; }
     public LuaCallFrame getParent(int depth) { return null; }
     public Coroutine getParent() { return null; }
