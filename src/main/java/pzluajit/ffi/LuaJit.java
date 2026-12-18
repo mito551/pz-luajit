@@ -75,6 +75,8 @@ public final class LuaJit {
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
     private static final MethodHandle LUA_PUSHVALUE = down("lua_pushvalue",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle LUA_PUSHTHREAD = down("lua_pushthread",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle LUA_PUSHCCLOSURE = down("lua_pushcclosure",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
 
@@ -109,6 +111,18 @@ public final class LuaJit {
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
     private static final MethodHandle LUA_NEXT = down("lua_next",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+
+    private static final int SCRATCH_CAP = 4096;
+
+    /** Per-thread reusable native scratch memory (GC-managed via Arena.ofAuto) to avoid per-call Arena/malloc. */
+    private static final class Scratch {
+        final Arena arena = Arena.ofAuto();
+        final MemorySegment sizePtr = arena.allocate(ValueLayout.JAVA_LONG);
+        final MemorySegment buf = arena.allocate(SCRATCH_CAP, 1);
+        final byte[] strBuf = new byte[SCRATCH_CAP];
+    }
+
+    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
     private LuaJit() {
     }
@@ -180,6 +194,15 @@ public final class LuaJit {
         }
     }
 
+    /** Pushes the thread represented by {@code l} onto its stack; returns true if {@code l} is the main thread. */
+    public static boolean pushThread(MemorySegment l) {
+        try {
+            return (int) LUA_PUSHTHREAD.invokeExact(l) != 0;
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
     public static void replace(MemorySegment l, int idx) {
         try {
             LUA_REPLACE.invokeExact(l, idx);
@@ -224,14 +247,17 @@ public final class LuaJit {
 
     /** Reads the value at idx as raw Lua string bytes; null if not a string or number. Converts numbers in place. */
     public static byte[] toLStringBytes(MemorySegment l, int idx) {
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment sizePtr = arena.allocate(ValueLayout.JAVA_LONG);
+        try {
+            MemorySegment sizePtr = SCRATCH.get().sizePtr;
             MemorySegment p = (MemorySegment) LUA_TOLSTRING.invokeExact(l, idx, sizePtr);
             if (p.address() == 0) {
                 return null;
             }
             long size = sizePtr.get(ValueLayout.JAVA_LONG, 0);
-            return p.reinterpret(size, arena, null).toArray(ValueLayout.JAVA_BYTE);
+            if (size == 0) {
+                return new byte[0];
+            }
+            return p.reinterpret(size).toArray(ValueLayout.JAVA_BYTE);
         } catch (Throwable t) {
             throw wrap(t);
         }
@@ -239,8 +265,26 @@ public final class LuaJit {
 
     /** Reads the value at idx as UTF-8 String; null if not a string or number. */
     public static String toUtf8String(MemorySegment l, int idx) {
-        byte[] bytes = toLStringBytes(l, idx);
-        return bytes != null ? new String(bytes, StandardCharsets.UTF_8) : null;
+        try {
+            Scratch sc = SCRATCH.get();
+            MemorySegment p = (MemorySegment) LUA_TOLSTRING.invokeExact(l, idx, sc.sizePtr);
+            if (p.address() == 0) {
+                return null;
+            }
+            long size = sc.sizePtr.get(ValueLayout.JAVA_LONG, 0);
+            if (size == 0) {
+                return "";
+            }
+            MemorySegment view = p.reinterpret(size);
+            if (size <= SCRATCH_CAP) {
+                int len = (int) size;
+                MemorySegment.copy(view, ValueLayout.JAVA_BYTE, 0, sc.strBuf, 0, len);
+                return new String(sc.strBuf, 0, len, StandardCharsets.UTF_8);
+            }
+            return new String(view.toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
     }
 
     /** Reads the owning lua_State pointer stored in upvalue 1 of a bridge C closure. */
@@ -275,17 +319,44 @@ public final class LuaJit {
     }
 
     public static void pushBytes(MemorySegment l, byte[] bytes) {
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment seg = bytes.length == 0
-                    ? arena.allocate(1, 1)
-                    : arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes);
-            LUA_PUSHLSTRING.invokeExact(l, seg, (long) bytes.length);
+        try {
+            int len = bytes.length;
+            if (len <= SCRATCH_CAP) {
+                MemorySegment seg = SCRATCH.get().buf;
+                if (len > 0) {
+                    MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, len);
+                }
+                LUA_PUSHLSTRING.invokeExact(l, seg, (long) len);
+                return;
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment seg = arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes);
+                LUA_PUSHLSTRING.invokeExact(l, seg, (long) len);
+            }
         } catch (Throwable t) {
             throw wrap(t);
         }
     }
 
     public static void pushString(MemorySegment l, String s) {
+        int len = s.length();
+        if (len <= SCRATCH_CAP) {
+            MemorySegment seg = SCRATCH.get().buf;
+            for (int i = 0; i < len; i++) {
+                char c = s.charAt(i);
+                if (c >= 0x80) {
+                    pushBytes(l, s.getBytes(StandardCharsets.UTF_8));
+                    return;
+                }
+                seg.set(ValueLayout.JAVA_BYTE, i, (byte) c);
+            }
+            try {
+                LUA_PUSHLSTRING.invokeExact(l, seg, (long) len);
+                return;
+            } catch (Throwable t) {
+                throw wrap(t);
+            }
+        }
         pushBytes(l, s.getBytes(StandardCharsets.UTF_8));
     }
 
@@ -297,11 +368,13 @@ public final class LuaJit {
         }
     }
 
-    /** Allocates a 4-byte userdata on the Lua stack storing {@code id}. */
-    public static MemorySegment newUserdataInt(MemorySegment l, int id) {
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment ud = (MemorySegment) LUA_NEWUSERDATA.invokeExact(l, 4L);
-            ud.reinterpret(4, arena, null).set(ValueLayout.JAVA_INT, 0, id);
+    /** Allocates an 8-byte userdata on the Lua stack storing {@code (id, gen)}. */
+    public static MemorySegment newUserdataHandle(MemorySegment l, int id, int gen) {
+        try {
+            MemorySegment ud = (MemorySegment) LUA_NEWUSERDATA.invokeExact(l, 8L);
+            MemorySegment view = ud.reinterpret(8);
+            view.set(ValueLayout.JAVA_INT, 0, id);
+            view.set(ValueLayout.JAVA_INT, 4, gen);
             return ud;
         } catch (Throwable t) {
             throw wrap(t);
@@ -310,15 +383,19 @@ public final class LuaJit {
 
     /** Reads the 4-byte handle id from a non-null userdata segment. */
     public static int readUserdataInt(MemorySegment ud) {
-        try (Arena arena = Arena.ofConfined()) {
-            return ud.reinterpret(4, arena, null).get(ValueLayout.JAVA_INT, 0);
-        }
+        return ud.reinterpret(4).get(ValueLayout.JAVA_INT, 0);
     }
 
     /** Reads the 4-byte handle id from userdata at stack slot {@code idx}, or -1 if null. */
     public static int readUserdataIntAt(MemorySegment l, int idx) {
         MemorySegment ud = toUserdata(l, idx);
-        return ud.address() == 0 ? -1 : readUserdataInt(ud);
+        return ud.address() == 0 ? -1 : ud.reinterpret(4).get(ValueLayout.JAVA_INT, 0);
+    }
+
+    /** Reads the 4-byte handle generation from userdata at stack slot {@code idx}, or -1 if null. */
+    public static int readUserdataGenAt(MemorySegment l, int idx) {
+        MemorySegment ud = toUserdata(l, idx);
+        return ud.address() == 0 ? -1 : ud.reinterpret(8).get(ValueLayout.JAVA_INT, 4);
     }
 
     // ---- Tables, metatables, registry & chunks ----
@@ -364,9 +441,29 @@ public final class LuaJit {
     }
 
     public static void setField(MemorySegment l, int tableIdx, String name) {
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment cname = cstr(arena, name.getBytes(StandardCharsets.UTF_8));
-            LUA_SETFIELD.invokeExact(l, tableIdx, cname);
+        try {
+            int len = name.length();
+            if (len < SCRATCH_CAP) {
+                MemorySegment seg = SCRATCH.get().buf;
+                boolean ascii = true;
+                for (int i = 0; i < len; i++) {
+                    char c = name.charAt(i);
+                    if (c >= 0x80) {
+                        ascii = false;
+                        break;
+                    }
+                    seg.set(ValueLayout.JAVA_BYTE, i, (byte) c);
+                }
+                if (ascii) {
+                    seg.set(ValueLayout.JAVA_BYTE, len, (byte) 0);
+                    LUA_SETFIELD.invokeExact(l, tableIdx, seg);
+                    return;
+                }
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment cname = cstr(arena, name.getBytes(StandardCharsets.UTF_8));
+                LUA_SETFIELD.invokeExact(l, tableIdx, cname);
+            }
         } catch (Throwable t) {
             throw wrap(t);
         }

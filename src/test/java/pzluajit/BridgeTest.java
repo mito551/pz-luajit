@@ -189,4 +189,48 @@ class BridgeTest {
         assertTrue(ex.getMessage().contains("kapow"), ex.getMessage());
         assertTrue(ex.luaTrace != null && ex.luaTrace.contains("at f:1"), "trace=" + ex.luaTrace);
     }
+
+    @Test
+    void staleFinalizerDoesNotReleaseReusedHandle() throws Exception {
+        // Exercise LuaJIT incremental GC clearing weak userdataByHandle before __gc runs:
+        // re-pushing the same Java object allocates a second userdata while the first is on mmudata.
+        // The first userdata's stale __gc must never release the live handle or a subsequent JavaFunction.
+        Object[] pinned = new Object[32];
+        for (int i = 0; i < pinned.length; i++) {
+            pinned[i] = new Object();
+        }
+        JavaFunction[] fns = new JavaFunction[64];
+        for (int i = 0; i < fns.length; i++) {
+            final double idx = i;
+            fns[i] = (frame, n) -> {
+                frame.push(idx);
+                return 1;
+            };
+        }
+        s.doString("setup.lua", "fns = {}; live = {}".getBytes());
+        for (int round = 0; round < 40; round++) {
+            for (int i = 0; i < pinned.length; i++) {
+                s.setGlobal("tmp", pinned[i]);
+            }
+            s.setGlobal("tmp", null);
+            // Incremental GC steps: separateudata + clearweak happens before all __gc finalizers drain.
+            s.doString("step.lua", "for i = 1, 20 do local t = {i, i+1} end; collectgarbage('step', 1)".getBytes());
+            for (int i = 0; i < pinned.length; i++) {
+                s.setGlobal("tmp", pinned[i]);
+                s.doString("pin.lua", ("live[" + (i + 1) + "] = tmp").getBytes());
+            }
+            if (round < fns.length) {
+                s.setGlobal("fn", fns[round]);
+                s.doString("fn.lua", ("fns[" + (round + 1) + "] = fn").getBytes());
+            }
+            s.doString("drop.lua", "for i = 1, #live do live[i] = nil end; collectgarbage('step', 1)".getBytes());
+        }
+        s.doString("fin.lua", "collectgarbage('collect'); collectgarbage('collect')".getBytes());
+        s.drainReleases();
+
+        for (int i = 0; i < 40; i++) {
+            Object[] r = s.doString("call.lua", ("return fns[" + (i + 1) + "]()").getBytes());
+            assertArrayEquals(new Object[]{(double) i}, r, "JavaFunction " + i + " corrupted");
+        }
+    }
 }

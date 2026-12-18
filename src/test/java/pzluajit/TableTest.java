@@ -221,6 +221,39 @@ class TableTest {
     }
 
     @Test
+    void collectedProxyDoesNotAliasLiveLuaTable() throws Exception {
+        // Keep a Lua table alive in Lua globals while dropping its Java proxy so Cleaner drains it.
+        run("live = { tag = 'original' }");
+        int proxyCount = 0;
+        {
+            KahluaTableImpl transientProxy = (KahluaTableImpl) run("return live")[0];
+            assertEquals("original", transientProxy.rawget("tag"));
+            proxyCount = s.liveProxyCount();
+        }
+        long deadline = System.currentTimeMillis() + 10000;
+        int drained = 0;
+        while (System.currentTimeMillis() < deadline && drained == 0) {
+            System.gc();
+            Thread.sleep(20);
+            drained += s.drainReleases();
+        }
+        assertTrue(drained > 0, "expected transient proxy to drain (liveProxyCount=" + proxyCount + ")");
+
+        // Allocate a different Lua value (closure + table) that reuses any recycled proxy id.
+        Object otherClosure = run("return function() return 99 end")[0];
+        KahluaTableImpl otherTable = (KahluaTableImpl) run("other = { tag = 'other' }; return other")[0];
+        assertEquals("other", otherTable.rawget("tag"));
+
+        // Re-wrapping the still-live Lua table must return a table proxy for 'live', never an alias.
+        Object liveAgain = run("return live")[0];
+        assertTrue(liveAgain instanceof KahluaTableImpl,
+                "expected KahluaTableImpl for live table, got " + liveAgain.getClass().getName()
+                        + " (otherClosure=" + otherClosure + ")");
+        assertNotSame(otherTable, liveAgain);
+        assertEquals("original", ((KahluaTableImpl) liveAgain).rawget("tag"));
+    }
+
+    @Test
     void delegateViewIsLive() throws Exception {
         KahluaTableImpl t = s.newTable();
         t.delegate.put("k", 1.0);
@@ -364,5 +397,54 @@ class TableTest {
         assertEquals(".", r[2]);
         assertEquals("TchernoLib", r[3]);
         assertEquals("\\keep\n", r[4]);
+    }
+
+    @Test
+    void pairsStatefulAndForLoopCoexistUnderJit() throws Exception {
+        // D18: heating up for-in pairs(t) must not compile a caller-blind trace for
+        // pairs() or tail-calling wrappers that breaks 1-result stateful pairs(t) callers.
+        se.krka.kahlua.j2se.J2SEPlatform p = new se.krka.kahlua.j2se.J2SEPlatform();
+        KahluaTableImpl env = (KahluaTableImpl) p.newEnvironment();
+        LuaState gs = env.state;
+        String src = """
+                local function tailPairs(t)
+                    return pairs(t)
+                end
+                local function vargPairs(...)
+                    return pairs(...)
+                end
+                local t = { a = 1, b = 2, c = 3 }
+                local forSum = 0
+                for i = 1, 200 do
+                    for _, v in pairs(t) do forSum = forSum + v end
+                    for _, v in tailPairs(t) do forSum = forSum + v end
+                    for _, v in vargPairs(t) do forSum = forSum + v end
+                end
+                local iterSum = 0
+                for i = 1, 200 do
+                    local it1 = pairs(t)
+                    while true do
+                        local k, v = it1()
+                        if k == nil then break end
+                        iterSum = iterSum + v
+                    end
+                    local it2 = tailPairs(t)
+                    while true do
+                        local k, v = it2()
+                        if k == nil then break end
+                        iterSum = iterSum + v
+                    end
+                    local it3 = vargPairs(t)
+                    while true do
+                        local k, v = it3()
+                        if k == nil then break end
+                        iterSum = iterSum + v
+                    end
+                end
+                return forSum, iterSum
+                """;
+        Object[] r = gs.doString("d18_jit.lua", src.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(3600.0, r[0]);
+        assertEquals(3600.0, r[1]);
     }
 }

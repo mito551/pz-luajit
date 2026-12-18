@@ -107,8 +107,8 @@ remove the `-javaagent` line from `ProjectZomboid64.json`.
 
 ## Known differences from Kahlua
 
-Most VM-level differences (D1–D6, D11, D13–D17) are caught or approximated by the
-LuaJIT patch series (`native/patches/0001–0007`) and `bridge.lua` shims; see
+Most VM-level differences (D1–D6, D11, D13–D18) are caught or approximated by the
+LuaJIT patch series (`native/patches/0001–0008`) and `bridge.lua` shims; see
 `docs/lib-diff.md` for the exact table and test corpus. The remaining visible
 differences or approximation limits are:
 
@@ -139,8 +139,10 @@ Caught to match Kahlua: `%` with negative operands truncates (D2), `tonumber`
 rejects unbased `0x` hex strings (D11), `#` on foreign Java `KahluaTable`s calls
 `len()` via `__pzforeign` (D13), Java-style float suffixes (`0.0f`) and Lua 5.1
 unknown string escapes (`'\.'`, `"\T"`) are accepted on retry (D14/D15),
-metamethods inherit through a metatable's own metatable (D16), and writes to a
-`nil` key are silently dropped (D17).
+metamethods inherit through a metatable's own metatable (D16), writes to a
+`nil` key are silently dropped (D17), and 1-result `pairs(t)` returns a
+Kahlua-style stateful 0-arg snapshot iterator while `for ... in pairs(t)` stays
+on native `BC_ITERN` (D18).
 
 A table from another Lua state (for example one built before the game
 environment existed) can be passed into Lua and used as a metatable from Java:

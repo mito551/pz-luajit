@@ -20,12 +20,21 @@ public class LuaCallFrame {
     public int pc;
     public KahluaTable environment;
 
+    private static final Object UNSET = new Object();
+
     private final LuaState state;
     private final MemorySegment l; // the thread the upcall runs on; may be a coroutine or the finalizer thread
     private final int argBase;
     private final int resultBase; // first result slot (just above the Boolean.TRUE upcall marker)
     public final int nArguments; // public like stock
     private final Platform platform;
+
+    // Cache unmarshaled incoming arguments: MultiLuaJavaInvoker probes each overload via get(i)
+    // and then calls prepareCall() which reads get(i) again. Inline first 3 to avoid array allocs.
+    private Object arg0 = UNSET;
+    private Object arg1 = UNSET;
+    private Object arg2 = UNSET;
+    private Object[] extraArgs;
 
     public LuaCallFrame(LuaState state, MemorySegment l, int argBase, int nArguments, Platform platform) {
         this.state = state;
@@ -35,14 +44,13 @@ public class LuaCallFrame {
         this.localBase = argBase;
         this.nArguments = nArguments;
         this.platform = platform;
-        this.coroutine = state != null && state.currentKahluaThread != null
-                ? state.currentKahluaThread.currentCoroutine : null;
+        this.coroutine = state != null ? state.currentCoroutine() : null;
     }
 
     private String[] localNames;
     private Object[] localValues;
 
-    /** Snapshot frame for stack traces: no argument window, locals from debug.getlocal. */
+    /** Snapshot frame for Lua stack traces: no argument window, locals from debug.getlocal. */
     public LuaCallFrame(LuaState state, LuaClosure closure, int pc, String[] localNames, Object[] localValues) {
         this.state = state;
         this.l = null;
@@ -55,13 +63,59 @@ public class LuaCallFrame {
         this.pc = pc;
         this.localNames = localNames;
         this.localValues = localValues;
+        this.coroutine = state != null ? state.currentCoroutine() : null;
+    }
+
+    /** Snapshot frame for Java/C call frames (e.g. pcall, debugstacktrace, exposed Java methods). */
+    public LuaCallFrame(LuaState state, JavaFunction javaFunction) {
+        this.state = state;
+        this.l = null;
+        this.argBase = 0;
+        this.resultBase = 0;
+        this.localBase = 0;
+        this.nArguments = 0;
+        this.platform = null;
+        this.javaFunction = javaFunction;
+        this.coroutine = state != null ? state.currentCoroutine() : null;
     }
 
     public Object get(int index) {
         if (index < 0 || index >= nArguments) {
             return null;
         }
-        return Marshal.pop(l, state, argBase + index);
+        if (index == 0) {
+            Object v = arg0;
+            if (v == UNSET) {
+                arg0 = v = Marshal.pop(l, state, argBase);
+            }
+            return v;
+        }
+        if (index == 1) {
+            Object v = arg1;
+            if (v == UNSET) {
+                arg1 = v = Marshal.pop(l, state, argBase + 1);
+            }
+            return v;
+        }
+        if (index == 2) {
+            Object v = arg2;
+            if (v == UNSET) {
+                arg2 = v = Marshal.pop(l, state, argBase + 2);
+            }
+            return v;
+        }
+        int ei = index - 3;
+        Object[] cache = extraArgs;
+        if (cache == null) {
+            cache = new Object[nArguments - 3];
+            java.util.Arrays.fill(cache, UNSET);
+            extraArgs = cache;
+        }
+        Object v = cache[ei];
+        if (v == UNSET) {
+            cache[ei] = v = Marshal.pop(l, state, argBase + index);
+        }
+        return v;
     }
 
     public int push(Object a) {
@@ -160,7 +214,24 @@ public class LuaCallFrame {
     }
 
     public String toString2() {
-        return closure == null ? null : closure.toString2(pc);
+        if (closure != null) {
+            return closure.toString2(pc);
+        }
+        if (javaFunction != null) {
+            return "Callframe at: " + javaFunction;
+        }
+        return super.toString();
+    }
+
+    @Override
+    public String toString() {
+        if (closure != null) {
+            return "Callframe at: " + closure;
+        }
+        if (javaFunction != null) {
+            return "Callframe at: " + javaFunction;
+        }
+        return super.toString();
     }
 
     public String getFilename() {

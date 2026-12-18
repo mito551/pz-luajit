@@ -55,7 +55,7 @@ public class KahluaThread {
         this.platform = platform;
         this.environment = environment;
         this.state = ((se.krka.kahlua.j2se.KahluaTableImpl) environment).state;
-        this.currentCoroutine = new Coroutine(state);
+        this.currentCoroutine = state.rootCoroutine();
         // stock stdlib (BaseLib print/pcall/...) resolves the thread via frame.getThread()
         state.currentKahluaThread = this;
     }
@@ -69,8 +69,13 @@ public class KahluaThread {
     }
 
     public static boolean isLuaMainloop(StackTraceElement element) {
-        return KahluaThread.class.getName().equals(element.getClassName())
-                && "luaMainloop".equals(element.getMethodName());
+        if (element == null) {
+            return false;
+        }
+        String cls = element.getClassName();
+        String method = element.getMethodName();
+        return (KahluaThread.class.getName().equals(cls) && "luaMainloop".equals(method))
+                || ("pzluajit.vm.LuaBridge".equals(cls) && "upcallDispatch".equals(method));
     }
 
     public StringBuilder startErrorMessage() {
@@ -215,60 +220,69 @@ public class KahluaThread {
     }
 
     public void pcallvoid(Object function, Object[] arguments) {
-        pcallCounted(function, arguments);
+        Object err = state.pcallVoid(function, arguments);
+        if (err != null) countErrorMsg(err);
     }
 
     public void pcallvoid(Object function) {
-        pcallCounted(function, new Object[0]);
+        Object err = state.pcallVoid(function);
+        if (err != null) countErrorMsg(err);
     }
 
     public void pcallvoid(Object function, Object arg1) {
-        pcallCounted(function, new Object[] {arg1});
+        Object err = state.pcallVoid(function, arg1);
+        if (err != null) countErrorMsg(err);
     }
 
     public void pcallvoid(Object function, Object arg1, Object arg2) {
-        pcallCounted(function, new Object[] {arg1, arg2});
+        Object err = state.pcallVoid(function, arg1, arg2);
+        if (err != null) countErrorMsg(err);
     }
 
     public void pcallvoid(Object function, Object arg1, Object arg2, Object arg3) {
-        pcallCounted(function, new Object[] {arg1, arg2, arg3});
+        Object err = state.pcallVoid(function, arg1, arg2, arg3);
+        if (err != null) countErrorMsg(err);
     }
 
     public Boolean pcallBoolean(Object function, Object arg1) {
-        return pcallBooleanImpl(function, new Object[] {arg1});
+        return unwrapPcallBoolean(state.pcallBooleanRaw(function, arg1));
     }
 
     public Boolean pcallBoolean(Object function, Object arg1, Object arg2) {
-        return pcallBooleanImpl(function, new Object[] {arg1, arg2});
+        return unwrapPcallBoolean(state.pcallBooleanRaw(function, arg1, arg2));
     }
 
     public Boolean pcallBoolean(Object function, Object arg1, Object arg2, Object arg3) {
-        return pcallBooleanImpl(function, new Object[] {arg1, arg2, arg3});
+        return unwrapPcallBoolean(state.pcallBooleanRaw(function, arg1, arg2, arg3));
     }
 
     public Boolean pcallBoolean(Object function, Object[] arguments) {
-        return pcallBooleanImpl(function, arguments);
+        return unwrapPcallBoolean(state.pcallBooleanRaw(function, arguments));
     }
 
-    private Boolean pcallBooleanImpl(Object function, Object[] arguments) {
-        Object[] r = pcallCounted(function, arguments);
-        return r[0] != Boolean.FALSE && r.length > 1 && r[1] instanceof Boolean b ? b : null;
+    private Boolean unwrapPcallBoolean(Object r) {
+        if (r == LuaState.PCALL_ERROR_MARKER) {
+            pzluajit.vm.LuaFailure f = state.lastFailure();
+            countErrorMsg(f != null ? f.message() : null);
+            return null;
+        }
+        return r instanceof Boolean b ? b : null;
     }
 
     private Object[] pcallCounted(Object function, Object[] arguments) {
         Object[] r = state.pcall(function, arguments);
         if (r[0] == Boolean.FALSE) {
-            countError(r);
+            countErrorMsg(r.length > 1 ? r[1] : null);
         }
         return r;
     }
 
-    private void countError(Object[] r) {
+    private void countErrorMsg(Object errMsg) {
         recordErrorState();
         startErrorMessage();
         pzluajit.vm.LuaFailure f = state.lastFailure();
-        if (r.length > 1 && r[1] != null && (f == null || f.message() == null)) {
-            currentError.append(r[1]).append('\n');   // the pcall's own error value when no decoded failure carries it
+        if (errMsg != null && (f == null || f.message() == null)) {
+            currentError.append(errMsg).append('\n');   // the pcall's own error value when no decoded failure carries it
         }
         doStacktraceProper();
         flushErrorMessage();

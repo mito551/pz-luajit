@@ -1,17 +1,65 @@
-diff -ru e/src/lj_ircall.h f/src/lj_ircall.h
---- e/src/lj_ircall.h	2026-12-10 16:29:06.452998587 +0100
-+++ f/src/lj_ircall.h	2026-12-10 16:30:04.143585510 +0100
-@@ -152,6 +152,7 @@
+diff -ru p4/src/lib_base.c p5/src/lib_base.c
+--- p4/src/lib_base.c	2026-10-30 19:07:02.000000000 +0100
++++ p5/src/lib_base.c	2026-12-16 23:25:35.569626556 +0100
+@@ -202,6 +202,15 @@
+   return 1;
+ }
+ 
++/* pz-luajit D4: O(1) non-ASCII check backed by the GCstr->reserved 0x80 flag (JIT-recorded). */
++LJLIB_CF(pznonascii)		LJLIB_REC(.)
++{
++  cTValue *o = L->base;
++  int res = (o < L->top && tvisstr(o) && (strV(o)->reserved & 0x80)) != 0;
++  setboolV(L->top++, res);
++  return 1;
++}
++
+ LJLIB_CF(rawequal)		LJLIB_REC(.)
+ {
+   cTValue *o1 = lj_lib_checkany(L, 1);
+diff -ru p4/src/lj_ffrecord.c p5/src/lj_ffrecord.c
+--- p4/src/lj_ffrecord.c	2026-10-30 19:07:02.000000000 +0100
++++ p5/src/lj_ffrecord.c	2026-12-16 23:25:35.581626377 +0100
+@@ -291,6 +291,24 @@
+   }  /* else: Interpreter will throw. */
+ }
+ 
++static void LJ_FASTCALL recff_pznonascii(jit_State *J, RecordFFData *rd)
++{
++  TRef tr = J->base[0];
++  if (tr && tref_isstr(tr)) {
++    TRef r = lj_ir_call(J, IRCALL_lj_str_isnonascii, tr);
++    if (strV(&rd->argv[0])->reserved & 0x80) {
++      emitir(IRTGI(IR_NE), r, lj_ir_kint(J, 0));
++      J->base[0] = TREF_TRUE;
++    } else {
++      emitir(IRTGI(IR_EQ), r, lj_ir_kint(J, 0));
++      J->base[0] = TREF_FALSE;
++    }
++  } else {
++    J->base[0] = TREF_FALSE;
++  }
++  UNUSED(rd);
++}
++
+ static void LJ_FASTCALL recff_rawequal(jit_State *J, RecordFFData *rd)
+ {
+   TRef tra = J->base[0];
+diff -ru p4/src/lj_ircall.h p5/src/lj_ircall.h
+--- p4/src/lj_ircall.h	2026-10-30 19:07:02.000000000 +0100
++++ p5/src/lj_ircall.h	2026-12-16 23:25:35.557626735 +0100
+@@ -152,6 +152,8 @@
  /* Function definitions for CALL* instructions. */
  #define IRCALLDEF(_) \
    _(ANY,	lj_str_cmp,		2,  FN, INT, CCI_NOFPRCLOBBER) \
 +  _(ANY,	lj_str_lenu16,		1,  FN, INT, CCI_NOFPRCLOBBER) \
++  _(ANY,	lj_str_isnonascii,	1,  FN, INT, CCI_NOFPRCLOBBER) \
    _(ANY,	lj_str_find,		4,   N, PGC, 0) \
    _(ANY,	lj_str_new,		3,   S, STR, CCI_L|CCI_T) \
    _(ANY,	lj_strscan_num,		2,  FN, INT, 0) \
-diff -ru e/src/lj_lex.c f/src/lj_lex.c
---- e/src/lj_lex.c	2026-12-10 16:29:06.453238576 +0100
-+++ f/src/lj_lex.c	2026-12-10 16:30:04.143509901 +0100
+diff -ru p4/src/lj_lex.c p5/src/lj_lex.c
+--- p4/src/lj_lex.c	2026-10-30 19:07:02.000000000 +0100
++++ p5/src/lj_lex.c	2026-12-16 23:25:17.203621373 +0100
 @@ -359,8 +359,8 @@
        } while (lj_char_isident(ls->c));
        s = lj_parse_keepstr(ls, ls->sb.b, sbuflen(&ls->sb));
@@ -23,10 +71,10 @@ diff -ru e/src/lj_lex.c f/src/lj_lex.c
        return TK_name;
      }
      switch (ls->c) {
-diff -ru e/src/lj_record.c f/src/lj_record.c
---- e/src/lj_record.c	2026-12-10 16:29:06.456250032 +0100
-+++ f/src/lj_record.c	2026-12-10 16:30:04.143807069 +0100
-@@ -2450,8 +2450,8 @@
+diff -ru p4/src/lj_record.c p5/src/lj_record.c
+--- p4/src/lj_record.c	2026-12-16 23:25:10.827995541 +0100
++++ p5/src/lj_record.c	2026-12-16 23:25:17.203972483 +0100
+@@ -2455,8 +2455,8 @@
      break;
  
    case BC_LEN:
@@ -37,10 +85,11 @@ diff -ru e/src/lj_record.c f/src/lj_record.c
      else
        rc = rec_mm_len(J, rc, rcv);
      break;
-diff -ru e/src/lj_str.c f/src/lj_str.c
---- e/src/lj_str.c	2026-12-10 16:29:06.458074216 +0100
-+++ f/src/lj_str.c	2026-12-10 16:30:04.143377474 +0100
-@@ -271,6 +271,26 @@
+Only in p5/src: lj_record.c.orig
+diff -ru p4/src/lj_str.c p5/src/lj_str.c
+--- p4/src/lj_str.c	2026-10-30 19:07:02.000000000 +0100
++++ p5/src/lj_str.c	2026-12-16 23:25:35.546626899 +0100
+@@ -271,6 +271,31 @@
  #define STRID_RESEED_INTERVAL	0
  #endif
  
@@ -64,10 +113,15 @@ diff -ru e/src/lj_str.c f/src/lj_str.c
 +  return n;
 +}
 +
++int32_t LJ_FASTCALL lj_str_isnonascii(GCstr *s)
++{
++  return (s->reserved & 0x80) != 0;
++}
++
  /* Allocate a new string and add to string interning table. */
  static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
  			   StrHash hash, int hashalg)
-@@ -295,6 +315,11 @@
+@@ -295,6 +320,11 @@
    s->sid = (StrID)lj_prng_u64(&g->prng);
  #endif
    s->reserved = 0;
@@ -79,9 +133,9 @@ diff -ru e/src/lj_str.c f/src/lj_str.c
    s->hashalg = (uint8_t)hashalg;
    /* Clear last 4 bytes of allocated memory. Implies zero-termination, too. */
    *(uint32_t *)(strdatawr(s)+(len & ~(MSize)3)) = 0;
-diff -ru e/src/lj_strfmt.h f/src/lj_strfmt.h
---- e/src/lj_strfmt.h	2026-12-10 16:29:06.458257205 +0100
-+++ f/src/lj_strfmt.h	2026-12-10 16:30:04.144372910 +0100
+diff -ru p4/src/lj_strfmt.h p5/src/lj_strfmt.h
+--- p4/src/lj_strfmt.h	2026-10-30 19:07:02.000000000 +0100
++++ p5/src/lj_strfmt.h	2026-12-16 23:25:17.204610615 +0100
 @@ -40,6 +40,7 @@
  #define STRFMT_F_SPACE	0x0800
  #define STRFMT_F_ALT	0x1000
@@ -99,9 +153,9 @@ diff -ru e/src/lj_strfmt.h f/src/lj_strfmt.h
  
  /* Maximum buffer sizes for conversions. */
  #define STRFMT_MAXBUF_XINT	(1+22)  /* '0' prefix + uint64_t in octal. */
-diff -ru e/src/lj_strfmt_num.c f/src/lj_strfmt_num.c
---- e/src/lj_strfmt_num.c	2026-12-10 16:29:06.458364380 +0100
-+++ f/src/lj_strfmt_num.c	2026-12-10 16:30:15.472243840 +0100
+diff -ru p4/src/lj_strfmt_num.c p5/src/lj_strfmt_num.c
+--- p4/src/lj_strfmt_num.c	2026-10-30 19:07:02.000000000 +0100
++++ p5/src/lj_strfmt_num.c	2026-12-16 23:25:35.593626198 +0100
 @@ -5,6 +5,8 @@
  */
  
@@ -185,7 +239,23 @@ diff -ru e/src/lj_strfmt_num.c f/src/lj_strfmt_num.c
  /* Write formatted floating-point number to either sb or p. */
  static char *lj_strfmt_wfnum(SBuf *sb, SFormat sf, lua_Number n, char *p)
  {
-@@ -325,6 +387,8 @@
+@@ -309,6 +371,15 @@
+   TValue t;
+   t.n = n;
+   if (LJ_UNLIKELY((t.u32.hi << 1) >= 0xffe00000)) {
++    if ((sf & STRFMT_F_KAHLUA)) {  /* pz-luajit D4: Java Double.toString for NaN/Infinity. */
++      const char *s;
++      if (((t.u32.hi & 0x000fffff) | t.u32.lo) != 0) { s = "NaN"; len = 3; }
++      else if ((t.u32.hi & 0x80000000)) { s = "-Infinity"; len = 9; }
++      else { s = "Infinity"; len = 8; }
++      if (!p) p = lj_buf_more(sb, len);
++      memcpy(p, s, len);
++      return p + len;
++    }
+     /* Handle non-finite values uniformly for %a, %e, %f, %g. */
+     int prefix = 0, ch = (sf & STRFMT_F_UPPER) ? 0x202020 : 0;
+     if (((t.u32.hi & 0x000fffff) | t.u32.lo) != 0) {
+@@ -325,6 +396,8 @@
      if (!(sf & STRFMT_F_LEFT)) while (width-- > len) *p++ = ' ';
      if (prefix) *p++ = prefix;
      *p++ = (char)(ch >> 16); *p++ = (char)(ch >> 8); *p++ = (char)ch;
@@ -194,21 +264,22 @@ diff -ru e/src/lj_strfmt_num.c f/src/lj_strfmt_num.c
    } else if (STRFMT_FP(sf) == STRFMT_FP(STRFMT_T_FP_A)) {
      /* %a */
      const char *hexdig = (sf & STRFMT_F_UPPER) ? "0123456789ABCDEFPX"
-diff -ru e/src/lj_str.h f/src/lj_str.h
---- e/src/lj_str.h	2026-12-10 16:29:06.458111792 +0100
-+++ f/src/lj_str.h	2026-12-10 16:30:04.143434790 +0100
-@@ -12,6 +12,7 @@
+diff -ru p4/src/lj_str.h p5/src/lj_str.h
+--- p4/src/lj_str.h	2026-10-30 19:07:02.000000000 +0100
++++ p5/src/lj_str.h	2026-12-16 23:25:35.531627123 +0100
+@@ -12,6 +12,8 @@
  
  /* String helpers. */
  LJ_FUNC int32_t LJ_FASTCALL lj_str_cmp(GCstr *a, GCstr *b);
 +LJ_FUNCA MSize LJ_FASTCALL lj_str_lenu16(GCstr *s);
++LJ_FUNCA int32_t LJ_FASTCALL lj_str_isnonascii(GCstr *s);
  LJ_FUNC const char *lj_str_find(const char *s, const char *f,
  				MSize slen, MSize flen);
  LJ_FUNC int lj_str_haspattern(GCstr *s);
-diff -ru e/src/vm_x64.dasc f/src/vm_x64.dasc
---- e/src/vm_x64.dasc	2026-12-10 16:29:06.471366432 +0100
-+++ f/src/vm_x64.dasc	2026-12-10 16:30:04.144275195 +0100
-@@ -3334,6 +3334,8 @@
+diff -ru p4/src/vm_x64.dasc p5/src/vm_x64.dasc
+--- p4/src/vm_x64.dasc	2026-12-16 23:25:10.849995213 +0100
++++ p5/src/vm_x64.dasc	2026-12-16 23:25:17.205438389 +0100
+@@ -3342,6 +3342,8 @@
      |  ins_AD	// RA = dst, RD = src
      |  mov RD, [BASE+RD*8]
      |  checkstr RD, >2
@@ -217,7 +288,7 @@ diff -ru e/src/vm_x64.dasc f/src/vm_x64.dasc
      |.if DUALNUM
      |  mov RDd, dword STR:RD->len
      |1:
-@@ -3369,6 +3371,16 @@
+@@ -3377,6 +3379,16 @@
      |  test byte TAB:RB->nomm, 1<<MM_len
      |  jnz <3
      |  jmp ->vmeta_len			// 'no __len' flag NOT set: check.
@@ -234,3 +305,4 @@ diff -ru e/src/vm_x64.dasc f/src/vm_x64.dasc
      break;
  
    /* -- Binary ops -------------------------------------------------------- */
+Only in p5/src: vm_x64.dasc.orig

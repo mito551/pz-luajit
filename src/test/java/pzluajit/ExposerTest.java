@@ -244,4 +244,60 @@ class ExposerTest {
         assertSame(customMt, ps.thread.getClassMetatable(LateExposed.class),
                 "KahluaThread.getClassMetatable must observe __classmetatables updates immediately");
     }
+
+    @Test
+    void exposedClassMetatablesSurviveJavaAndLuaGc() throws Exception {
+        int n = 120;
+        GenLoader gl = new GenLoader();
+        Class<?>[] classes = new Class<?>[n];
+        Object[] objs = new Object[n];
+        for (int i = 0; i < n; i++) {
+            String name = "pzluajit.gctest.C" + i;
+            ClassDesc cd = ClassDesc.of(name);
+            byte[] b = ClassFile.of().build(cd, cb -> cb
+                    .withFlags(AccessFlag.PUBLIC)
+                    .withMethod(ConstantDescs.INIT_NAME, MethodTypeDesc.of(ConstantDescs.CD_void), AccessFlag.PUBLIC.mask(),
+                            mb -> mb.withCode(co -> {
+                                co.aload(0);
+                                co.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, MethodTypeDesc.of(ConstantDescs.CD_void));
+                                co.return_();
+                            }))
+                    .withMethod("ping", MethodTypeDesc.of(ConstantDescs.CD_int), AccessFlag.PUBLIC.mask(),
+                            mb -> mb.withCode(co -> {
+                                co.iconst_1();
+                                co.ireturn();
+                            })));
+            gl.add(name, b);
+            classes[i] = gl.loadClass(name);
+            objs[i] = classes[i].getDeclaredConstructor().newInstance();
+        }
+        J2SEPlatform p = new J2SEPlatform();
+        KahluaTable env = p.newEnvironment();
+        KahluaConverterManager kcm = new KahluaConverterManager();
+        KahluaNumberConverter.install(kcm);
+        KahluaThread thread = new KahluaThread(p, env);
+        thread.debugOwnerThread = Thread.currentThread();
+        LuaCaller caller = new LuaCaller(kcm);
+        LuaJavaClassExposer exposer = new LuaJavaClassExposer(kcm, p, env) {
+            @Override public boolean shouldExpose(Class<?> clazz) {
+                return clazz != null && clazz.getName().startsWith("pzluajit.gctest.");
+            }
+        };
+        for (int i = 0; i < n; i++) {
+            exposer.exposeLikeJava(classes[i], env);
+            if (i % 20 == 19) {
+                System.gc();
+                Thread.sleep(15);
+            }
+        }
+        System.gc();
+        Thread.sleep(30);
+        for (int i = 0; i < n; i++) {
+            env.rawset("obj", objs[i]);
+            LuaClosure c = LuaCompiler.loadstring("return obj:ping()", "gctest.lua", env);
+            Object[] res = caller.pcall(thread, c);
+            assertEquals(Boolean.TRUE, res[0], "class C" + i + " failed: " + (res.length > 1 ? res[1] : ""));
+            assertEquals(1.0, res[1], "class C" + i + " wrong return");
+        }
+    }
 }

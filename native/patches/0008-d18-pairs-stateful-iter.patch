@@ -1,0 +1,194 @@
+diff -ru luajit-p7/src/lib_base.c luajit-p8/src/lib_base.c
+--- luajit-p7/src/lib_base.c	2026-12-17 22:49:40.286061803 +0100
++++ luajit-p8/src/lib_base.c	2026-12-17 22:50:16.780564912 +0100
+@@ -22,6 +22,7 @@
+ #include "lj_buf.h"
+ #include "lj_str.h"
+ #include "lj_tab.h"
++#include "lj_func.h"
+ #include "lj_meta.h"
+ #include "lj_state.h"
+ #include "lj_frame.h"
+@@ -83,6 +84,80 @@
+   return FFH_UNREACHABLE;
+ }
+ 
++/* pz-luajit D18: Kahlua-style stateful 0-arg iterator returned by 1-result pairs(t).
++** Snapshots keys in D1 order at creation and reads live raw values on each call,
++** matching stock KahluaTableImpl.iterator().
++*/
++static int pz_pairs_iter(lua_State *L)
++{
++  GCtab *t = tabV(lj_lib_upvalue(L, 1));
++  GCtab *keys = tabV(lj_lib_upvalue(L, 2));
++  TValue *idxv = lj_lib_upvalue(L, 3);
++  uint32_t idx = (uint32_t)numberVint(idxv) + 1;
++  if (idx >= keys->asize)
++    return 0;
++  {
++    cTValue *k = arrayslot(keys, idx);
++    if (tvisnil(k))
++      return 0;
++    setintV(idxv, (int32_t)idx);
++    copyTV(L, L->top++, k);
++    copyTV(L, L->top++, lj_tab_get(L, t, k));
++  }
++  return 2;
++}
++
++static int pz_pairs_stateful(lua_State *L, GCtab *t)
++{
++  uint32_t i, n = 0;
++  GCtab *keys;
++  GCfunc *fn;
++  for (i = 0; i < t->asize; i++) {
++    if (!tvisnil(arrayslot(t, i)))
++      n++;
++  }
++  if (t->hmask > 0) {
++    uint32_t count = tabcount(t);
++    uint32_t *ord = tabord(t);
++    Node *node = noderef(t->node);
++    for (i = 0; i < count; i++) {
++      if (!tvisnil(&node[ord[i]].val))
++        n++;
++    }
++  }
++  keys = lj_tab_new_ah(L, n, 0);
++  if (n > 0) {
++    TValue *karr = tvref(keys->array);
++    uint32_t pos = 0;
++    for (i = 0; i < t->asize; i++) {
++      if (!tvisnil(arrayslot(t, i))) {
++        setintV(&karr[++pos], (int32_t)i);
++      }
++    }
++    if (t->hmask > 0) {
++      uint32_t count = tabcount(t);
++      uint32_t *ord = tabord(t);
++      Node *node = noderef(t->node);
++      for (i = 0; i < count; i++) {
++        Node *nd = &node[ord[i]];
++        if (!tvisnil(&nd->val)) {
++          copyTV(L, &karr[++pos], &nd->key);
++        }
++      }
++    }
++  }
++  settabV(L, L->top++, keys);
++  fn = lj_func_newC(L, 3, tabref(curr_func(L)->c.env));
++  fn->c.f = pz_pairs_iter;
++  settabV(L, &fn->c.upvalue[0], t);
++  settabV(L, &fn->c.upvalue[1], keys);
++  setintV(&fn->c.upvalue[2], 0);
++  L->top--;
++  setfuncV(L, L->base - 1 - LJ_FR2, fn);
++  lj_gc_check(L);
++  return FFH_RES(1);
++}
++
+ #if LJ_52 || LJ_HASFFI
+ static int ffh_pairs(lua_State *L, MMS mm)
+ {
+@@ -94,6 +169,8 @@
+     return FFH_TAILCALL;
+   } else {
+     if (!tvistab(o)) lj_err_argt(L, 1, LUA_TTABLE);
++    if (mm == MM_pairs && pz_pairs_wants_one(L, NULL))
++      return pz_pairs_stateful(L, tabV(o));
+     if (LJ_FR2) { copyTV(L, o-1, o); o--; }
+     setfuncV(L, o-1, funcV(lj_lib_upvalue(L, 1)));
+     if (mm == MM_pairs) setnilV(o+1); else setintV(o+1, 0);
+@@ -101,7 +178,13 @@
+   }
+ }
+ #else
+-#define ffh_pairs(L, mm)	(lj_lib_checktab(L, 1), FFH_UNREACHABLE)
++static int ffh_pairs(lua_State *L, MMS mm)
++{
++  GCtab *t = lj_lib_checktab(L, 1);
++  if (mm == MM_pairs && pz_pairs_wants_one(L, NULL))
++    return pz_pairs_stateful(L, t);
++  return FFH_UNREACHABLE;
++}
+ #endif
+ 
+ LJLIB_PUSH(lastcl)
+diff -ru luajit-p7/src/lj_ffrecord.c luajit-p8/src/lj_ffrecord.c
+--- luajit-p7/src/lj_ffrecord.c	2026-12-17 22:49:40.287087032 +0100
++++ luajit-p8/src/lj_ffrecord.c	2026-12-17 22:50:16.821564284 +0100
+@@ -537,6 +537,14 @@
+   if (!((LJ_52 || (LJ_HASFFI && tref_iscdata(tr))) &&
+ 	recff_metacall(J, rd, MM_pairs + rd->data))) {
+     if (tref_istab(tr)) {
++      if (rd->data == 0) {
++        int skipped = 0;
++        /* pz-luajit D18: 1-result callers need a stateful iterator, and lower-frame
++        ** returns cannot guard the unknown caller's result count.
++        */
++        if (pz_pairs_wants_one(J->L, &skipped) || J->framedepth <= skipped)
++          lj_trace_err(J, LJ_TRERR_NYIFFU);
++      }
+       J->base[0] = lj_ir_kfunc(J, funcV(&J->fn->c.upvalue[0]));
+       J->base[1] = tr;
+       J->base[2] = rd->data ? lj_ir_kint(J, 0) : TREF_NIL;
+diff -ru luajit-p7/src/lj_frame.h luajit-p8/src/lj_frame.h
+--- luajit-p7/src/lj_frame.h	2026-10-30 19:07:02.000000000 +0100
++++ luajit-p8/src/lj_frame.h	2026-12-17 22:50:16.742565494 +0100
+@@ -110,6 +110,36 @@
+ #define frame_prev(f)		(frame_islua(f)?frame_prevl(f):frame_prevd(f))
+ /* Note: this macro does not skip over FRAME_VARG. */
+ 
++/* pz-luajit D18: detect a 1-result call to pairs(t) (e.g. `local it = pairs(t)`),
++** which expects Kahlua's stateful 0-arg iterator rather than Lua's stateless (next, t, nil).
++*/
++static LJ_AINLINE int pz_pairs_wants_one(lua_State *L, int *out_skipped)
++{
++  TValue *frame = L->base - 1;
++  int extra = 0, skipped = 0;
++  for (;;) {
++    if (frame_ispcall(frame)) {
++      extra++;
++      skipped++;
++      frame = frame_prevd(frame);
++    } else if (frame_isvarg(frame)) {
++      skipped++;
++      frame = frame_prevd(frame);
++    } else {
++      break;
++    }
++  }
++  if (out_skipped) *out_skipped = skipped;
++  if (frame_islua(frame)) {
++    BCIns ins = frame_pc(frame)[-1];
++    BCOp op = bc_op(ins);
++    if (op == BC_CALL || op == BC_CALLM) {
++      return (int)bc_b(ins) == 2 + extra;
++    }
++  }
++  return 0;
++}
++
+ /* -- C stack frame ------------------------------------------------------- */
+ 
+ /* Macros to access and modify the C stack frame chain. */
+diff -ru luajit-p7/src/vm_x64.dasc luajit-p8/src/vm_x64.dasc
+--- luajit-p7/src/vm_x64.dasc	2026-12-17 22:49:40.288892516 +0100
++++ luajit-p8/src/vm_x64.dasc	2026-12-17 22:50:16.857563732 +0100
+@@ -1431,11 +1431,15 @@
+ #if LJ_52
+   |  cmp aword TAB:RB->metatable, 0; jne ->fff_fallback
+ #endif
++  |  mov PC, [BASE-8]
++  |  // pz-luajit D18: 1-result pairs(t) (and non-Lua frames) fall back to C for
++  |  // a Kahlua-style stateful 0-arg iterator.
++  |  test PCd, FRAME_TYPE; jnz ->fff_fallback
++  |  cmp PC_RB, 1+1; je ->fff_fallback
+   |  mov CFUNC:RD, [BASE-16]
+   |  cleartp CFUNC:RD
+   |  mov CFUNC:RD, CFUNC:RD->upvalue[0]
+   |  settp CFUNC:RD, LJ_TFUNC
+-  |  mov PC, [BASE-8]
+   |  mov [BASE-16], CFUNC:RD
+   |  mov [BASE-8], TMPR
+   |  mov aword [BASE], LJ_TNIL

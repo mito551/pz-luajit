@@ -15,13 +15,6 @@ public class Coroutine {
         this.id = id;
     }
 
-    /** Root coroutine for KahluaThread.currentCoroutine: no separate Lua thread object. */
-    Coroutine(pzluajit.vm.LuaState state) {
-        this.state = state;
-        this.ref = -1;
-        this.id = -1;
-    }
-
     /** Stock-shape ctors consumed by stock Kahlua classes; unbound (not a Lua thread). */
     public Coroutine() {
         this.state = null;
@@ -37,23 +30,24 @@ public class Coroutine {
 
     public KahluaTable environment;
     public Object[] objectStack;
-    public String stackTrace;
+    public String stackTrace = "";
+    /** Parent coroutine that resumed this coroutine during an active upcall, or null. */
+    public Coroutine parent;
 
-    // Consumed members (stack snapshots live on the root coroutine only).
-    private boolean isRoot() {
-        return state != null && ref == -1;
+    private boolean isBound() {
+        return state != null && ref >= 0;
     }
 
     public se.krka.kahlua.vm.LuaCallFrame currentCallFrame() {
-        return isRoot() ? state.callFrameAt(state.callFrameCount() - 1) : null;
+        return isBound() ? getCallFrame(-1) : null;
     }
 
     public se.krka.kahlua.vm.LuaCallFrame getCallFrame(int depth) {
-        if (!isRoot()) {
+        if (!isBound()) {
             return null;
         }
-        LuaCallFrame frame = state.callFrameAt(depth);
-        if (frame != null) {
+        LuaCallFrame frame = state.callFrameAt(this, depth);
+        if (frame != null && frame.isLua()) {
             int n = frame.getLocalVarCount();
             Object[] stack = new Object[n];
             for (int i = 0; i < n; i++) {
@@ -65,7 +59,7 @@ public class Coroutine {
     }
 
     public int getCallframeTop() {
-        return isRoot() ? state.callFrameCount() : 0;
+        return isBound() ? state.callFrameCount(this) : 0;
     }
 
     public Object getObjectFromStack(int index) {
@@ -77,17 +71,34 @@ public class Coroutine {
         return objectStack != null ? objectStack.length : 0;
     }
 
-    public LuaCallFrame[] getCallframeStack() { return isRoot() ? state.callFrames() : new LuaCallFrame[0]; }
-    public String getCurrentStackTrace(int level, int count, int maxDepth) {
-        return isRoot() ? state.currentStackTrace() : stackTrace;
+    public LuaCallFrame[] getCallframeStack() {
+        return isBound() ? state.callFrames(this) : new LuaCallFrame[0];
     }
-    public LuaCallFrame getParent(int depth) { return null; }
-    public Coroutine getParent() { return null; }
+
+    public String getCurrentStackTrace(int level, int count, int maxDepth) {
+        return isBound() ? state.currentStackTrace(this, level, count, maxDepth) : stackTrace;
+    }
+
+    public LuaCallFrame getParent(int depth) {
+        KahluaUtil.luaAssert(depth >= 0, "Level must be non-negative");
+        if (!isBound()) {
+            KahluaUtil.fail("Level too high");
+            return null;
+        }
+        LuaCallFrame frame = state.callFrameAt(this, -1 - depth);
+        KahluaUtil.luaAssert(frame != null, "Level too high");
+        return frame;
+    }
+
+    public Coroutine getParent() {
+        return parent;
+    }
+
     public String getStatus() {
         if (state == null || state.isClosed()) {
             return "dead";
         }
-        return isRoot() ? "running" : "suspended";
+        return isBound() ? state.coroutineStatus(this) : "dead";
     }
     public LuaCallFrame pushNewCallFrame(LuaClosure closure, JavaFunction javaFunction,
             int localBase, int top, int varargs, boolean canYield, boolean setLocalVars) {

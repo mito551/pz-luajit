@@ -10,10 +10,31 @@ local nat = {
 	rawequal = rawequal, select = select, unpack = unpack, type = type,
 	tonumber = tonumber, tostring = tostring, ipairs = ipairs, pairs = pairs,
 	collectgarbage = collectgarbage, getfenv = getfenv, setfenv = setfenv,
-	assert = assert, pzkorder = pzkorder,
+	assert = assert, pznonascii = pznonascii,
 	string = string, table = table, math = math, coroutine = coroutine,
 	debug = debug, next = next,
 }
+local tabclear = require("table.clear")
+local nat_type = nat.type
+local nat_tostring = nat.tostring
+local nat_tonumber = nat.tonumber
+local nat_getmetatable = nat.getmetatable
+local nat_pairs = nat.pairs
+local nat_ipairs = nat.ipairs
+local nat_next = nat.next
+local nat_select = nat.select
+local nat_sub = nat.string.sub
+local nat_byte = nat.string.byte
+local nat_find = nat.string.find
+local nat_upper = nat.string.upper
+local nat_lower = nat.string.lower
+local nat_reverse = nat.string.reverse
+local nat_match = nat.string.match
+local nat_gsub = nat.string.gsub
+local nat_char = nat.string.char
+local nat_format = nat.string.format
+local nat_tremove = nat.table.remove
+local nonascii = nat.pznonascii
 
 
 local function finish(ok, ...)
@@ -57,7 +78,7 @@ local function errcap(msg)
 	local k = 2
 	local n = 0
 	while true do
-		local i = nat.debug.getinfo(k, "SnlfL")
+		local i = nat.debug.getinfo(k, "Snlf")
 		if i == nil then break end
 		if i.what == "C" then
 			if i.name == "pcall" or i.name == "xpcall" then break end
@@ -73,42 +94,68 @@ local function errcap(msg)
 	return frames
 end
 
--- Call-stack snapshot for Coroutine.getCallFrame/getCallframeTop.
--- i = 1 is the innermost real Lua frame. maxn <= 0 means "all".
-local function snapshot(maxn, keepLocals)
+-- Forward declarations for internal bridge C-closure tables checked by snapshot().
+local foreignDispatch = {}
+local defaultMt
+
+local function isInternalC(fn)
+	return fn == dispatch or fn == gcfn
+		or (defaultMt ~= nil and (fn == defaultMt.classidx or fn == defaultMt.classset))
+		or fn == foreignDispatch.fzidx or fn == foreignDispatch.fzset
+end
+
+-- Call-stack snapshot for Coroutine.getCallFrame/getCallframeTop/getCurrentStackTrace.
+-- co == nil walks the currently executing thread (starting above snapshot() at k = 2);
+-- co ~= nil walks another thread (suspended or parent coroutine, starting at k = 0).
+-- i = 1 is the innermost real frame (JavaFunction, C, or Lua). maxn <= 0 means "all".
+local function snapshot(co, maxn, keepLocals)
 	local out = {top = 0}
-	local k = 2
+	local k = co ~= nil and 0 or 2
 	local n = 0
 	while true do
-		local i = nat.debug.getinfo(k, "SnlfL")
+		local i
+		if co ~= nil then
+			i = nat.debug.getinfo(co, k, "Snlf")
+		else
+			i = nat.debug.getinfo(k, "Snlf")
+		end
 		if i == nil then break end
-		if i.what == "C" then
-			if n > 0 then break end
+		local jfId = i.func and javaFuncIds[i.func]
+		if jfId ~= nil then
+			n = n + 1
+			out[n] = {what = "J", jfid = jfId}
+			if maxn > 0 and n >= maxn then break end
+		elseif i.what == "C" then
+			if not isInternalC(i.func) then
+				n = n + 1
+				out[n] = {what = "C", name = i.name}
+				if maxn > 0 and n >= maxn then break end
+			end
 		elseif nat.string.find(i.short_src, "bridge.lua") == nil then
 			n = n + 1
 			local f = {what = "Lua", src = i.source, short = i.short_src,
-				name = i.name, line = i.currentline, func = i.func,
-				lines = {}, pc = 0, lnames = {}, lvalues = {}}
-			if i.currentline > 0 then
-				for ln in nat.pairs(i.activelines) do
-					nat.table.insert(f.lines, ln)
-				end
-				nat.table.sort(f.lines)
-				for idx, ln in nat.ipairs(f.lines) do
-					if ln == i.currentline then f.pc = idx end
-				end
-			end
+				name = i.name, line = i.currentline, func = i.func}
 			if keepLocals then
+				local lnames, lvalues = {}, {}
+				local lc = 0
 				local li = 1
 				while true do
-					local name, value = nat.debug.getlocal(k, li)
+					local name, value
+					if co ~= nil then
+						name, value = nat.debug.getlocal(co, k, li)
+					else
+						name, value = nat.debug.getlocal(k, li)
+					end
 					if name == nil then break end
 					if nat.string.sub(name, 1, 1) ~= "(" then
-						nat.table.insert(f.lnames, name)
-						nat.table.insert(f.lvalues, value)
+						lc = lc + 1
+						lnames[lc] = name
+						lvalues[lc] = value
 					end
 					li = li + 1
 				end
+				f.lnames = lnames
+				f.lvalues = lvalues
 			end
 			out[n] = f
 			if maxn > 0 and n >= maxn then break end
@@ -119,13 +166,16 @@ local function snapshot(maxn, keepLocals)
 	return out
 end
 
+local function costatus(co) return nat.coroutine.status(co) end
+
 local function tostr(v) return nat.tostring(v) end
 
 -- Foreign KahluaTable front tables (Task 11): a real Lua table per Java object,
 -- reading/writing through the object's rawget/rawset via the fzidx/fzset C closures.
+local hasForeign = false
 local foreignTables = setmetatable({}, { __mode = "v" })
-local foreignDispatch = {}
 local function newForeignFront(id)
+	hasForeign = true
 	local t = {}
 	local mt = {
 		__index = function(tt, k)
@@ -151,111 +201,180 @@ end
 
 local slot = {}
 
-local function nonascii(s)
-	return nat.string.find(s, "[\128-\255]") ~= nil
+-- Stock fallback for non-ASCII string arguments (Kahlua StringLib is UTF-16).
+-- nonascii() is a JIT-recorded O(1) bit check on GCstr->reserved & 0x80 (patch 0005),
+-- so ASCII calls compile straight through without aborting traces.
+local function strshim1(name, nativefn)
+	return function(s)
+		if nonascii(s) then return slot.string[name](s) end
+		return nativefn(s)
+	end
 end
 
--- Stock fallback for non-ASCII string arguments (Kahlua StringLib is UTF-16).
-local function strshim(name)
+local function subshim(s, i, j)
+	if nonascii(s) then
+		if j == nil then return slot.string.sub(s, i) end
+		return slot.string.sub(s, i, j)
+	end
+	if j == nil then return nat_sub(s, i) end
+	return nat_sub(s, i, j)
+end
+
+local function byteshim(s, i, j)
+	if nonascii(s) then
+		if i == nil then return slot.string.byte(s) end
+		if j == nil then return slot.string.byte(s, i) end
+		return slot.string.byte(s, i, j)
+	end
+	if i == nil then return nat_byte(s) end
+	if j == nil then return nat_byte(s, i) end
+	return nat_byte(s, i, j)
+end
+
+local function strshim(name, nativefn)
 	return function(s, ...)
-		if nat.type(s) == "string" and nonascii(s) then
+		if nonascii(s) then
 			return slot.string[name](s, ...)
 		end
-		return nat.string[name](s, ...)
+		return nativefn(s, ...)
 	end
 end
 
 local function charshim(...)
-	local n = nat.select("#", ...)
+	local n = nat_select("#", ...)
 	for i = 1, n do
-		local v = nat.select(i, ...)
-		if nat.type(v) ~= "number" or v ~= nat.math.floor(v) or v > 127 or v < 0 then
+		local v = nat_select(i, ...)
+		if nat_type(v) ~= "number" or v ~= nat.math.floor(v) or v > 127 or v < 0 then
 			return slot.string.char(...)
 		end
 	end
-	return nat.string.char(...)
+	return nat_char(...)
 end
 
 local function formatshim(fmt, ...)
-	for i = 1, nat.select("#", ...) do
-		local a = nat.select(i, ...)
-		local t = nat.type(a)
+	for i = 1, nat_select("#", ...) do
+		local a = nat_select(i, ...)
+		local t = nat_type(a)
 		if t ~= "string" and t ~= "number" and t ~= "boolean" and t ~= "nil" then
 			return slot.string.format(fmt, ...)
 		end
 	end
-	return nat.string.format(fmt, ...)
+	return nat_format(fmt, ...)
 end
 
--- Kahlua number formatting is Java's; integers within int range print the
--- same natively, everything else routes to the stock tostring.
+-- Patch 0005 formats all numbers (including NaN/Infinity) in Java/Kahlua format natively
+-- inside LuaJIT's lj_strfmt_wfnum, and patch 0006 inherits __tostring through metatables.
+-- Only Java userdata need to cross back to Java's Object.toString().
 local function tostringshim(v)
-	local t = nat.type(v)
-	if t == "number" then
-		if v == nat.math.floor(v) and nat.math.abs(v) <= 2147483647 then
-			return nat.tostring(v)
-		end
+	if nat_type(v) == "userdata" then
 		return slot.tostring(v)
 	end
-	if t == "table" then
-		local mt = nat.getmetatable(v)
-		local f = mt and mt.__tostring or nil
-		if f then return f(v) end
-	end
-	if t == "nil" or t == "boolean" or t == "string" then
-		return nat.tostring(v)
-	end
-	return slot.tostring(v)
+	return nat_tostring(v)
 end
 
 -- D11: Kahlua has no hex strings in tonumber without a base ("0x10" -> nil).
+-- Byte loop instead of string.find pattern so LuaJIT compiles tonumber() calls.
+local function ishex(s)
+	local n = #s
+	if n < 2 then return false end
+	local i = 1
+	while i <= n do
+		local b = nat_byte(s, i)
+		if b ~= 32 and (b < 9 or b > 13) then break end
+		i = i + 1
+	end
+	if i + 1 > n then return false end
+	local b = nat_byte(s, i)
+	if b == 43 or b == 45 then
+		i = i + 1
+		if i + 1 > n then return false end
+	end
+	if nat_byte(s, i) ~= 48 then return false end
+	local x = nat_byte(s, i + 1)
+	return x == 120 or x == 88
+end
+
 local function tonumbershim(v, base)
-	if base == nil and nat.type(v) == "string" and nat.string.find(v, "^%s*[-+]?0[xX]") then
+	if base == nil and nat_type(v) == "string" and ishex(v) then
 		return nil
 	end
-	return nat.tonumber(v, base)
+	return nat_tonumber(v, base)
 end
 
 local function buildString()
 	local t = {}
-	for k, v in nat.pairs(nat.string) do t[k] = v end
+	for k, v in nat_pairs(nat.string) do t[k] = v end
 	t.dump = nil
-	t.sub = strshim("sub")
-	t.len = strshim("len")   -- D4: UTF-16 units, as # in the patched VM
-	t.byte = strshim("byte")
-	t.reverse = strshim("reverse")
-	t.upper = strshim("upper")
-	t.lower = strshim("lower")
-	t.find = strshim("find")
-	t.match = strshim("match")
-	t.gsub = strshim("gsub")
+	t.sub = subshim
+	t.len = nat.string.len   -- D4: #s already counts UTF-16 units in patch 0005
+	t.byte = byteshim
+	t.reverse = strshim1("reverse", nat_reverse)
+	t.upper = strshim1("upper", nat_upper)
+	t.lower = strshim1("lower", nat_lower)
+	t.find = strshim("find", nat_find)
+	t.match = strshim("match", nat_match)
+	t.gsub = strshim("gsub", nat_gsub)
 	t.char = charshim
 	t.format = formatshim
-	t.contains = slot.scratch.string.contains
+	t.contains = function(s, sub)
+		if nat_type(s) ~= "string" or nat_type(sub) ~= "string" then
+			return slot.scratch.string.contains(s, sub)
+		end
+		return nat_find(s, sub, 1, true) ~= nil
+	end
 	t.sort = slot.scratch.string.sort
 	t.split = slot.scratch.string.split
-	t.trim = slot.scratch.string.trim
+	t.trim = function(s)
+		if nat_type(s) ~= "string" or nonascii(s) then
+			return slot.scratch.string.trim(s)
+		end
+		local len = #s
+		if len == 0 then return s end
+		local i = 1
+		while i <= len and nat_byte(s, i) <= 32 do i = i + 1 end
+		if i > len then return "" end
+		local j = len
+		while j >= i and nat_byte(s, j) <= 32 do j = j - 1 end
+		if i == 1 and j == len then return s end
+		return nat_sub(s, i, j)
+	end
 	t.__index = t
 	return t
 end
 
 local function buildTable()
 	local t = {}
-	for k, v in nat.pairs(nat.table) do t[k] = v end
-	t.wipe = slot.scratch.table.wipe
-	t.isempty = slot.scratch.table.isempty
+	for k, v in nat_pairs(nat.table) do t[k] = v end
+	t.wipe = function(tbl)
+		if nat_type(tbl) ~= "table" then return slot.scratch.table.wipe(tbl) end
+		if hasForeign then
+			local mt = nat_getmetatable(tbl)
+			if mt ~= nil and mt.__pzforeign ~= nil then return slot.scratch.table.wipe(tbl) end
+		end
+		tabclear(tbl)
+	end
+	t.isempty = function(tbl)
+		if nat_type(tbl) ~= "table" then return slot.scratch.table.isempty(tbl) end
+		if hasForeign then
+			local mt = nat_getmetatable(tbl)
+			if mt ~= nil and mt.__pzforeign ~= nil then return slot.scratch.table.isempty(tbl) end
+		end
+		return nat_next(tbl) == nil
+	end
 	t.newarray = slot.scratch.table.newarray
 	t.iter = slot.scratch.table.iter
-	t.ipairs = nat.ipairs
-	t.pairs = nat.pairs
+	t.ipairs = nat_ipairs
+	t.pairs = nat_pairs
 	t.foreach = nil
 	t.foreachi = nil
 	t.getn = nil
 	t.maxn = nil
 	t.move = nil
+	t.clear = nil
 	t.remove = function(a, b)
-		if b == nil and nat.next(a) == nil then return nil end
-		return nat.table.remove(a, b)
+		if b == nil and nat_next(a) == nil then return nil end
+		if b == nil then return nat_tremove(a) end
+		return nat_tremove(a, b)
 	end
 	return t
 end
@@ -302,47 +421,39 @@ local function rebuild()
 	nat.getmetatable("").__index = g.string
 	g.table = buildTable()
 	local fznext = slot.fznext
-	local korder, rawget = nat.pzkorder, nat.rawget
-	g.pzkorder = nil
+	g.pznonascii = nil
+	-- D1 insertion order is built directly into LuaJIT's lj_tab_next / BC_ITERN / vm_next
+	-- (patch 0003), so native pairs() is both insertion-ordered and 100% JIT-compiled.
 	local pf = function(t)
-		local mt = nat.getmetatable(t)
-		if mt ~= nil and mt.__pzforeign ~= nil then
-			local keys = fznext(t)
-			local i = 0
-			return function()
-				i = i + 1
-				local k = keys[i]
-				if k == nil then return nil end
-				return k, t[k]
-			end, t, nil
-		end
-		-- D1: Kahlua tables are LinkedHashMaps. The patched VM numbers new keys; pzkorder returns
-		-- nothing when the native order already matches (fewer than two live hash keys).
-		local keys = korder and korder(t)
-		if keys == nil then return nat.pairs(t) end
-		local i = 0
-		return function()
-			while true do
-				i = i + 1
-				local k = keys[i]
-				if k == nil then return nil end
-				local v = rawget(t, k)
-				if v ~= nil then return k, v end   -- removed during the loop: skipped, as in Kahlua
+		if hasForeign then
+			local mt = nat_getmetatable(t)
+			if mt ~= nil and mt.__pzforeign ~= nil then
+				local keys = fznext(t)
+				local i = 0
+				return function()
+					i = i + 1
+					local k = keys[i]
+					if k == nil then return nil end
+					return k, t[k]
+				end, t, nil
 			end
-		end, t, nil
+		end
+		return nat_pairs(t)
 	end
 	local fi = function(t)
-		local mt = nat.getmetatable(t)
-		if mt ~= nil and mt.__pzforeign ~= nil then
-			local i = 0
-			return function()
-				i = i + 1
-				local v = t[i]
-				if v == nil then return nil end
-				return i, v
-			end, t, 0
+		if hasForeign then
+			local mt = nat_getmetatable(t)
+			if mt ~= nil and mt.__pzforeign ~= nil then
+				local i = 0
+				return function()
+					i = i + 1
+					local v = t[i]
+					if v == nil then return nil end
+					return i, v
+				end, t, 0
+			end
 		end
-		return nat.ipairs(t)
+		return nat_ipairs(t)
 	end
 	g.pairs = pf
 	g.ipairs = fi
@@ -377,7 +488,7 @@ local function classDefaultMt()
 	return mt
 end
 
-local defaultMt = classDefaultMt()
+defaultMt = classDefaultMt()
 -- stock Kahlua resolves (5):intValue() through __classmetatables[Double.class]; same dispatcher
 nat.debug.setmetatable(0, {__index = defaultMt.__index})
 
@@ -392,8 +503,10 @@ return {
 	protofn = protofn,
 	tableget = tableget,
 	tableset = tableset,
+	tabclear = tabclear,
 	errcap = errcap,
 	snapshot = snapshot,
+	costatus = costatus,
 	tostr = tostr,
 	foreignTables = foreignTables,
 	foreignDispatch = foreignDispatch,

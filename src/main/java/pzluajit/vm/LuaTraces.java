@@ -2,6 +2,8 @@ package pzluajit.vm;
 
 import pzluajit.ffi.LuaJit;
 import se.krka.kahlua.vm.ChunkOrigin;
+import se.krka.kahlua.vm.Coroutine;
+import se.krka.kahlua.vm.JavaFunction;
 import se.krka.kahlua.vm.KahluaTable;
 import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
@@ -55,32 +57,33 @@ final class LuaTraces {
         return new LuaFailure(message, null, null, null, null, cause);
     }
 
-    /** Number of live Lua frames on the current call stack. */
-    int frameCount() {
-        KahluaTable snap = snapshot(0, false);
+    /** Number of live frames (Lua, Java, and C) on the coroutine's call stack. */
+    int frameCount(Coroutine co) {
+        KahluaTable snap = snapshot(co, 0, false);
         if (snap == null) {
             return 0;
         }
         return snap.rawget("top") instanceof Double d ? d.intValue() : 0;
     }
 
-    /** Live snapshot frame at Kahlua depth (0 = outermost, frameCount()-1 = innermost). */
-    LuaCallFrame frameAt(int kahluaDepth) {
-        KahluaTable snap = snapshot(0, true);
+    /** Live snapshot frame at Kahlua depth (0 = outermost, frameCount()-1 = innermost; negative counts from top). */
+    LuaCallFrame frameAt(Coroutine co, int kahluaDepth) {
+        KahluaTable snap = snapshot(co, 0, true);
         if (snap == null) {
             return null;
         }
-        int top = snap.rawget("top") instanceof Double d ? (int) (double) d : 0;
-        int idx = top - kahluaDepth;
+        int top = snap.rawget("top") instanceof Double d ? d.intValue() : 0;
+        int depth = kahluaDepth < 0 ? kahluaDepth + top : kahluaDepth;
+        int idx = top - depth;
         if (idx < 1 || idx > top) {
             return null;
         }
         return snapshotFrame(snap, idx);
     }
 
-    /** All live Lua frames, outermost first (index 0), as Coroutine.getCallframeStack expects. */
-    LuaCallFrame[] allFrames() {
-        KahluaTable snap = snapshot(0, false);
+    /** All live frames, outermost first (index 0), as Coroutine.getCallframeStack expects. */
+    LuaCallFrame[] allFrames(Coroutine co) {
+        KahluaTable snap = snapshot(co, 0, false);
         if (snap == null) {
             return new LuaCallFrame[0];
         }
@@ -92,10 +95,34 @@ final class LuaTraces {
         return out;
     }
 
-    /** Formats the live Lua call stack in Kahlua "at <name>:<line>" format. */
-    String currentStackTrace() {
-        KahluaTable snap = snapshot(0, false);
-        return snap != null ? formatTrace(snap) : "";
+    /**
+     * Formats the coroutine's call stack in Kahlua "at <name>:<line>" format, honouring stock
+     * {@code Coroutine.getCurrentStackTrace(level, count, maxDepth)} bounds: walks from
+     * {@code top - 1 - level} down to {@code maxDepth}, emitting at most {@code count} frames.
+     */
+    String currentStackTrace(Coroutine co, int level, int count, int maxDepth) {
+        if (level < 0) {
+            level = 0;
+        }
+        if (count < 0) {
+            count = 0;
+        }
+        KahluaTable snap = snapshot(co, 0, false);
+        if (snap == null) {
+            return "";
+        }
+        int top = snap.rawget("top") instanceof Double d ? d.intValue() : 0;
+        int maxSnap = top - maxDepth;
+        StringBuilder sb = new StringBuilder();
+        int emitted = 0;
+        for (int idx = 1 + level; idx <= maxSnap && emitted < count; idx++, emitted++) {
+            Object v = snap.rawget(idx);
+            if (!(v instanceof KahluaTable t)) {
+                break;
+            }
+            formatFrame(sb, t);
+        }
+        return sb.toString();
     }
 
     /** Populates a stock-shape Prototype via bridge.lua's protofn (debug.getinfo "Su"). Caller holds lock. */
@@ -129,33 +156,40 @@ final class LuaTraces {
     }
 
     /** Kahlua line-format trace: "at <name>:<line>" per frame, innermost first. */
-    static String formatTrace(KahluaTable frames) {
+    String formatTrace(KahluaTable frames) {
         StringBuilder sb = new StringBuilder();
         for (int i = 1; i <= frames.size(); i++) {
             Object v = frames.rawget(i);
             if (!(v instanceof KahluaTable t)) {
                 break;
             }
-            Object what = t.rawget("what");
-            sb.append("at ");
-            if ("C".equals(what)) {
-                Object name = t.rawget("name");
-                sb.append(name instanceof String s && !s.isEmpty() ? s : "C function");
-            } else {
-                Object name = t.rawget("name");
-                Object shortSrc = t.rawget("short");
-                String file = shortSrc instanceof String s ? stripAt(s) : "?";
-                Object line = t.rawget("line");
-                int lineNum = line instanceof Double d ? d.intValue() : 0;
-                if (name instanceof String s && !s.isEmpty()) {
-                    sb.append(s).append(':').append(lineNum);
-                } else {
-                    sb.append(file).append(':').append(lineNum);
-                }
-            }
-            sb.append('\n');
+            formatFrame(sb, t);
         }
         return sb.toString();
+    }
+
+    private void formatFrame(StringBuilder sb, KahluaTable t) {
+        Object what = t.rawget("what");
+        sb.append("at ");
+        if ("J".equals(what)) {
+            JavaFunction jf = javaFunctionOf(t);
+            sb.append(jf != null ? jf.toString() : "Java function");
+        } else if ("C".equals(what)) {
+            Object name = t.rawget("name");
+            sb.append(name instanceof String s && !s.isEmpty() ? s : "C function");
+        } else {
+            Object name = t.rawget("name");
+            Object shortSrc = t.rawget("short");
+            String file = shortSrc instanceof String s ? stripAt(s) : "?";
+            Object line = t.rawget("line");
+            int lineNum = line instanceof Double d ? d.intValue() : 0;
+            if (name instanceof String s && !s.isEmpty()) {
+                sb.append(s).append(':').append(lineNum);
+            } else {
+                sb.append(file).append(':').append(lineNum);
+            }
+        }
+        sb.append('\n');
     }
 
     static String stripAt(String src) {
@@ -170,8 +204,8 @@ final class LuaTraces {
         return state.bridge.toLuaString(msgObj);
     }
 
-    private KahluaTable snapshot(int maxn, boolean keepLocals) {
-        Object r = state.bridge.snapshot(maxn, keepLocals);
+    private KahluaTable snapshot(Coroutine co, int maxn, boolean keepLocals) {
+        Object r = state.bridge.snapshot(co, maxn, keepLocals);
         return r instanceof KahluaTable t ? t : null;
     }
 
@@ -180,16 +214,45 @@ final class LuaTraces {
         if (!(v instanceof KahluaTable t)) {
             return null;
         }
-        if ("C".equals(t.rawget("what"))) {
-            return null;
+        Object what = t.rawget("what");
+        if ("J".equals(what)) {
+            JavaFunction jf = javaFunctionOf(t);
+            return new LuaCallFrame(state, jf != null ? jf : namedJavaFunction("Java function"));
+        }
+        if ("C".equals(what)) {
+            Object nm = t.rawget("name");
+            String label = nm instanceof String s && !s.isEmpty() ? s : "C function";
+            return new LuaCallFrame(state, namedJavaFunction(label));
         }
         Object func = t.rawget("func");
         LuaClosure closure = func instanceof LuaClosure ? snapshotClosure(t) : null;
         String[] names = arrayOfStrings(t.rawget("lnames"));
-        Object[] values = arrayOfValues(t.rawget("lvalues"));
-        Object pcv = t.rawget("pc");
-        int pc = pcv instanceof Double d ? (int) (double) d : 0;
-        return new LuaCallFrame(state, closure, pc, names, values);
+        Object[] values = arrayOfValues(t.rawget("lvalues"), names.length);
+        return new LuaCallFrame(state, closure, 1, names, values);
+    }
+
+    private JavaFunction javaFunctionOf(KahluaTable t) {
+        Object rawId = t.rawget("jfid");
+        if (!(rawId instanceof Double d)) {
+            return null;
+        }
+        int id = d.intValue();
+        Object h = id >= 0 ? state.registry.getHandle(id) : null;
+        return h instanceof JavaFunction jf ? jf : null;
+    }
+
+    private static JavaFunction namedJavaFunction(String name) {
+        return new JavaFunction() {
+            @Override
+            public int call(LuaCallFrame callFrame, int nArguments) {
+                return 0;
+            }
+
+            @Override
+            public String toString() {
+                return name;
+            }
+        };
     }
 
     private LuaClosure snapshotClosure(KahluaTable t) {
@@ -204,7 +267,11 @@ final class LuaTraces {
         p.origin = origin;
         Object name = t.rawget("name");
         p.name = name instanceof String s && !s.isEmpty() ? s : filename;
-        p.lines = intArrayOf(t.rawget("lines"));
+        // Single-element lines array with pc = 1 satisfies both lines[pc - 1] (toStackTraceElement,
+        // toString2, LuaManager.describe) and GlobalObject.getLineNumber's clamped lines[pc].
+        Object lineObj = t.rawget("line");
+        int line = lineObj instanceof Double d && d.intValue() > 0 ? d.intValue() : 0;
+        p.lines = new int[]{ line };
         p.numParams = 0;
         p.locvars = new String[0];
         p.prototypes = new Prototype[0];
@@ -232,15 +299,13 @@ final class LuaTraces {
         return out;
     }
 
-    private static Object[] arrayOfValues(Object v) {
-        return tableElements(v);
-    }
-
-    private static int[] intArrayOf(Object v) {
-        Object[] elems = tableElements(v);
-        int[] out = new int[elems.length];
-        for (int i = 0; i < elems.length; i++) {
-            out[i] = elems[i] instanceof Double d ? d.intValue() : 0;
+    private static Object[] arrayOfValues(Object v, int length) {
+        Object[] out = new Object[length];
+        if (!(v instanceof KahluaTable t)) {
+            return out;
+        }
+        for (int i = 0; i < length; i++) {
+            out[i] = t.rawget(i + 1);
         }
         return out;
     }

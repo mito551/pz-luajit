@@ -70,28 +70,21 @@ public final class KahluaTableImpl implements KahluaTable {
     }
 
     public void rawset(int key, Object value) {
-        rawset(KahluaUtil.toDouble((long) key), value);
+        if (reloadReplace != null) {
+            reloadReplace.rawset(key, value);
+            return;
+        }
+        state.tableRawSetInt(this, key, value);
     }
 
     public Object rawget(Object key) {
         if (reloadReplace != null) return reloadReplace.rawget(key);
-        Object v = state.tableRawGet(this, key);
-        if (v != null) return v;
-        // The game's fork answers a missing key from the metatable chain (metatables, not __index),
-        // recursing through each metatable's rawget: Java finds inherited Lua class methods
-        // (OnChunkLoaded, newLuaObjectAt) this way. Iterative, and a cycle ends after 100 hops
-        // (stock overflows the stack instead).
-        KahluaTable mt = state.tableGetMetatable(this);
-        for (int hops = 0; mt instanceof KahluaTableImpl m && hops < 100; hops++) {
-            v = m.delegate.get(key);
-            if (v != null) return v;
-            mt = m.getMetatable();
-        }
-        return mt == null || mt instanceof KahluaTableImpl ? null : mt.rawget(key);
+        return state.tableRawGetWithMetatable(this, key);
     }
 
     public Object rawget(int key) {
-        return rawget(KahluaUtil.toDouble((long) key));
+        if (reloadReplace != null) return reloadReplace.rawget(key);
+        return state.tableRawGetIntWithMetatable(this, key);
     }
 
     public String rawgetStr(Object key) { return (String) rawget(key); }
