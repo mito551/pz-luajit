@@ -97,15 +97,28 @@ class TableTest {
     @Test
     void otherThreadTableLandsInEnvironmentState() throws Exception {
         se.krka.kahlua.j2se.J2SEPlatform p = new se.krka.kahlua.j2se.J2SEPlatform();
-        KahluaTableImpl env = (KahluaTableImpl) p.newEnvironment();
-        Object[] out = new Object[1];
+        LuaState.setPrimary(null);
+        Object[] early = new Object[1];
+        Object[] afterEnv = new Object[1];
+        java.util.concurrent.CountDownLatch earlyDone = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch envReady = new java.util.concurrent.CountDownLatch(1);
         Thread th = new Thread(() -> {
-            LuaState.sharedFallback();   // early stats caller pins this thread to the fallback
-            out[0] = p.newTable();
+            early[0] = p.newTable(); // early stats caller runs before any newEnvironment() -> fallback state
+            earlyDone.countDown();
+            try {
+                envReady.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            afterEnv[0] = p.newTable(); // after newEnvironment(), thread promotes to PRIMARY
         });
         th.start();
+        earlyDone.await();
+        KahluaTableImpl env = (KahluaTableImpl) p.newEnvironment();
+        envReady.countDown();
         th.join();
-        assertSame(env.state, ((KahluaTableImpl) out[0]).state);
+        assertNotSame(env.state, ((KahluaTableImpl) early[0]).state);
+        assertSame(env.state, ((KahluaTableImpl) afterEnv[0]).state);
     }
 
     @Test

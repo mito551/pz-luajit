@@ -1,6 +1,7 @@
 package pzluajit.vm;
 
 import pzluajit.ffi.LuaJit;
+import pzluajit.ffi.LuaJit.UserdataHandle;
 import se.krka.kahlua.j2se.KahluaTableImpl;
 import se.krka.kahlua.vm.Coroutine;
 import se.krka.kahlua.vm.LuaClosure;
@@ -42,10 +43,7 @@ final class CrossHeapRegistry {
     private final List<Object> idToObject = new ArrayList<>();
     private final List<Integer> handleGenerations = new ArrayList<>();
     private final List<Integer> handleFreeIds = new ArrayList<>();
-    private final List<ReleasedHandle> pendingHandleReleases = new ArrayList<>();
-
-    private record ReleasedHandle(int id, int gen) {
-    }
+    private final List<UserdataHandle> pendingHandleReleases = new ArrayList<>();
 
     private record ReleasedProxy(int ref, int id) {
     }
@@ -90,20 +88,24 @@ final class CrossHeapRegistry {
         return id;
     }
 
-    /** Advances and returns the handle's generation when allocating a new Lua userdata for {@code id}. */
-    int nextUserdataGen(int id) {
+    /** Advances and returns a {@link UserdataHandle} for allocating a new Lua userdata for {@code id}. */
+    UserdataHandle nextUserdataHandle(int id) {
         int next = handleGenerations.get(id) + 1;
         handleGenerations.set(id, next);
-        return next;
+        return new UserdataHandle(id, next);
     }
 
     Object getHandle(int id) {
+        if (id < 0 || id >= idToObject.size()) {
+            return null;
+        }
         return idToObject.get(id);
     }
 
-    void markHandleReleased(int id, int gen) {
-        if (id >= 0 && id < handleGenerations.size() && handleGenerations.get(id) == gen) {
-            pendingHandleReleases.add(new ReleasedHandle(id, gen));
+    void markHandleReleased(UserdataHandle handle) {
+        int id = handle.id();
+        if (id < handleGenerations.size() && handleGenerations.get(id) == handle.gen()) {
+            pendingHandleReleases.add(handle);
         }
     }
 
@@ -111,8 +113,10 @@ final class CrossHeapRegistry {
         return objectToId.size();
     }
 
-    private void releaseHandle(int id, int gen) {
-        if (id < 0 || id >= idToObject.size() || handleGenerations.get(id) != gen) {
+    private void releaseHandle(UserdataHandle handle) {
+        int id = handle.id();
+        int gen = handle.gen();
+        if (id >= idToObject.size() || handleGenerations.get(id) != gen) {
             return;
         }
         Object o = idToObject.get(id);
@@ -207,8 +211,7 @@ final class CrossHeapRegistry {
         int n = pendingHandleReleases.size();
         if (n > 0) {
             for (int i = 0; i < n; i++) {
-                ReleasedHandle h = pendingHandleReleases.get(i);
-                releaseHandle(h.id(), h.gen());
+                releaseHandle(pendingHandleReleases.get(i));
             }
             pendingHandleReleases.clear();
         }
@@ -228,7 +231,7 @@ final class CrossHeapRegistry {
                 if (current != null && current.ref == ref) {
                     // Remove forwardProxyIds[O] before recycling id so a still-live Lua object
                     // cannot alias a future proxy that reuses this id.
-                    LuaJit.rawGetI(l, LUA_REGISTRYINDEX, ref);
+                    LuaJit.pushRegistryRef(l, ref);
                     if (LuaJit.type(l, -1) != LuaJit.LUA_TNIL) {
                         state.bridge.pushForwardTable(l);
                         LuaJit.pushValue(l, -2);
@@ -250,7 +253,7 @@ final class CrossHeapRegistry {
     }
 
     private void recordForward(MemorySegment l, int ref, int id) {
-        LuaJit.rawGetI(l, LUA_REGISTRYINDEX, ref);                    // [.., O]
+        LuaJit.pushRegistryRef(l, ref);                               // [.., O]
         state.bridge.pushForwardTable(l);                             // [.., O, fwd]
         LuaJit.pushValue(l, -2);                                      // [.., O, fwd, O]
         LuaJit.pushNumber(l, (double) id);

@@ -12,7 +12,6 @@ import se.krka.kahlua.vm.Prototype;
 import java.lang.foreign.MemorySegment;
 
 import static pzluajit.ffi.LuaJit.LUA_OK;
-import static pzluajit.ffi.LuaJit.LUA_REGISTRYINDEX;
 
 /**
  * Sole Java reader of {@code bridge.lua}'s {@code errcap}, {@code snapshot}, and {@code protofn}
@@ -130,7 +129,7 @@ final class LuaTraces {
         int base = LuaJit.getTop(l);
         try {
             state.bridge.pushProtofn(l);
-            LuaJit.rawGetI(l, LUA_REGISTRYINDEX, closureRef);
+            LuaJit.pushRegistryRef(l, closureRef);
             int status = LuaJit.pcall(l, 1, 3, 0);
             if (status != LUA_OK) {
                 String msg = LuaJit.toUtf8String(l, -1);

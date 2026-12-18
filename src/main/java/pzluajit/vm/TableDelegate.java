@@ -27,7 +27,7 @@ public final class TableDelegate extends AbstractMap<Object, Object> {
     @Override
     public Object get(Object key) {
         KahluaTable rw = t.getRewriteTable();
-        return rw != null ? rw.rawget(key) : t.state.tableRawGet(t, key);
+        return rw != null ? rw.rawget(key) : t.state.tables.rawGet(t, key);
     }
 
     @Override
@@ -37,7 +37,7 @@ public final class TableDelegate extends AbstractMap<Object, Object> {
         if (rw != null) {
             rw.rawset(key, value);
         } else {
-            t.state.tableRawSet(t, key, value);
+            t.state.tables.rawSet(t, key, value);
         }
         return old;
     }
@@ -49,7 +49,7 @@ public final class TableDelegate extends AbstractMap<Object, Object> {
 
     @Override
     public void clear() {
-        t.state.tableWipe(t);
+        t.state.tables.wipe(t);
     }
 
     @Override
@@ -59,11 +59,11 @@ public final class TableDelegate extends AbstractMap<Object, Object> {
 
     @Override
     public int size() {
-        return t.state.tableSize(t);
+        return t.state.tables.size(t);
     }
 
     @Override
     public boolean isEmpty() {
-        return t.state.tableIsEmpty(t);
+        return t.state.tables.isEmpty(t);
     }
 }

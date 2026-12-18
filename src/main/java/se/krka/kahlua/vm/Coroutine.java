@@ -1,15 +1,17 @@
 package se.krka.kahlua.vm;
 
+import pzluajit.vm.LuaState;
+
 /** Proxy for a Lua thread (coroutine) living in the native LuaJIT state. */
 public class Coroutine {
     public static final String PZLUAJIT = "1";
-    public final pzluajit.vm.LuaState state;
+    public final LuaState state;
     /** registry reference of the Lua thread; invalid once the proxy is released. */
     public final int ref;
     /** proxy id in the state's proxy tables. */
     public final int id;
 
-    public Coroutine(pzluajit.vm.LuaState state, int ref, int id) {
+    public Coroutine(LuaState state, int ref, int id) {
         this.state = state;
         this.ref = ref;
         this.id = id;
@@ -22,7 +24,7 @@ public class Coroutine {
         this.id = -1;
     }
 
-    public Coroutine(se.krka.kahlua.vm.Platform platform, KahluaTable environment) {
+    public Coroutine(Platform platform, KahluaTable environment) {
         this.state = null;
         this.ref = -1;
         this.id = -1;
@@ -38,11 +40,11 @@ public class Coroutine {
         return state != null && ref >= 0;
     }
 
-    public se.krka.kahlua.vm.LuaCallFrame currentCallFrame() {
+    public LuaCallFrame currentCallFrame() {
         return isBound() ? getCallFrame(-1) : null;
     }
 
-    public se.krka.kahlua.vm.LuaCallFrame getCallFrame(int depth) {
+    public LuaCallFrame getCallFrame(int depth) {
         if (!isBound()) {
             return null;
         }

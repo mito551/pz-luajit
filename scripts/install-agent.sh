@@ -1,12 +1,15 @@
-#!/bin/bash
-# Installs the pz-luajit agent as the first vmArgs entry of the launcher JSON
-# via pzluajit.agent.LauncherJson (single source of truth for AOT stripping and
-# Windows/Proton -agentpath loader DLL extraction).
-# Refuses while the game is running; --remove restores the backup.
+#!/usr/bin/env bash
+# Developer/test wrapper around pzluajit.agent.LauncherJson (used by scripts/run-pz.sh
+# and PreMainTest). For the standalone player distributable, see scripts/install-pz-luajit.sh.
+# Refuses while the game is running; --remove restores the .bak-pzluajit backup byte-for-byte.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PZ_GAME="${PZ_GAME:-/home/mitori/.steam/steam/steamapps/common/ProjectZomboid}"
+# shellcheck source=scripts/pz-env.sh
+source "$ROOT/scripts/pz-env.sh"
 JSON="${PZ_JSON:-$PZ_GAME/ProjectZomboid64.json}"
+if [ -z "${PZ_JSON:-}" ] && [ ! -f "$JSON" ] && [ -f "$PZ_GAME/../ProjectZomboid64.json" ]; then
+  JSON="$PZ_GAME/../ProjectZomboid64.json"
+fi
 JAR="$ROOT/build/pz-luajit.jar"
 BACKUP="$JSON.bak-pzluajit"
 

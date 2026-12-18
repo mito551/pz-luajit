@@ -21,11 +21,12 @@ public final class AgentGates {
             List<String> jvmArgs,
             Map<String, String> shadowIndex,
             Function<String, byte[]> stockBytesLookup,
+            Function<String, byte[]> shadowBytesLookup,
             Collection<String> loadedClassInternalNames) {
     }
 
     /** Returns why the game must run stock, or null when every gate passes. */
-    public static String abortReason(Inputs in) throws Exception {
+    public static String abortReason(Inputs in) {
         // 1. Kill switch
         if (!in.enabled()) {
             return "disabled by pz-luajit.properties";
@@ -38,7 +39,8 @@ public final class AgentGates {
                 }
             }
         }
-        // 3. Stock bytes must still match the SHA-256 hashes recorded in /shadow.idx
+        // 3. Stock bytes must still match the SHA-256 hashes recorded in /shadow.idx,
+        //    and every shadow class must be preloaded from the jar so swapping is all-or-nothing.
         Map<String, String> index = in.shadowIndex();
         for (Map.Entry<String, String> e : index.entrySet()) {
             byte[] stock = in.stockBytesLookup().apply(e.getKey() + ".class");
@@ -47,6 +49,10 @@ public final class AgentGates {
             }
             if (!ShadowIndex.hash(stock).equals(e.getValue())) {
                 return "stock class changed: " + e.getKey() + ", game runs stock";
+            }
+            byte[] shadow = in.shadowBytesLookup().apply(e.getKey());
+            if (shadow == null || shadow.length == 0) {
+                return "shadow class missing from jar: " + e.getKey() + ", game runs stock";
             }
         }
         // 4. Shadow classes must not already be loaded before ClassSwapper registers

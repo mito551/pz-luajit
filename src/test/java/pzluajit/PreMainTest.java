@@ -15,22 +15,13 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Child-JVM tests of the delivery agent. Each child runs on the host JDK with the agent jar. */
 final class PreMainTest {
-    static final String PZ_GAME = System.getenv().getOrDefault("PZ_GAME", "/home/mitori/.steam/steam/steamapps/common/ProjectZomboid");
-    static final String ROOT = repoRoot();
+    static final String PZ_GAME = TestPaths.pzGame().toString();
+    static final String ROOT = TestPaths.repoRoot().toString();
     static final String JAVA = System.getProperty("java.home") + "/bin/java";
     static String agentJar;
 
     @TempDir
     static Path home;
-
-    static String repoRoot() {
-        try {
-            Path p = Paths.get(PreMainTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            return p.getParent().getParent().toString(); // build/test-classes -> repo
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
-    }
 
     @BeforeAll
     static void buildJars() throws Exception {

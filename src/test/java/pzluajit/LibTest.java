@@ -148,6 +148,14 @@ public class LibTest {
     }
 
     @Test
+    void versionMatchesStockOracle() throws Exception {
+        Object[] oracle = pzluajit.oracle.KahluaOracle.run("return _VERSION");
+        KahluaTableImpl env = freshEnv();
+        assertEquals(oracle[1], env.rawget("_VERSION"));
+        assertEquals(se.krka.kahlua.Version.VERSION + " (J2SE)", env.rawget("_VERSION"));
+    }
+
+    @Test
     void tableIterIteratesJavaIterable() throws Exception {
         KahluaTableImpl env = freshEnv();
         LuaState s = env.state;

@@ -1,7 +1,9 @@
 package pzluajit.agent;
 
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -17,7 +19,7 @@ public final class ShadowIndex {
             if (in == null) {
                 throw new IllegalStateException("pz-luajit: shadow.idx missing from agent jar");
             }
-            for (String line : new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+            for (String line : new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\n")) {
                 String t = line.trim();
                 if (t.isEmpty()) continue;
                 int sp = t.indexOf(' ');
@@ -36,7 +38,23 @@ public final class ShadowIndex {
         }
     }
 
-    public static String hash(byte[] bytes) throws Exception {
-        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    /** Pre-loads all shadow class bytecodes present in the agent jar for the indexed names. */
+    public static Map<String, byte[]> loadAll(Map<String, String> index) {
+        Map<String, byte[]> loaded = new LinkedHashMap<>(index.size());
+        for (String name : index.keySet()) {
+            byte[] bytes = stored(name);
+            if (bytes != null) {
+                loaded.put(name, bytes);
+            }
+        }
+        return loaded;
+    }
+
+    public static String hash(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError("SHA-256 missing from JCA", e);
+        }
     }
 }

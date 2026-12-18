@@ -191,6 +191,42 @@ class BridgeTest {
     }
 
     @Test
+    void upvalueStateAddressPreservesFull64BitPointer() throws Exception {
+        // Pointers above 2^53 lose low bits if round-tripped through IEEE-754 double.
+        long highPtr = 0x5555_5555_5555_5557L;
+        long[] observed = new long[1];
+        java.lang.invoke.MethodHandle target = java.lang.invoke.MethodHandles.lookup().findStatic(
+                BridgeTest.class,
+                "captureUpvalueAddress",
+                java.lang.invoke.MethodType.methodType(int.class, java.lang.foreign.MemorySegment.class));
+        java.lang.foreign.MemorySegment stub = pzluajit.ffi.LuaJit.createUpcallStub(target);
+        lastObservedAddress = 0L;
+        s.lock.lock();
+        try {
+            java.lang.foreign.MemorySegment l = s.L();
+            int base = pzluajit.ffi.LuaJit.getTop(l);
+            try {
+                pzluajit.ffi.LuaJit.pushLightUserdata(l, java.lang.foreign.MemorySegment.ofAddress(highPtr));
+                pzluajit.ffi.LuaJit.pushCClosure(l, stub, 1);
+                assertEquals(pzluajit.ffi.LuaJit.LUA_OK, pzluajit.ffi.LuaJit.pcall(l, 0, 0, 0));
+                observed[0] = lastObservedAddress;
+            } finally {
+                pzluajit.ffi.LuaJit.setTop(l, base);
+            }
+        } finally {
+            s.lock.unlock();
+        }
+        assertEquals(highPtr, observed[0]);
+    }
+
+    private static volatile long lastObservedAddress;
+
+    private static int captureUpvalueAddress(java.lang.foreign.MemorySegment l) {
+        lastObservedAddress = pzluajit.ffi.LuaJit.upvalueStateAddress(l);
+        return 0;
+    }
+
+    @Test
     void staleFinalizerDoesNotReleaseReusedHandle() throws Exception {
         // Exercise LuaJIT incremental GC clearing weak userdataByHandle before __gc runs:
         // re-pushing the same Java object allocates a second userdata while the first is on mmudata.

@@ -3,8 +3,10 @@ package pzluajit.vm;
 import pzluajit.agent.AgentLog;
 import pzluajit.ffi.LuaJit;
 import se.krka.kahlua.j2se.KahluaTableImpl;
+import se.krka.kahlua.vm.ChunkOrigin;
 import se.krka.kahlua.vm.Coroutine;
 import se.krka.kahlua.vm.KahluaTable;
+import se.krka.kahlua.vm.KahluaThread;
 import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
 
@@ -12,8 +14,6 @@ import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -22,8 +22,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Owner of one native lua_State and single external seam for the Kahlua shadow adapters.
- * Every entry acquires {@link #lock} and restores the Lua stack top via {@link #enter()}.
+ * Owner of one native {@code lua_State}: lifecycle, cross-state locking, stack-restoring
+ * {@link LuaScope} entry, chunk loading/execution, and coroutine/trace coordination.
+ * Table operations live in {@link #tables}; class metatables live in {@link #classMetatables};
+ * chunk-origin attribution lives in {@link ChunkOrigins}.
  */
 public final class LuaState implements AutoCloseable {
     private static final boolean THREADCHECK = Boolean.getBoolean("pzluajit.threadcheck");
@@ -37,16 +39,19 @@ public final class LuaState implements AutoCloseable {
     private static final ThreadLocal<LuaState> CURRENT = ThreadLocal.withInitial(() -> null);
     /** Active LuaState currently entered on this thread; fast-path for upcall dispatch without FFM/map lookup. */
     private static final ThreadLocal<LuaState> ENTERED_STATE = new ThreadLocal<>();
-    /** Number of LuaState locks currently held by this thread; avoids STATES.values() scan in acquire(). */
+    /** Number of LuaState locks currently held by this thread; avoids STATES.values() scan in acquireLock(). */
     private static final ThreadLocal<int[]> HELD_LOCK_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
     private static LuaState FALLBACK;
     // ponytail: last environment wins; per-thread-group routing if two game environments ever run at once
     private static volatile LuaState PRIMARY;
 
     public final ReentrantLock lock = new ReentrantLock();
+    public final LuaTables tables = new LuaTables(this);
+    public final ClassMetatables classMetatables = new ClassMetatables(this);
     final CrossHeapRegistry registry = new CrossHeapRegistry(this);
     final LuaTraces traces = new LuaTraces(this);
     final LuaBridge bridge = new LuaBridge(this);
+    private final ChunkOrigins origins = new ChunkOrigins();
 
     private MemorySegment L;
     /** Currently executing lua_State* during an upcall (may be a child coroutine); null outside upcalls. */
@@ -58,13 +63,11 @@ public final class LuaState implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private Cleaner.Cleanable cleanable;
     private boolean draining;
-    /** Chunk name (without '@') to the ChunkOrigin it was loaded with (42.23 mod attribution). */
-    private final ConcurrentHashMap<String, se.krka.kahlua.vm.ChunkOrigin> origins = new ConcurrentHashMap<>();
     private final Set<String> loggedThreads = ConcurrentHashMap.newKeySet();
     Throwable lastJavaThrowable;
 
     /** The KahluaThread using this state; stock stdlib resolves the thread via frame.getThread(). */
-    public se.krka.kahlua.vm.KahluaThread currentKahluaThread;
+    public KahluaThread currentKahluaThread;
 
     /** Static cleanup action holding no reference to {@link LuaState} so GC can reclaim unreachable states. */
     private static final class StateFinalizer implements Runnable {
@@ -92,18 +95,26 @@ public final class LuaState implements AutoCloseable {
         }
     }
 
-    /** Scoped entry guard: checks open, logs threadcheck, acquires lock, and always restores Lua stack top. */
-    final class LuaFrame implements AutoCloseable {
+    /** Scoped lock and Lua-stack guard: acquires {@link #lock} and always restores the Lua stack top. */
+    final class LuaScope implements AutoCloseable {
         final MemorySegment l;
         final int base;
         final LuaState prevEntered;
         final int[] depth;
 
-        LuaFrame(MemorySegment l, int base, LuaState prevEntered, int[] depth) {
+        LuaScope(MemorySegment l, int base, LuaState prevEntered, int[] depth) {
             this.l = l;
             this.base = base;
             this.prevEntered = prevEntered;
             this.depth = depth;
+        }
+
+        void push(Object v) {
+            Marshal.push(l, LuaState.this, v);
+        }
+
+        Object pop(int idx) {
+            return Marshal.pop(l, LuaState.this, idx);
         }
 
         @Override
@@ -120,15 +131,15 @@ public final class LuaState implements AutoCloseable {
         }
     }
 
-    LuaFrame enter() {
+    LuaScope enter() {
         return enter(true);
     }
 
-    private LuaFrame enter(boolean drain) {
+    private LuaScope enter(boolean drain) {
         checkOpen();
-        takeLock();
+        checkThreadAccess();
         int[] depth = HELD_LOCK_DEPTH.get();
-        acquire(depth);
+        acquireLock(depth);
         LuaState prevEntered = ENTERED_STATE.get();
         ENTERED_STATE.set(this);
         try {
@@ -142,7 +153,7 @@ public final class LuaState implements AutoCloseable {
                 }
             }
             MemorySegment cur = activeL != null ? activeL : L;
-            return new LuaFrame(cur, LuaJit.getTop(cur), prevEntered, depth);
+            return new LuaScope(cur, LuaJit.getTop(cur), prevEntered, depth);
         } catch (Throwable t) {
             ENTERED_STATE.set(prevEntered);
             depth[0]--;
@@ -175,12 +186,11 @@ public final class LuaState implements AutoCloseable {
         return null;
     }
 
-    /** One shared state for early callers (game statistics) that run before any newEnvironment(). */
-    public static synchronized LuaState sharedFallback() {
-        if (FALLBACK == null) {
-            FALLBACK = create();
+    /** Lazy pre-init state for callers (game statistics) that run before any newEnvironment(); no ThreadLocal side effect. */
+    private static synchronized LuaState fallbackState() {
+        if (FALLBACK == null || FALLBACK.isClosed()) {
+            FALLBACK = create(false);
         }
-        CURRENT.set(FALLBACK);
         return FALLBACK;
     }
 
@@ -192,18 +202,18 @@ public final class LuaState implements AutoCloseable {
         return CURRENT.get();
     }
 
-    /** Current thread's LuaState, lazily falling back to {@link #sharedFallback()} when unset. */
+    /**
+     * Current thread's LuaState, promoting to {@link #PRIMARY} once an environment exists
+     * and falling back to the lazy pre-init state only before any environment is created.
+     */
     public static LuaState currentOrFallback() {
         LuaState s = CURRENT.get();
         if (s == null || (s == FALLBACK && PRIMARY != null && !PRIMARY.isClosed())) {
             // Other game threads (world load) must build tables in the game's environment state,
             // not a private fallback, or the table can't be handed back into Lua.
-            s = PRIMARY;
-            if (s != null && !s.isClosed()) {
-                CURRENT.set(s);
-                return s;
-            }
-            return sharedFallback();
+            LuaState p = PRIMARY;
+            s = (p != null && !p.isClosed()) ? p : fallbackState();
+            CURRENT.set(s);
         }
         return s;
     }
@@ -214,6 +224,10 @@ public final class LuaState implements AutoCloseable {
     }
 
     public static LuaState create() {
+        return create(true);
+    }
+
+    private static LuaState create(boolean bindToThread) {
         LuaState s = new LuaState();
         s.L = LuaJit.newState();
         if (s.L.address() == 0) {
@@ -224,7 +238,9 @@ public final class LuaState implements AutoCloseable {
         s.cleanable = CLEANER.register(s, new StateFinalizer(s.lock, s.L, s.closed));
         Stats.maybeStart();
         s.bridge.install();
-        CURRENT.set(s);
+        if (bindToThread) {
+            CURRENT.set(s);
+        }
         return s;
     }
 
@@ -241,12 +257,22 @@ public final class LuaState implements AutoCloseable {
         return L.address();
     }
 
+    /** New empty Lua table wrapped as its proxy. */
+    public KahluaTableImpl newTable() {
+        return tables.newTable();
+    }
+
+    /** The state's global table wrapped as its proxy. */
+    public KahluaTableImpl globals() {
+        return tables.globals();
+    }
+
     /** Root coroutine proxy bound 1:1 to this state's main LuaJIT thread. */
     public Coroutine rootCoroutine() {
         if (rootCoroutine != null) {
             return rootCoroutine;
         }
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             if (rootCoroutine == null) {
                 LuaJit.pushThread(L);
                 rootCoroutine = (Coroutine) registry.wrapAt(L, -1);
@@ -327,219 +353,6 @@ public final class LuaState implements AutoCloseable {
         }
     }
 
-    // ---- Environment & bridge operations ----
-
-    void rebuildEnvironment(KahluaTableImpl scratch) {
-        bridge.rebuildEnvironment(scratch);
-    }
-
-    public Object tableGet(Object table, Object key) {
-        return bridge.tableGet(table, key);
-    }
-
-    public void tableSet(Object table, Object key, Object value) {
-        bridge.tableSet(table, key, value);
-    }
-
-    public KahluaTable classMetatableFor(Class<?> clazz) {
-        return bridge.classMetatableFor(clazz);
-    }
-
-    // ---- Lua table operations ----
-
-    /** New empty Lua table wrapped as its proxy. */
-    public KahluaTableImpl newTable() {
-        try (LuaFrame f = enter()) {
-            LuaJit.createTable(f.l, 0, 0);
-            return (KahluaTableImpl) registry.wrapAt(f.l, -1);
-        }
-    }
-
-    /** The state's global table wrapped as its proxy. */
-    public KahluaTableImpl globals() {
-        try (LuaFrame f = enter()) {
-            LuaJit.pushValue(f.l, LuaJit.LUA_GLOBALSINDEX);
-            return (KahluaTableImpl) registry.wrapAt(f.l, -1);
-        }
-    }
-
-    /** Allocates a Lua table for a Map-constructed KahluaTableImpl, registers 1:1 proxy identity, and copies entries. */
-    public void initTableFromMap(KahluaTableImpl table, Map<Object, Object> m) {
-        try (LuaFrame f = enter()) {
-            registry.bindNewTable(f.l, table);
-            if (m != null) {
-                for (Map.Entry<Object, Object> e : m.entrySet()) {
-                    tableRawSet(table, e.getKey(), e.getValue());
-                }
-            }
-        }
-    }
-
-    public int tableSize(KahluaTableImpl table) {
-        try (LuaFrame f = enter()) {
-            LuaJit.rawGetI(f.l, LuaJit.LUA_REGISTRYINDEX, table.ref);
-            int n = 0;
-            LuaJit.pushNil(f.l);
-            while (LuaJit.next(f.l, -2)) {
-                n++;
-                LuaJit.pop(f.l, 1);
-            }
-            return n;
-        }
-    }
-
-    public boolean tableIsEmpty(KahluaTableImpl table) {
-        try (LuaFrame f = enter()) {
-            LuaJit.rawGetI(f.l, LuaJit.LUA_REGISTRYINDEX, table.ref);
-            LuaJit.pushNil(f.l);
-            return !LuaJit.next(f.l, -2);
-        }
-    }
-
-    public void tableRawSet(KahluaTableImpl table, Object key, Object value) {
-        if (key == null) throw new IllegalArgumentException("pz-luajit: nil key");
-        if (key instanceof Double d && d.isNaN()) throw new IllegalArgumentException("pz-luajit: NaN key");
-        try (LuaFrame f = enter()) {
-            LuaJit.rawGetI(f.l, LuaJit.LUA_REGISTRYINDEX, table.ref);
-            Marshal.push(f.l, this, key);
-            Marshal.push(f.l, this, value);
-            LuaJit.rawSet(f.l, -3);
-            bridge.invalidateClassMetatablesIf(table);
-        }
-    }
-
-    public void tableRawSetInt(KahluaTableImpl table, int key, Object value) {
-        try (LuaFrame f = enter()) {
-            LuaJit.rawGetI(f.l, LuaJit.LUA_REGISTRYINDEX, table.ref);
-            Marshal.push(f.l, this, value);
-            LuaJit.rawSetI(f.l, -2, key);
-            bridge.invalidateClassMetatablesIf(table);
-        }
-    }
-
-    public Object tableRawGet(KahluaTableImpl table, Object key) {
-        try (LuaFrame f = enter()) {
-            LuaJit.rawGetI(f.l, LuaJit.LUA_REGISTRYINDEX, table.ref);
-            Marshal.push(f.l, this, key);
-            LuaJit.rawGet(f.l, -2);
-            return Marshal.pop(f.l, this, -1);
-        }
-    }
-
-    /**
-     * KahluaTableImpl.rawget with metatable-chain fallback in a single lock entry,
-     * walking metatables on the Lua stack without wrapping intermediate metatables as proxies.
-     */
-    public Object tableRawGetWithMetatable(KahluaTableImpl table, Object key) {
-        try (LuaFrame f = enter()) {
-            MemorySegment l = f.l;
-            LuaJit.rawGetI(l, LuaJit.LUA_REGISTRYINDEX, table.ref);   // [t]
-            Marshal.push(l, this, key);                                // [t, k]
-            LuaJit.rawGet(l, -2);                                      // [t, v]
-            int vt = LuaJit.type(l, -1);
-            if (vt != LuaJit.LUA_TNIL && vt != LuaJit.LUA_TNONE) {
-                return Marshal.pop(l, this, -1);
-            }
-            LuaJit.pop(l, 1);                                          // [t]
-            if (!LuaJit.getMetatable(l, -1)) {                         // [t, mt?]
-                return null;
-            }
-            Object foreign = bridge.foreignObjectAt(l, -1);
-            if (foreign instanceof KahluaTable fmt) {
-                return fmt.rawget(key);
-            }
-            LuaJit.replace(l, -2);                                     // [mt]
-            Marshal.push(l, this, key);                                // [mt, k]
-            int keyIdx = f.base + 2;
-            for (int hops = 0; hops < 100; hops++) {
-                LuaJit.pushValue(l, keyIdx);                           // [cur, k, k]
-                LuaJit.rawGet(l, -3);                                  // [cur, k, v]
-                vt = LuaJit.type(l, -1);
-                if (vt != LuaJit.LUA_TNIL && vt != LuaJit.LUA_TNONE) {
-                    return Marshal.pop(l, this, -1);
-                }
-                LuaJit.pop(l, 1);                                      // [cur, k]
-                if (!LuaJit.getMetatable(l, f.base + 1)) {             // [cur, k, nextMt?]
-                    return null;
-                }
-                foreign = bridge.foreignObjectAt(l, -1);
-                if (foreign instanceof KahluaTable fmt) {
-                    return fmt.rawget(key);
-                }
-                LuaJit.replace(l, f.base + 1);                         // [nextMt, k]
-            }
-            return null;
-        }
-    }
-
-    /** Integer-key rawget with metatable-chain fallback, avoiding Double boxing. */
-    public Object tableRawGetIntWithMetatable(KahluaTableImpl table, int key) {
-        try (LuaFrame f = enter()) {
-            MemorySegment l = f.l;
-            LuaJit.rawGetI(l, LuaJit.LUA_REGISTRYINDEX, table.ref);   // [t]
-            LuaJit.rawGetI(l, -1, key);                                // [t, v]
-            int vt = LuaJit.type(l, -1);
-            if (vt != LuaJit.LUA_TNIL && vt != LuaJit.LUA_TNONE) {
-                return Marshal.pop(l, this, -1);
-            }
-            LuaJit.pop(l, 1);                                          // [t]
-            for (int hops = 0; hops < 100; hops++) {
-                if (!LuaJit.getMetatable(l, -1)) {                     // [cur, mt?]
-                    return null;
-                }
-                Object foreign = bridge.foreignObjectAt(l, -1);
-                if (foreign instanceof KahluaTable fmt) {
-                    return fmt.rawget(key);
-                }
-                LuaJit.replace(l, -2);                                 // [mt]
-                LuaJit.rawGetI(l, -1, key);                            // [mt, v]
-                vt = LuaJit.type(l, -1);
-                if (vt != LuaJit.LUA_TNIL && vt != LuaJit.LUA_TNONE) {
-                    return Marshal.pop(l, this, -1);
-                }
-                LuaJit.pop(l, 1);                                      // [mt]
-            }
-            return null;
-        }
-    }
-
-    /** The table's real Lua metatable (Lua-side setmetatable included), or null. */
-    public KahluaTable tableGetMetatable(KahluaTableImpl table) {
-        try (LuaFrame f = enter()) {
-            LuaJit.rawGetI(f.l, LuaJit.LUA_REGISTRYINDEX, table.ref);
-            if (!LuaJit.getMetatable(f.l, -1)) return null;
-            return (KahluaTable) Marshal.pop(f.l, this, -1);
-        }
-    }
-
-    public void tableSetMetatable(KahluaTableImpl table, KahluaTable mt) {
-        try (LuaFrame f = enter()) {
-            LuaJit.rawGetI(f.l, LuaJit.LUA_REGISTRYINDEX, table.ref);
-            if (mt == null) LuaJit.pushNil(f.l); else Marshal.push(f.l, this, mt);
-            LuaJit.setMetatable(f.l, -2);
-        }
-    }
-
-    public List<Object> tableKeySnapshot(KahluaTableImpl table) {
-        try (LuaFrame f = enter()) {
-            LuaJit.rawGetI(f.l, LuaJit.LUA_REGISTRYINDEX, table.ref);
-            List<Object> keys = new ArrayList<>();
-            LuaJit.pushNil(f.l);
-            while (LuaJit.next(f.l, -2)) {
-                keys.add(Marshal.pop(f.l, this, -2));
-                LuaJit.pop(f.l, 1);
-            }
-            return keys;
-        }
-    }
-
-    public void tableWipe(KahluaTableImpl table) {
-        try (LuaFrame f = enter()) {
-            bridge.tableClear(f.l, table.ref);
-            bridge.invalidateClassMetatablesIf(table);
-        }
-    }
-
     // ---- Execution & traces ----
 
     /** Protected call returning Kahlua's shape: {true, results...} or {false, message, luaTrace, cause}. */
@@ -547,24 +360,24 @@ public final class LuaState implements AutoCloseable {
         if (args == null) {
             args = new Object[0]; // stock LuaCaller passes null varargs for no-arg calls
         }
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
             for (Object a : args) {
-                Marshal.push(f.l, this, a);
+                s.push(a);
             }
-            int status = LuaJit.pcall(f.l, args.length, LuaJit.LUA_MULTRET, f.base + 1);
+            int status = LuaJit.pcall(s.l, args.length, LuaJit.LUA_MULTRET, s.base + 1);
             if (status != LuaJit.LUA_OK) {
-                Object errObj = Marshal.pop(f.l, this, f.base + 2);
+                Object errObj = s.pop(s.base + 2);
                 LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
                 return new Object[]{Boolean.FALSE, failure.message(), failure.trace(), failure.cause()};
             }
-            int n = LuaJit.getTop(f.l) - (f.base + 1);
+            int n = LuaJit.getTop(s.l) - (s.base + 1);
             Object[] out = new Object[n + 1];
             out[0] = Boolean.TRUE;
             for (int i = 0; i < n; i++) {
-                out[i + 1] = Marshal.pop(f.l, this, f.base + 2 + i);
+                out[i + 1] = s.pop(s.base + 2 + i);
             }
             return out;
         }
@@ -572,66 +385,66 @@ public final class LuaState implements AutoCloseable {
 
     /** Zero-allocation protected call discarding results; returns null on success or the error object on failure. */
     public Object pcallVoid(Object fn) {
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
-            return finishPcallVoid(f, 0);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
+            return finishPcallVoid(s, 0);
         }
     }
 
     public Object pcallVoid(Object fn, Object a1) {
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
-            Marshal.push(f.l, this, a1);
-            return finishPcallVoid(f, 1);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
+            s.push(a1);
+            return finishPcallVoid(s, 1);
         }
     }
 
     public Object pcallVoid(Object fn, Object a1, Object a2) {
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
-            Marshal.push(f.l, this, a1);
-            Marshal.push(f.l, this, a2);
-            return finishPcallVoid(f, 2);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
+            s.push(a1);
+            s.push(a2);
+            return finishPcallVoid(s, 2);
         }
     }
 
     public Object pcallVoid(Object fn, Object a1, Object a2, Object a3) {
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
-            Marshal.push(f.l, this, a1);
-            Marshal.push(f.l, this, a2);
-            Marshal.push(f.l, this, a3);
-            return finishPcallVoid(f, 3);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
+            s.push(a1);
+            s.push(a2);
+            s.push(a3);
+            return finishPcallVoid(s, 3);
         }
     }
 
     public Object pcallVoid(Object fn, Object[] args) {
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
             int nargs = args == null ? 0 : args.length;
             for (int i = 0; i < nargs; i++) {
-                Marshal.push(f.l, this, args[i]);
+                s.push(args[i]);
             }
-            return finishPcallVoid(f, nargs);
+            return finishPcallVoid(s, nargs);
         }
     }
 
-    private Object finishPcallVoid(LuaFrame f, int nargs) {
-        int status = LuaJit.pcall(f.l, nargs, 0, f.base + 1);
+    private Object finishPcallVoid(LuaScope s, int nargs) {
+        int status = LuaJit.pcall(s.l, nargs, 0, s.base + 1);
         if (status == LuaJit.LUA_OK) {
             return null;
         }
-        Object errObj = Marshal.pop(f.l, this, f.base + 2);
+        Object errObj = s.pop(s.base + 2);
         LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
         return failure.message() != null ? failure.message() : "";
     }
@@ -640,60 +453,60 @@ public final class LuaState implements AutoCloseable {
     public static final Object PCALL_ERROR_MARKER = new Object();
 
     public Object pcallBooleanRaw(Object fn, Object a1) {
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
-            Marshal.push(f.l, this, a1);
-            return finishPcallBoolean(f, 1);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
+            s.push(a1);
+            return finishPcallBoolean(s, 1);
         }
     }
 
     public Object pcallBooleanRaw(Object fn, Object a1, Object a2) {
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
-            Marshal.push(f.l, this, a1);
-            Marshal.push(f.l, this, a2);
-            return finishPcallBoolean(f, 2);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
+            s.push(a1);
+            s.push(a2);
+            return finishPcallBoolean(s, 2);
         }
     }
 
     public Object pcallBooleanRaw(Object fn, Object a1, Object a2, Object a3) {
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
-            Marshal.push(f.l, this, a1);
-            Marshal.push(f.l, this, a2);
-            Marshal.push(f.l, this, a3);
-            return finishPcallBoolean(f, 3);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
+            s.push(a1);
+            s.push(a2);
+            s.push(a3);
+            return finishPcallBoolean(s, 3);
         }
     }
 
     public Object pcallBooleanRaw(Object fn, Object[] args) {
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             lastJavaThrowable = null;
-            bridge.pushErrcap(f.l);
-            Marshal.push(f.l, this, fn);
+            bridge.pushErrcap(s.l);
+            s.push(fn);
             int nargs = args == null ? 0 : args.length;
             for (int i = 0; i < nargs; i++) {
-                Marshal.push(f.l, this, args[i]);
+                s.push(args[i]);
             }
-            return finishPcallBoolean(f, nargs);
+            return finishPcallBoolean(s, nargs);
         }
     }
 
-    private Object finishPcallBoolean(LuaFrame f, int nargs) {
-        int status = LuaJit.pcall(f.l, nargs, 1, f.base + 1);
+    private Object finishPcallBoolean(LuaScope s, int nargs) {
+        int status = LuaJit.pcall(s.l, nargs, 1, s.base + 1);
         if (status != LuaJit.LUA_OK) {
-            Object errObj = Marshal.pop(f.l, this, f.base + 2);
+            Object errObj = s.pop(s.base + 2);
             traces.captureError(errObj, lastJavaThrowable);
             return PCALL_ERROR_MARKER;
         }
-        return LuaJit.type(f.l, f.base + 2) == LuaJit.LUA_TBOOLEAN
-                ? LuaJit.toBoolean(f.l, f.base + 2) : null;
+        return LuaJit.type(s.l, s.base + 2) == LuaJit.LUA_TBOOLEAN
+                ? LuaJit.toBoolean(s.l, s.base + 2) : null;
     }
 
     public LuaFailure lastFailure() {
@@ -737,87 +550,50 @@ public final class LuaState implements AutoCloseable {
     }
 
     public Object[] doString(String chunkName, byte[] src) throws LuaException {
-        try (LuaFrame f = enter()) {
-            int n = runChunk(f, chunkName, src);
+        try (LuaScope s = enter()) {
+            int n = runChunk(s, chunkName, src);
             Object[] out = new Object[n];
             for (int i = 0; i < n; i++) {
-                out[i] = Marshal.pop(f.l, this, f.base + 2 + i);
+                out[i] = s.pop(s.base + 2 + i);
             }
             return out;
         }
     }
 
     public byte[][] doStringRaw(String chunkName, byte[] src) throws LuaException {
-        try (LuaFrame f = enter()) {
-            int n = runChunk(f, chunkName, src);
+        try (LuaScope s = enter()) {
+            int n = runChunk(s, chunkName, src);
             byte[][] results = new byte[n][];
             for (int i = 0; i < n; i++) {
-                results[i] = LuaJit.toLStringBytes(f.l, f.base + 2 + i);
+                results[i] = LuaJit.toLStringBytes(s.l, s.base + 2 + i);
             }
             return results;
         }
     }
 
-    /** Loads and runs src under errcap; returns the result count (results start at f.base + 2). */
-    private int runChunk(LuaFrame f, String chunkName, byte[] src) {
+    /** Loads and runs src under errcap; returns the result count (results start at s.base + 2). */
+    private int runChunk(LuaScope s, String chunkName, byte[] src) {
         lastJavaThrowable = null;
-        bridge.pushErrcap(f.l);
-        int status = LuaJit.loadBuffer(f.l, src, "@" + chunkName);
+        bridge.pushErrcap(s.l);
+        int status = LuaJit.loadBuffer(s.l, src, "@" + chunkName);
         if (status == LuaJit.LUA_OK) {
-            status = LuaJit.pcall(f.l, 0, LuaJit.LUA_MULTRET, f.base + 1);
+            status = LuaJit.pcall(s.l, 0, LuaJit.LUA_MULTRET, s.base + 1);
         }
         if (status != LuaJit.LUA_OK) {
-            Object errObj = Marshal.pop(f.l, this, f.base + 2);
+            Object errObj = s.pop(s.base + 2);
             LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
             throw new LuaException(failure.message(), failure.trace());
         }
-        return LuaJit.getTop(f.l) - (f.base + 1);
+        return LuaJit.getTop(s.l) - (s.base + 1);
     }
 
     /** Origin registered for a chunk name, or null. */
-    public se.krka.kahlua.vm.ChunkOrigin originOf(String chunkName) {
-        return chunkName == null ? null : origins.get(chunkName);
+    public ChunkOrigin originOf(String chunkName) {
+        return origins.originOf(chunkName);
     }
 
-    /**
-     * Registers origin under the chunk name and returns the name to load with. Short names
-     * collide across mods, so a different origin on a taken name falls back to its full path
-     * or a disambiguated key; omitted chunk names (e.g. Lua {@code loadstring(src)}) still
-     * carry the caller's origin.
-     */
-    private String registerOrigin(String chunkName, se.krka.kahlua.vm.ChunkOrigin origin) {
-        if (origin == null || origin.equals(se.krka.kahlua.vm.ChunkOrigin.NONE)) {
-            return chunkName;
-        }
-        String key = chunkName;
-        if (key == null) {
-            key = origin.filename() != null ? origin.filename()
-                    : (origin.file() != null ? origin.file() : "stdin");
-        }
-        se.krka.kahlua.vm.ChunkOrigin prev = origins.putIfAbsent(key, origin);
-        if (prev == null || prev.equals(origin)) {
-            return key;
-        }
-        String alt = origin.filename();
-        if (alt != null && !alt.equals(key)) {
-            se.krka.kahlua.vm.ChunkOrigin prevAlt = origins.putIfAbsent(alt, origin);
-            if (prevAlt == null || prevAlt.equals(origin)) {
-                return alt;
-            }
-        }
-        String prefix = origin.modId() != null ? origin.modId() + ":" : "";
-        for (int n = 1; ; n++) {
-            String unique = prefix + key + "#" + n;
-            se.krka.kahlua.vm.ChunkOrigin existing = origins.putIfAbsent(unique, origin);
-            if (existing == null || existing.equals(origin)) {
-                return unique;
-            }
-        }
-    }
-
-    public LuaClosure loadAndWrap(byte[] src, String chunkName, KahluaTable env,
-            se.krka.kahlua.vm.ChunkOrigin origin) {
-        return loadAndWrap(src, registerOrigin(chunkName, origin), env);
+    public LuaClosure loadAndWrap(byte[] src, String chunkName, KahluaTable env, ChunkOrigin origin) {
+        return loadAndWrap(src, origins.register(chunkName, origin), env);
     }
 
     /** Loads a chunk with lua_setfenv onto env and returns the proxy closure. */
@@ -825,21 +601,21 @@ public final class LuaState implements AutoCloseable {
         if (src.length > 0 && src[0] == 0x1B) {
             throw new RuntimeException("bytecode not supported");
         }
-        try (LuaFrame f = enter()) {
+        try (LuaScope s = enter()) {
             String name = "@" + chunkName;
             byte[] current = src;
             for (int attempt = 0; attempt < 3; attempt++) {
-                int r = LuaJit.loadBuffer(f.l, current, name);
+                int r = LuaJit.loadBuffer(s.l, current, name);
                 if (r == LuaJit.LUA_OK) {
-                    Marshal.push(f.l, this, env);
-                    LuaJit.setFenv(f.l, -2);
-                    return (LuaClosure) registry.wrapAt(f.l, -1);
+                    s.push(env);
+                    LuaJit.setFenv(s.l, -2);
+                    return (LuaClosure) registry.wrapAt(s.l, -1);
                 }
-                String message = LuaJit.toUtf8String(f.l, -1);
+                String message = LuaJit.toUtf8String(s.l, -1);
                 if (message == null) {
                     message = "pz-luajit: load error";
                 }
-                LuaJit.setTop(f.l, f.base);
+                LuaJit.setTop(s.l, s.base);
                 // D14/D15: stock Kahlua accepts Java-style float suffixes (0.0f) and
                 // Lua 5.1 unknown string escapes (\., \T). Sanitize on demand and retry.
                 String text = new String(current, StandardCharsets.UTF_8);
@@ -854,15 +630,15 @@ public final class LuaState implements AutoCloseable {
     }
 
     public void setGlobal(String name, Object v) {
-        try (LuaFrame f = enter()) {
-            Marshal.push(f.l, this, v);
-            LuaJit.setField(f.l, LuaJit.LUA_GLOBALSINDEX, name);
+        try (LuaScope s = enter()) {
+            s.push(v);
+            LuaJit.setField(s.l, LuaJit.LUA_GLOBALSINDEX, name);
         }
     }
 
     /** Releases every handle whose userdata ran __gc and every dead proxy since the last drain. */
     public int drainReleases() {
-        try (LuaFrame ignored = enter(false)) {
+        try (LuaScope ignored = enter(false)) {
             return registry.drainReleases(L);
         }
     }
@@ -879,7 +655,7 @@ public final class LuaState implements AutoCloseable {
      * directions get a Lua error instead of a frozen game.
      * ponytail: a fixed wait; a lock holder legitimately busier than that also gets the error.
      */
-    private void acquire(int[] depth) {
+    private void acquireLock(int[] depth) {
         if (lock.isHeldByCurrentThread() || depth[0] == 0) {
             lock.lock();
             depth[0]++;
@@ -897,7 +673,8 @@ public final class LuaState implements AutoCloseable {
                 + " (another thread holds that state and may be waiting on this one)");
     }
 
-    private void takeLock() {
+    /** Logs the first entry of each distinct thread when {@code -Dpzluajit.threadcheck=true} is set. */
+    private void checkThreadAccess() {
         if (THREADCHECK && loggedThreads.add(Thread.currentThread().getName())) {
             logThreadCheck();
         }

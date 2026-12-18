@@ -3,8 +3,10 @@ package se.krka.kahlua.vm;
 import pzluajit.ffi.LuaJit;
 import pzluajit.vm.LuaState;
 import pzluajit.vm.Marshal;
+import se.krka.kahlua.j2se.J2SEPlatform;
 
 import java.lang.foreign.MemorySegment;
+import java.util.Arrays;
 
 /**
  * Shadow of the stock Kahlua call frame, built over the dispatch upcall's
@@ -108,7 +110,7 @@ public class LuaCallFrame {
         Object[] cache = extraArgs;
         if (cache == null) {
             cache = new Object[nArguments - 3];
-            java.util.Arrays.fill(cache, UNSET);
+            Arrays.fill(cache, UNSET);
             extraArgs = cache;
         }
         Object v = cache[ei];
@@ -131,7 +133,7 @@ public class LuaCallFrame {
 
     /** Stock frames always carry the platform (Java functions build tables with it); the game has one. */
     public Platform getPlatform() {
-        return platform != null ? platform : se.krka.kahlua.j2se.J2SEPlatform.getInstance();
+        return platform != null ? platform : J2SEPlatform.getInstance();
     }
 
     public KahluaTable getEnvironment() {

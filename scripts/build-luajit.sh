@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Fresh export of LuaJIT/ and make into native/<target>/. Usage: build-luajit.sh <linux|windows>
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

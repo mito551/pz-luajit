@@ -5,7 +5,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PZ_GAME="${PZ_GAME:-/home/mitori/.steam/steam/steamapps/common/ProjectZomboid}"
+# shellcheck source=scripts/pz-env.sh
+source "$ROOT/scripts/pz-env.sh"
 JAVA_EXE="$PZ_GAME/jre64/bin/java.exe"
 LIB="$ROOT/lib/junit-platform-console-standalone-1.11.4.jar"
 

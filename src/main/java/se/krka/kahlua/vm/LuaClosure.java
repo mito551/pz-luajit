@@ -1,9 +1,11 @@
 package se.krka.kahlua.vm;
 
+import pzluajit.vm.LuaState;
+
 /** Proxy for a Lua function living in the native LuaJIT state. */
 public final class LuaClosure {
     public static final String PZLUAJIT = "1";
-    public final pzluajit.vm.LuaState state;
+    public final LuaState state;
     /** registry reference of the Lua function; invalid once the proxy is released. */
     public final int ref;
     /** proxy id in the state's proxy tables. */
@@ -12,7 +14,7 @@ public final class LuaClosure {
     public String debugName;
     public UpValue[] upvalues = new UpValue[0];
 
-    public LuaClosure(pzluajit.vm.LuaState state, Prototype prototype, int ref, int id) {
+    public LuaClosure(LuaState state, Prototype prototype, int ref, int id) {
         this.state = state;
         this.prototype = prototype;
         this.ref = ref;

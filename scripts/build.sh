@@ -1,8 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Compiles src/main/java to build/classes and copies resources + native libs in. The jar step comes in Task 8.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PZ_GAME="${PZ_GAME:-/home/mitori/.steam/steam/steamapps/common/ProjectZomboid}"
+# shellcheck source=scripts/pz-env.sh
+source "$ROOT/scripts/pz-env.sh"
 PZ_JAR="${PZ_JAR:-$PZ_GAME/projectzomboid.jar}"
 rm -rf "$ROOT/build/classes"
 mkdir -p "$ROOT/build/classes"

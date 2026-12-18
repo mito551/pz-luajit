@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import pzluajit.agent.AgentConfig;
 import pzluajit.agent.AgentGates;
+import pzluajit.agent.ClassSwapper;
 import pzluajit.agent.ShadowIndex;
 
 import java.nio.charset.StandardCharsets;
@@ -14,15 +15,17 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Fast in-process tests of AgentConfig and AgentGates (no child JVMs). */
+/** Fast in-process tests of AgentConfig, AgentGates, and ClassSwapper (no child JVMs). */
 class AgentGatesTest {
 
-    private static Map<String, String> indexOf(String name, byte[] bytes) throws Exception {
+    private static final byte[] SHADOW = "shadow-bytecode".getBytes(StandardCharsets.UTF_8);
+
+    private static Map<String, String> indexOf(String name, byte[] bytes) {
         return Map.of(name, ShadowIndex.hash(bytes));
     }
 
     @Test
-    void allowsWhenAllGatesPass() throws Exception {
+    void allowsWhenAllGatesPass() {
         byte[] stock = "stock-bytecode".getBytes(StandardCharsets.UTF_8);
         String cls = "se/krka/kahlua/vm/KahluaThread";
         String reason = AgentGates.abortReason(new AgentGates.Inputs(
@@ -30,50 +33,69 @@ class AgentGatesTest {
                 List.of("-Xmx4g", "-javaagent:pz-luajit.jar"),
                 indexOf(cls, stock),
                 res -> (cls + ".class").equals(res) ? stock : null,
+                name -> cls.equals(name) ? SHADOW : null,
                 List.of("java/lang/Object", "pzluajit/PreMain")));
         assertNull(reason);
     }
 
     @Test
-    void abortsOnKillSwitch() throws Exception {
+    void abortsOnKillSwitch() {
         String reason = AgentGates.abortReason(new AgentGates.Inputs(
-                false, List.of(), Map.of(), res -> null, List.of()));
+                false, List.of(), Map.of(), res -> null, name -> null, List.of()));
         assertEquals("disabled by pz-luajit.properties", reason);
     }
 
     @Test
-    void abortsOnAotArguments() throws Exception {
+    void abortsOnAotArguments() {
         for (String flag : List.of("-XX:AOTCache=foo.aot", "-XX:AOTCacheOutput=bar.aot")) {
             String reason = AgentGates.abortReason(new AgentGates.Inputs(
-                    true, List.of("-Xmx4g", flag), Map.of(), res -> null, List.of()));
+                    true, List.of("-Xmx4g", flag), Map.of(), res -> null, name -> null, List.of()));
             assertTrue(reason.contains("AOT argument present (" + flag + ")"), reason);
         }
     }
 
     @Test
-    void abortsWhenStockClassMissing() throws Exception {
+    void abortsWhenStockClassMissing() {
         String cls = "se/krka/kahlua/vm/KahluaThread";
         String reason = AgentGates.abortReason(new AgentGates.Inputs(
-                true, List.of(), Map.of(cls, "deadbeef"), res -> null, List.of()));
+                true, List.of(), Map.of(cls, "deadbeef"), res -> null, name -> SHADOW, List.of()));
         assertTrue(reason.contains("stock class missing: " + cls), reason);
     }
 
     @Test
-    void abortsWhenStockHashDiffers() throws Exception {
+    void abortsWhenStockHashDiffers() {
         String cls = "se/krka/kahlua/vm/KahluaThread";
         byte[] actual = "different-bytes".getBytes(StandardCharsets.UTF_8);
         String reason = AgentGates.abortReason(new AgentGates.Inputs(
-                true, List.of(), Map.of(cls, "0000"), res -> actual, List.of()));
+                true, List.of(), Map.of(cls, "0000"), res -> actual, name -> SHADOW, List.of()));
         assertTrue(reason.contains("stock class changed: " + cls), reason);
     }
 
     @Test
-    void abortsWhenShadowClassLoadedTooEarly() throws Exception {
+    void abortsWhenShadowClassMissingFromJar() {
         byte[] stock = "stock-bytecode".getBytes(StandardCharsets.UTF_8);
         String cls = "se/krka/kahlua/vm/KahluaThread";
         String reason = AgentGates.abortReason(new AgentGates.Inputs(
-                true, List.of(), indexOf(cls, stock), res -> stock, List.of("java/lang/String", cls)));
+                true, List.of(), indexOf(cls, stock), res -> stock, name -> null, List.of()));
+        assertTrue(reason.contains("shadow class missing from jar: " + cls), reason);
+    }
+
+    @Test
+    void abortsWhenShadowClassLoadedTooEarly() {
+        byte[] stock = "stock-bytecode".getBytes(StandardCharsets.UTF_8);
+        String cls = "se/krka/kahlua/vm/KahluaThread";
+        String reason = AgentGates.abortReason(new AgentGates.Inputs(
+                true, List.of(), indexOf(cls, stock), res -> stock, name -> SHADOW, List.of("java/lang/String", cls)));
         assertTrue(reason.contains("loaded too early") && reason.contains(cls), reason);
+    }
+
+    @Test
+    void classSwapperReturnsPreloadedShadowBytes() {
+        String cls = "se/krka/kahlua/vm/KahluaThread";
+        ClassSwapper swapper = new ClassSwapper(Map.of(cls, SHADOW));
+        assertArrayEquals(SHADOW, swapper.transform(ClassLoader.getSystemClassLoader(), cls, null, null, null));
+        assertNull(swapper.transform(ClassLoader.getSystemClassLoader(), "java/lang/String", null, null, null));
+        assertNull(swapper.transform(ClassLoader.getSystemClassLoader(), cls, Object.class, null, null));
     }
 
     @Test

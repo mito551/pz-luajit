@@ -79,6 +79,8 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle LUA_PUSHCCLOSURE = down("lua_pushcclosure",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle LUA_PUSHLIGHTUSERDATA = down("lua_pushlightuserdata",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
 
     private static final MethodHandle LUA_NEWUSERDATA = down("lua_newuserdata",
             FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
@@ -113,6 +115,20 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
 
     private static final int SCRATCH_CAP = 4096;
+
+    /** Byte layout of a Java Handle userdata payload: two 32-bit ints {@code (id, gen)}. */
+    private static final long USERDATA_ID_OFFSET = 0L;
+    private static final long USERDATA_GEN_OFFSET = ValueLayout.JAVA_INT.byteSize();
+    private static final long USERDATA_HANDLE_BYTES = ValueLayout.JAVA_INT.byteSize() * 2L;
+
+    /** Value carrier for the {@code (id, gen)} pair stored inside a Lua userdata handle. */
+    public record UserdataHandle(int id, int gen) {
+        public UserdataHandle {
+            if (id < 0) {
+                throw new IllegalArgumentException("pz-luajit: negative handle id " + id);
+            }
+        }
+    }
 
     /** Per-thread reusable native scratch memory (GC-managed via Arena.ofAuto) to avoid per-call Arena/malloc. */
     private static final class Scratch {
@@ -287,9 +303,9 @@ public final class LuaJit {
         }
     }
 
-    /** Reads the owning lua_State pointer stored in upvalue 1 of a bridge C closure. */
+    /** Reads the owning lua_State pointer stored as lightuserdata in upvalue 1 of a bridge C closure. */
     public static long upvalueStateAddress(MemorySegment l) {
-        return (long) toNumber(l, LUA_UPVALUEINDEX1);
+        return toUserdata(l, LUA_UPVALUEINDEX1).address();
     }
 
     // ---- Push & codecs ----
@@ -339,25 +355,24 @@ public final class LuaJit {
     }
 
     public static void pushString(MemorySegment l, String s) {
-        int len = s.length();
-        if (len <= SCRATCH_CAP) {
-            MemorySegment seg = SCRATCH.get().buf;
-            for (int i = 0; i < len; i++) {
-                char c = s.charAt(i);
-                if (c >= 0x80) {
-                    pushBytes(l, s.getBytes(StandardCharsets.UTF_8));
-                    return;
-                }
-                seg.set(ValueLayout.JAVA_BYTE, i, (byte) c);
-            }
+        MemorySegment ascii = copyAsciiToScratch(s, false);
+        if (ascii != null) {
             try {
-                LUA_PUSHLSTRING.invokeExact(l, seg, (long) len);
+                LUA_PUSHLSTRING.invokeExact(l, ascii, (long) s.length());
                 return;
             } catch (Throwable t) {
                 throw wrap(t);
             }
         }
         pushBytes(l, s.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static void pushLightUserdata(MemorySegment l, MemorySegment ptr) {
+        try {
+            LUA_PUSHLIGHTUSERDATA.invokeExact(l, ptr);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
     }
 
     public static void pushCClosure(MemorySegment l, MemorySegment fn, int nupvalues) {
@@ -368,34 +383,38 @@ public final class LuaJit {
         }
     }
 
-    /** Allocates an 8-byte userdata on the Lua stack storing {@code (id, gen)}. */
-    public static MemorySegment newUserdataHandle(MemorySegment l, int id, int gen) {
+    /** Allocates a userdata on the Lua stack storing {@code handle}'s {@code (id, gen)} pair. */
+    public static MemorySegment newUserdataHandle(MemorySegment l, UserdataHandle handle) {
         try {
-            MemorySegment ud = (MemorySegment) LUA_NEWUSERDATA.invokeExact(l, 8L);
-            MemorySegment view = ud.reinterpret(8);
-            view.set(ValueLayout.JAVA_INT, 0, id);
-            view.set(ValueLayout.JAVA_INT, 4, gen);
+            MemorySegment ud = (MemorySegment) LUA_NEWUSERDATA.invokeExact(l, USERDATA_HANDLE_BYTES);
+            MemorySegment view = ud.reinterpret(USERDATA_HANDLE_BYTES);
+            view.set(ValueLayout.JAVA_INT, USERDATA_ID_OFFSET, handle.id());
+            view.set(ValueLayout.JAVA_INT, USERDATA_GEN_OFFSET, handle.gen());
             return ud;
         } catch (Throwable t) {
             throw wrap(t);
         }
     }
 
-    /** Reads the 4-byte handle id from a non-null userdata segment. */
-    public static int readUserdataInt(MemorySegment ud) {
-        return ud.reinterpret(4).get(ValueLayout.JAVA_INT, 0);
-    }
-
-    /** Reads the 4-byte handle id from userdata at stack slot {@code idx}, or -1 if null. */
+    /** Reads the handle id from userdata at stack slot {@code idx}, or -1 if null. Zero-allocation hot path. */
     public static int readUserdataIntAt(MemorySegment l, int idx) {
         MemorySegment ud = toUserdata(l, idx);
-        return ud.address() == 0 ? -1 : ud.reinterpret(4).get(ValueLayout.JAVA_INT, 0);
+        return ud.address() == 0 ? -1 : ud.reinterpret(USERDATA_HANDLE_BYTES).get(ValueLayout.JAVA_INT, USERDATA_ID_OFFSET);
     }
 
-    /** Reads the 4-byte handle generation from userdata at stack slot {@code idx}, or -1 if null. */
-    public static int readUserdataGenAt(MemorySegment l, int idx) {
+    /** Reads the {@code (id, gen)} handle from userdata at stack slot {@code idx}, or null if missing/invalid. */
+    public static UserdataHandle readUserdataHandleAt(MemorySegment l, int idx) {
         MemorySegment ud = toUserdata(l, idx);
-        return ud.address() == 0 ? -1 : ud.reinterpret(8).get(ValueLayout.JAVA_INT, 4);
+        if (ud.address() == 0) {
+            return null;
+        }
+        MemorySegment view = ud.reinterpret(USERDATA_HANDLE_BYTES);
+        int id = view.get(ValueLayout.JAVA_INT, USERDATA_ID_OFFSET);
+        if (id < 0) {
+            return null;
+        }
+        int gen = view.get(ValueLayout.JAVA_INT, USERDATA_GEN_OFFSET);
+        return new UserdataHandle(id, gen);
     }
 
     // ---- Tables, metatables, registry & chunks ----
@@ -424,6 +443,11 @@ public final class LuaJit {
         }
     }
 
+    /** Pushes the Lua value stored at registry reference {@code ref}. */
+    public static void pushRegistryRef(MemorySegment l, int ref) {
+        rawGetI(l, LUA_REGISTRYINDEX, ref);
+    }
+
     public static void rawSet(MemorySegment l, int idx) {
         try {
             LUA_RAWSET.invokeExact(l, idx);
@@ -442,23 +466,10 @@ public final class LuaJit {
 
     public static void setField(MemorySegment l, int tableIdx, String name) {
         try {
-            int len = name.length();
-            if (len < SCRATCH_CAP) {
-                MemorySegment seg = SCRATCH.get().buf;
-                boolean ascii = true;
-                for (int i = 0; i < len; i++) {
-                    char c = name.charAt(i);
-                    if (c >= 0x80) {
-                        ascii = false;
-                        break;
-                    }
-                    seg.set(ValueLayout.JAVA_BYTE, i, (byte) c);
-                }
-                if (ascii) {
-                    seg.set(ValueLayout.JAVA_BYTE, len, (byte) 0);
-                    LUA_SETFIELD.invokeExact(l, tableIdx, seg);
-                    return;
-                }
+            MemorySegment ascii = copyAsciiToScratch(name, true);
+            if (ascii != null) {
+                LUA_SETFIELD.invokeExact(l, tableIdx, ascii);
+                return;
             }
             try (Arena arena = Arena.ofConfined()) {
                 MemorySegment cname = cstr(arena, name.getBytes(StandardCharsets.UTF_8));
@@ -533,6 +544,27 @@ public final class LuaJit {
         } catch (Throwable t) {
             throw wrap(t);
         }
+    }
+
+    /** Copies an ASCII string into thread-local scratch memory if it fits, or returns null. */
+    private static MemorySegment copyAsciiToScratch(String s, boolean nullTerminate) {
+        int len = s.length();
+        int limit = nullTerminate ? SCRATCH_CAP - 1 : SCRATCH_CAP;
+        if (len > limit) {
+            return null;
+        }
+        MemorySegment seg = SCRATCH.get().buf;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c >= 0x80) {
+                return null;
+            }
+            seg.set(ValueLayout.JAVA_BYTE, i, (byte) c);
+        }
+        if (nullTerminate) {
+            seg.set(ValueLayout.JAVA_BYTE, len, (byte) 0);
+        }
+        return seg;
     }
 
     private static MemorySegment cstr(Arena arena, byte[] bytes) {

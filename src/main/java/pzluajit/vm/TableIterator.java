@@ -2,6 +2,9 @@ package pzluajit.vm;
 
 import se.krka.kahlua.j2se.KahluaTableImpl;
 import se.krka.kahlua.vm.KahluaTableIterator;
+import se.krka.kahlua.vm.LuaCallFrame;
+
+import java.util.Objects;
 
 /** Snapshot-keys, live-values iterator over a Lua-backed table. Top-level so the
  *  swapped KahluaTableImpl carries no nestmates (the game jar's stock KahluaTableImpl$1
@@ -14,7 +17,7 @@ public final class TableIterator implements KahluaTableIterator {
     private int keyIndex;
 
     public TableIterator(KahluaTableImpl t, Object[] keys) {
-        this.t = java.util.Objects.requireNonNull(t);
+        this.t = Objects.requireNonNull(t);
         this.keys = keys;
     }
 
@@ -42,7 +45,7 @@ public final class TableIterator implements KahluaTableIterator {
     }
 
     @Override
-    public int call(se.krka.kahlua.vm.LuaCallFrame frame, int n) {
+    public int call(LuaCallFrame frame, int n) {
         if (advance()) {
             return frame.push(getKey(), getValue());
         }

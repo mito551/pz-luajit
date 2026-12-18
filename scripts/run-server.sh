@@ -44,7 +44,9 @@ fi
 # Dedicated-server layout: cwd is java/ (stdlib.lua + projectzomboid.jar live
 # there, as in the stock ProjectZomboid64.json); agent paths resolve from cwd.
 AGENT_SRC="$ROOT/build/pz-luajit-server.jar"; [[ -f "$AGENT_SRC" ]] || AGENT_SRC="$ROOT/build/pz-luajit.jar"; cp -f "$AGENT_SRC" "$DIR/pz-luajit.jar"
-ZB="${PZ_ZOMBIE_BUDDY:-${PZ_GAME:-/home/mitori/.steam/steam/steamapps/common/ProjectZomboid}/ZombieBuddy.jar}"
+# shellcheck source=scripts/pz-env.sh
+source "$ROOT/scripts/pz-env.sh"
+ZB="${PZ_ZOMBIE_BUDDY:-$PZ_GAME/ZombieBuddy.jar}"
 if [[ -f "$ZB" ]]; then
   cp -f "$ZB" "$DIR/ZombieBuddy.jar"
 fi

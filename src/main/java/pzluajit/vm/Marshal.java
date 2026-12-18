@@ -99,6 +99,6 @@ public final class Marshal {
         if (proxyState != s) {
             throw new IllegalStateException("pz-luajit: a Lua function or coroutine cannot cross into another Lua state");
         }
-        LuaJit.rawGetI(l, LuaJit.LUA_REGISTRYINDEX, ref);
+        LuaJit.pushRegistryRef(l, ref);
     }
 }

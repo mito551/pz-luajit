@@ -2,13 +2,15 @@
 # Writes docs/consumed-kahlua-api.md: every field/method of a shadow-set class
 # referenced from outside the shadow set. Sources: game classes, stock Kahlua
 # (integration/converter need VM-core members), ZombieBuddy, mod jars.
-set -u
-cd "$(dirname "$0")/.."
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+# shellcheck source=scripts/pz-env.sh
+source "$ROOT/scripts/pz-env.sh"
 GAME_CLASSES=build/game-classes
 OUT=docs/consumed-kahlua-api.md
 WORK=build/api-diff
 rm -rf "$WORK"; mkdir -p "$WORK"
-PZ_GAME=${PZ_GAME:-/home/mitori/.steam/steam/steamapps/common/ProjectZomboid}
 
 # the 9 shadow classes (FQN, dot-separated)
 SHADOWS=(
@@ -33,19 +35,19 @@ INERT_NAMES="step|stepInto|reset|lastLine|lastCallFrameIdx|debugOwnerThread|brea
 # game: non-Kahlua classes in the extracted game jar that reference kahlua/luaj
 game_list=$(grep -rlE 'se/krka/kahlua|org/luaj' "$GAME_CLASSES" 2>/dev/null \
   | grep -vE "$GAME_CLASSES/(se/krka/kahlua|org/luaj)/" \
-  | sed "s|$GAME_CLASSES/||; s|\.class$||; s|/|.|g" | sort)
+  | sed "s|$GAME_CLASSES/||; s|\.class$||; s|/|.|g" | sort || true)
 # kahlua-stock: all Kahlua classes except the shadow set
 kahlua_list=$(cd "$GAME_CLASSES" && find se/krka/kahlua org/luaj -name '*.class' 2>/dev/null \
   | sed 's|\.class$||; s|/|.|g' | sort | while read -r c; do
-      is_shadow "$c" || echo "$c"; done)
+      is_shadow "$c" || echo "$c"; done || true)
 # zombiebuddy: every class in the jar
 zb_list=$(unzip -l "$PZ_GAME/ZombieBuddy.jar" 2>/dev/null | awk '/\.class$/ && !/META-INF/ {print $4}' \
-  | sed 's|\.class$||; s|/|.|g' | sort -u)
+  | sed 's|\.class$||; s|/|.|g' | sort -u || true)
 # mods: media/java jars under mods and workshop
-mod_jars=$(find ~/Zomboid/mods/*/ "$PZ_GAME/../../../workshop/content/108600/"*/ -path '*/media/java/*.jar' 2>/dev/null)
+mod_jars=$(find ~/Zomboid/mods/*/ "$PZ_GAME/../../../workshop/content/108600/"*/ -path '*/media/java/*.jar' 2>/dev/null || true)
 mod_list=$(for j in $mod_jars; do
   unzip -l "$j" 2>/dev/null | awk '/\.class$/ && !/META-INF/ {print $4}'
-  done | sed 's|\.class$||; s|/|.|g' | sort -u | head -2000)
+  done | sed 's|\.class$||; s|/|.|g' | sort -u | head -2000 || true)
 
 collect() { # $1=group label, $2=classpath, $3=class list
   local label="$1" cp="$2"
@@ -64,14 +66,16 @@ collect() { # $1=group label, $2=classpath, $3=class list
         owner = substr(pre, 1, i-1); name = substr(pre, i+1)
         gsub(/\//, ".", owner)
         print g "|" kind "|" owner "|" name "|" desc
-      }'
+      }' || true
 }
 
 # collect into raw files per group
 collect game "$GAME_CLASSES" "$game_list" > "$WORK/game.raw" &
 collect kahlua-stock "$GAME_CLASSES" "$kahlua_list" > "$WORK/kahlua.raw" &
 collect zombiebuddy "$PZ_GAME/ZombieBuddy.jar" "$zb_list" > "$WORK/zb.raw" &
-[ -n "$mod_list" ] && collect mods "$(echo "$mod_jars" | tr '\n' ':')" "$mod_list" > "$WORK/mods.raw" &
+if [ -n "$mod_list" ]; then
+  collect mods "$(echo "$mod_jars" | tr '\n' ':')" "$mod_list" > "$WORK/mods.raw" &
+fi
 wait
 
 cat "$WORK"/*.raw 2>/dev/null | sort -u -t'|' -k2,2 -k3,3 -k4,4 -k5,5 > "$WORK/all.raw"
@@ -102,5 +106,4 @@ echo "game group: $game_kahlua_rows rows over $game_kahlua_owners Kahlua owners 
     echo "| $kind | $owner | $name | $desc | $group | $status |"
   done < "$WORK/all.raw"
 } > "$OUT"
-rows=$(grep -c '^| ' "$OUT")
-echo "wrote $OUT ($(grep -cE '^\| (Method|Field|Interface)' "$OUT") shadow rows)"
+echo "wrote $OUT ($(grep -cE '^\| (Method|Field|Interface)' "$OUT" || true) shadow rows)"

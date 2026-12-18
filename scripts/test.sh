@@ -1,8 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Runs the JUnit suite. cwd inside the JVM is $PZ_GAME (the Kahlua oracle and stdlib.lua need it).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PZ_GAME="${PZ_GAME:-/home/mitori/.steam/steam/steamapps/common/ProjectZomboid}"
+# shellcheck source=scripts/pz-env.sh
+source "$ROOT/scripts/pz-env.sh"
 JAVA="${JAVA:-/usr/bin/java}"
 JUNIT_VERSION=1.11.4
 LIB="$ROOT/lib/junit-platform-console-standalone-$JUNIT_VERSION.jar"

@@ -4,15 +4,18 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
+import java.nio.charset.StandardCharsets;
 
+import pzluajit.vm.LuaException;
+import pzluajit.vm.LuaState;
+import se.krka.kahlua.j2se.KahluaTableImpl;
 import se.krka.kahlua.vm.ChunkOrigin;
 import se.krka.kahlua.vm.JavaFunction;
+import se.krka.kahlua.vm.KahluaException;
 import se.krka.kahlua.vm.KahluaTable;
+import se.krka.kahlua.vm.KahluaUtil;
 import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
-import se.krka.kahlua.vm.KahluaUtil;
-
-import pzluajit.vm.LuaState;
 
 /**
  * LuaJIT-backed LuaCompiler: loadstring loads through luaL_loadbuffer and
@@ -51,13 +54,13 @@ public class LuaCompiler implements JavaFunction {
 
     public static LuaClosure loadstring(String src, String name, KahluaTable env, ChunkOrigin origin)
             throws IOException {
-        byte[] bytes = src.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        LuaState s = ((se.krka.kahlua.j2se.KahluaTableImpl) env).state;
+        byte[] bytes = src.getBytes(StandardCharsets.UTF_8);
+        LuaState s = ((KahluaTableImpl) env).state;
         try {
             return s.loadAndWrap(bytes, name, env, origin);
-        } catch (pzluajit.vm.LuaException e) {
+        } catch (LuaException e) {
             // stock LexState.compile throws KahluaException for syntax errors
-            throw new se.krka.kahlua.vm.KahluaException(e.getMessage());
+            throw new KahluaException(e.getMessage());
         }
     }
 
@@ -103,7 +106,7 @@ public class LuaCompiler implements JavaFunction {
             LuaClosure closure;
             if (input instanceof Reader reader) {
                 closure = loadis(reader, chunkName, frame.getEnvironment(), callerOrigin(frame));
-            } else if (input instanceof java.io.InputStream is) {
+            } else if (input instanceof InputStream is) {
                 closure = loadis(new InputStreamReader(is), chunkName, frame.getEnvironment(), callerOrigin(frame));
             } else {
                 KahluaUtil.fail("cannot load from " + input.getClass());

@@ -55,7 +55,7 @@ public final class Libs {
             TableLib.register(platform, scratch);
             LuaCompiler.register(scratch);
 
-            state.rebuildEnvironment(scratch);
+            state.bridge.rebuildEnvironment(scratch);
             KahluaTable globals = state.globals();
 
             byte[] stdlib;

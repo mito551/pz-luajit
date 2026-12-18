@@ -11,6 +11,8 @@ import java.util.Map.Entry;
 import java.util.Set;
 
 import pzluajit.vm.LuaState;
+import pzluajit.vm.TableDelegate;
+import pzluajit.vm.TableIterator;
 import pzluajit.vm.TableWireCodec;
 
 import se.krka.kahlua.vm.KahluaTable;
@@ -33,7 +35,7 @@ public final class KahluaTableImpl implements KahluaTable {
     /** proxy id in the state's proxy tables; -1 until assigned. */
     public int id;
 
-    public final Map<Object, Object> delegate = new pzluajit.vm.TableDelegate(this);
+    public final Map<Object, Object> delegate = new TableDelegate(this);
 
     private KahluaTable reloadReplace;
 
@@ -47,18 +49,18 @@ public final class KahluaTableImpl implements KahluaTable {
     /** Stock constructor: creates a new Lua table in the current state and copies the map in. */
     public KahluaTableImpl(Map<Object, Object> m) {
         this(LuaState.currentOrFallback(), -1, -1);
-        state.initTableFromMap(this, m);
+        state.tables.initFromMap(this, m);
     }
 
-    public void setMetatable(KahluaTable mt) { state.tableSetMetatable(this, mt); }
-    public KahluaTable getMetatable() { return state.tableGetMetatable(this); }
+    public void setMetatable(KahluaTable mt) { state.tables.setMetatable(this, mt); }
+    public KahluaTable getMetatable() { return state.tables.getMetatable(this); }
 
     public int size() {
-        return state.tableSize(this);
+        return state.tables.size(this);
     }
 
     public boolean isEmpty() {
-        return state.tableIsEmpty(this);
+        return state.tables.isEmpty(this);
     }
 
     public void rawset(Object key, Object value) {
@@ -66,7 +68,7 @@ public final class KahluaTableImpl implements KahluaTable {
             reloadReplace.rawset(key, value);
             return;
         }
-        state.tableRawSet(this, key, value);
+        state.tables.rawSet(this, key, value);
     }
 
     public void rawset(int key, Object value) {
@@ -74,17 +76,17 @@ public final class KahluaTableImpl implements KahluaTable {
             reloadReplace.rawset(key, value);
             return;
         }
-        state.tableRawSetInt(this, key, value);
+        state.tables.rawSetInt(this, key, value);
     }
 
     public Object rawget(Object key) {
         if (reloadReplace != null) return reloadReplace.rawget(key);
-        return state.tableRawGetWithMetatable(this, key);
+        return state.tables.rawGetWithMetatable(this, key);
     }
 
     public Object rawget(int key) {
         if (reloadReplace != null) return reloadReplace.rawget(key);
-        return state.tableRawGetIntWithMetatable(this, key);
+        return state.tables.rawGetIntWithMetatable(this, key);
     }
 
     public String rawgetStr(Object key) { return (String) rawget(key); }
@@ -120,11 +122,11 @@ public final class KahluaTableImpl implements KahluaTable {
     }
 
     public KahluaTableIterator iterator() {
-        return new pzluajit.vm.TableIterator(this, keySnapshot().toArray());
+        return new TableIterator(this, keySnapshot().toArray());
     }
 
     public void wipe() {
-        state.tableWipe(this);
+        state.tables.wipe(this);
     }
 
     public String getString(String key) { return (String) rawget(key); }
@@ -178,7 +180,7 @@ public final class KahluaTableImpl implements KahluaTable {
     // ------------------------------------------------------------------ internals
 
     private List<Object> keySnapshot() {
-        return state.tableKeySnapshot(this);
+        return state.tables.keySnapshot(this);
     }
 
     public Set<Entry<Object, Object>> entrySet() {

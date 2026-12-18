@@ -39,18 +39,19 @@ public final class PreMain {
         AgentConfig config = AgentConfig.loadDefault();
         List<String> jvmArgs = collectJvmArgs();
         Map<String, String> index = config.enabled() ? ShadowIndex.read() : Collections.emptyMap();
+        Map<String, byte[]> shadowBytes = config.enabled() ? ShadowIndex.loadAll(index) : Collections.emptyMap();
         List<String> loaded = new ArrayList<>();
         for (Class<?> c : inst.getAllLoadedClasses()) {
             loaded.add(c.getName().replace('.', '/'));
         }
         String abort = AgentGates.abortReason(new AgentGates.Inputs(
-                config.enabled(), jvmArgs, index, PreMain::readSystemResource, loaded));
+                config.enabled(), jvmArgs, index, PreMain::readSystemResource, shadowBytes::get, loaded));
         if (abort != null) {
             AgentLog.log(abort);
             mark(false, abort);
             return;
         }
-        inst.addTransformer(new ClassSwapper(index), false);
+        inst.addTransformer(new ClassSwapper(shadowBytes), false);
         AgentLog.log("registered: " + index.size() + " classes");
         mark(true, null);
         Thread t = new Thread(() -> verifyLater(inst), "pz-luajit-verifier");

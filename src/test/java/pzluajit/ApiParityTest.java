@@ -23,7 +23,7 @@ class ApiParityTest {
     private static List<Row> rows() throws Exception {
         Path doc = Paths.get(System.getProperty("user.dir")).resolve("docs/consumed-kahlua-api.md");
         if (!Files.exists(doc)) {
-            doc = repoRoot().resolve("docs/consumed-kahlua-api.md");
+            doc = TestPaths.repoRoot().resolve("docs/consumed-kahlua-api.md");
         }
         List<Row> out = new ArrayList<>();
         for (String line : Files.readAllLines(doc)) {
@@ -45,20 +45,12 @@ class ApiParityTest {
         }
     }
 
-    private static Path repoRoot() throws Exception {
-        Path loc = Paths.get(ApiParityTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-        // build/test-classes -> build -> repo root
-        return loc.getParent() != null && loc.getParent().getParent() != null
-                ? loc.getParent().getParent()
-                : Paths.get(".");
-    }
-
     private static final URLClassLoader STOCK = buildStock();
 
     private static URLClassLoader buildStock() {
         try {
             return new URLClassLoader(
-                    new java.net.URL[] { repoRootUnchecked().resolve("build/game-classes").toUri().toURL() },
+                    new java.net.URL[] { TestPaths.repoRoot().resolve("build/game-classes").toUri().toURL() },
                     ApiParityTest.class.getClassLoader()) {
                 @Override
                 protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
@@ -76,10 +68,6 @@ class ApiParityTest {
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
-    }
-
-    private static Path repoRootUnchecked() {
-        try { return repoRoot(); } catch (Exception e) { throw new RuntimeException(e); }
     }
 
     private static int rank(int mods) {
@@ -170,9 +158,8 @@ class ApiParityTest {
 
     @Test
     void shapeCheckPasses() throws Exception {
-        Path root = repoRoot();
-        Path jar = Paths.get(System.getenv().getOrDefault("PZ_GAME",
-                "/home/mitori/.steam/steam/steamapps/common/ProjectZomboid")).resolve("projectzomboid.jar");
+        Path root = TestPaths.repoRoot();
+        Path jar = TestPaths.pzGame().resolve("projectzomboid.jar");
         Process p = new ProcessBuilder("java", root.resolve("tools/ShapeCheck.java").toString(),
                 jar.toString(),
                 root.resolve("build/classes/se/krka/kahlua/j2se/J2SEPlatform.class").toString(),

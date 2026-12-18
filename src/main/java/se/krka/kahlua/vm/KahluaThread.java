@@ -6,7 +6,9 @@ import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.HashMap;
 
+import pzluajit.vm.LuaFailure;
 import pzluajit.vm.LuaState;
+import se.krka.kahlua.j2se.KahluaTableImpl;
 
 /**
  * LuaJIT-backed shadow class for the Kahlua VM thread. The real interpreter lives
@@ -54,7 +56,7 @@ public class KahluaThread {
         this.out = (out != null) ? out : luaLog();
         this.platform = platform;
         this.environment = environment;
-        this.state = ((se.krka.kahlua.j2se.KahluaTableImpl) environment).state;
+        this.state = ((KahluaTableImpl) environment).state;
         this.currentCoroutine = state.rootCoroutine();
         // stock stdlib (BaseLib print/pcall/...) resolves the thread via frame.getThread()
         state.currentKahluaThread = this;
@@ -111,7 +113,7 @@ public class KahluaThread {
     }
 
     public void doStacktraceProper() {
-        pzluajit.vm.LuaFailure f = state.lastFailure();
+        LuaFailure f = state.lastFailure();
         if (currentError == null || f == null) {
             return;
         }
@@ -125,7 +127,7 @@ public class KahluaThread {
 
     /** Sets currentfile/currentLine/lastCallFrame from the last failed call's trace. */
     private void recordErrorState() {
-        pzluajit.vm.LuaFailure f = state.lastFailure();
+        LuaFailure f = state.lastFailure();
         if (f == null || f.topFrame() == null) {
             return;
         }
@@ -166,7 +168,7 @@ public class KahluaThread {
 
     public Object tableget(Object table, Object key) {
         try {
-            return state.tableGet(table, key);
+            return state.tables.get(table, key);
         } catch (RuntimeException e) {
             startErrorMessage();
             doStacktraceProper(lastCallFrame);
@@ -176,7 +178,7 @@ public class KahluaThread {
     }
 
     public void tableSet(Object table, Object key, Object value) {
-        state.tableSet(table, key, value);
+        state.tables.set(table, key, value);
     }
 
     public void setmetatable(Object object, KahluaTable metatable) {
@@ -208,7 +210,7 @@ public class KahluaThread {
     }
 
     public KahluaTable getClassMetatable(Class<?> clazz) {
-        return state.classMetatableFor(clazz);
+        return state.classMetatables.forClass(clazz);
     }
 
     public Object[] pcall(Object function, Object[] arguments) {
@@ -262,7 +264,7 @@ public class KahluaThread {
 
     private Boolean unwrapPcallBoolean(Object r) {
         if (r == LuaState.PCALL_ERROR_MARKER) {
-            pzluajit.vm.LuaFailure f = state.lastFailure();
+            LuaFailure f = state.lastFailure();
             countErrorMsg(f != null ? f.message() : null);
             return null;
         }
@@ -280,7 +282,7 @@ public class KahluaThread {
     private void countErrorMsg(Object errMsg) {
         recordErrorState();
         startErrorMessage();
-        pzluajit.vm.LuaFailure f = state.lastFailure();
+        LuaFailure f = state.lastFailure();
         if (errMsg != null && (f == null || f.message() == null)) {
             currentError.append(errMsg).append('\n');   // the pcall's own error value when no decoded failure carries it
         }
