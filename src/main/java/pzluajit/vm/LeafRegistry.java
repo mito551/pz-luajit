@@ -25,6 +25,7 @@ import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -32,16 +33,32 @@ import java.util.concurrent.ConcurrentHashMap;
  * static FFI-traceable Panama upcall dispatch table.
  *
  * <p>Methods certified here contain zero calls that can re-enter {@code lua_State* L}
- * (no invokes except pure {@code java.lang.Math} / {@code zombie.core.math.PZMath}),
- * allowing LuaJIT to JIT-compile surrounding Lua loops directly across Java calls
- * without aborting traces on NYI C functions.
+ * (no invokes except pure math / primitive-boxing helpers), allowing LuaJIT to
+ * JIT-compile surrounding Lua loops directly across Java calls without aborting traces.
+ * Non-final classes and methods (e.g. {@code IsoObject}, {@code IsoMovingObject},
+ * {@code IsoGameCharacter}, {@code UIElement}) are supported soundly via a 1-entry
+ * monomorphic receiver-class cache backed by per-subclass override verification.
  */
 final class LeafRegistry {
-    static final int KIND_0D = 0; // (self) -> double/float/int
-    static final int KIND_1D = 1; // (self, num) -> double/float/int
-    static final int KIND_2D = 2; // (self, num, num) -> double/float/int
-    static final int KIND_4D = 4; // (self, num, num, num, num) -> double/float/int
-    static final int KIND_0B = 5; // (self) -> boolean
+    static final int KIND_0D = 0; // (self) -> numeric / boxed Number
+    static final int KIND_1D = 1; // (self, num) -> numeric / boxed Number
+    static final int KIND_2D = 2; // (self, num, num) -> numeric / boxed Number
+    static final int KIND_4D = 4; // (self, num, num, num, num) -> numeric / boxed Number
+    static final int KIND_0B = 5; // (self) -> boolean / boxed Boolean
+
+    private static final Set<String> PURE_OWNERS = Set.of(
+            "java/lang/Math",
+            "java/lang/StrictMath",
+            "zombie/core/math/PZMath",
+            "zombie/core/BoxedStaticValues",
+            "java/lang/Double",
+            "java/lang/Float",
+            "java/lang/Integer",
+            "java/lang/Long",
+            "java/lang/Short",
+            "java/lang/Byte",
+            "java/lang/Boolean",
+            "java/lang/Number");
 
     private static final int MAX_LEAVES = 65536;
     private static final LeafEntry[] ENTRIES = new LeafEntry[MAX_LEAVES];
@@ -51,11 +68,20 @@ final class LeafRegistry {
     private static final Object LOCK = new Object();
 
     private static final Map<Method, LeafSpec> METHOD_CACHE = new ConcurrentHashMap<>();
-    private static final LeafSpec NOT_LEAF = new LeafSpec(-1, null, null, null, false, false, false, false);
+    private static final LeafSpec NOT_LEAF = new LeafSpec(-1, null, null, null, true);
 
     private static final Field CALLER_FIELD;
     private static final Field MC_METHOD_FIELD;
     private static final Field MC_HAS_SELF_FIELD;
+
+    private static final MethodHandle MH_D2I;
+    private static final MethodHandle MH_D2F;
+    private static final MethodHandle MH_D2L;
+    private static final MethodHandle MH_D2S;
+    private static final MethodHandle MH_D2B;
+    private static final MethodHandle MH_UNBOX_NUM;
+    private static final MethodHandle MH_BOOL2I;
+    private static final MethodHandle MH_BOXED_BOOL2I;
 
     private static volatile boolean stubsInstalled;
 
@@ -74,33 +100,99 @@ final class LeafRegistry {
         CALLER_FIELD = cf;
         MC_METHOD_FIELD = mf;
         MC_HAS_SELF_FIELD = sf;
+        try {
+            MethodHandles.Lookup lk = MethodHandles.lookup();
+            MH_D2I = lk.findStatic(LeafRegistry.class, "d2i", MethodType.methodType(int.class, double.class));
+            MH_D2F = lk.findStatic(LeafRegistry.class, "d2f", MethodType.methodType(float.class, double.class));
+            MH_D2L = lk.findStatic(LeafRegistry.class, "d2l", MethodType.methodType(long.class, double.class));
+            MH_D2S = lk.findStatic(LeafRegistry.class, "d2s", MethodType.methodType(short.class, double.class));
+            MH_D2B = lk.findStatic(LeafRegistry.class, "d2b", MethodType.methodType(byte.class, double.class));
+            MH_UNBOX_NUM = lk.findStatic(LeafRegistry.class, "unboxNum", MethodType.methodType(double.class, Number.class));
+            MH_BOOL2I = lk.findStatic(LeafRegistry.class, "bool2i", MethodType.methodType(int.class, boolean.class));
+            MH_BOXED_BOOL2I = lk.findStatic(LeafRegistry.class, "boxedBool2i", MethodType.methodType(int.class, Boolean.class));
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
     }
 
-    private record LeafSpec(
-            int kind,
-            Class<?> selfCls,
-            MethodHandle mh,
-            Class<?> retType,
-            boolean p0Int,
-            boolean p1Int,
-            boolean p2Int,
-            boolean p3Int) {
+    private static final class LeafSpec {
+        final int kind;
+        final Method method;
+        final Class<?> selfCls;
+        final MethodHandle mh;
+        final boolean isFinal;
+        final ConcurrentHashMap<Class<?>, Boolean> verifiedSubclasses;
+
+        LeafSpec(int kind, Method method, Class<?> selfCls, MethodHandle mh, boolean isFinal) {
+            this.kind = kind;
+            this.method = method;
+            this.selfCls = selfCls;
+            this.mh = mh;
+            this.isFinal = isFinal;
+            this.verifiedSubclasses = isFinal ? null : new ConcurrentHashMap<>();
+        }
+
+        boolean isLeafForConcreteClass(Class<?> actual) {
+            Boolean cached = verifiedSubclasses.get(actual);
+            if (cached != null) {
+                return cached;
+            }
+            boolean ok = verifySubclass(actual);
+            verifiedSubclasses.put(actual, ok);
+            return ok;
+        }
+
+        private boolean verifySubclass(Class<?> actual) {
+            if (!selfCls.isAssignableFrom(actual)) {
+                return false;
+            }
+            if (actual == selfCls) {
+                return true;
+            }
+            Method resolved = findConcreteMethod(actual, method);
+            if (resolved == null) {
+                return false;
+            }
+            if (resolved.equals(method)) {
+                return true;
+            }
+            return isProvablyLeafBytecode(resolved);
+        }
     }
 
     private static final class LeafEntry {
         final CrossHeapRegistry registry;
+        final LeafSpec spec;
         final Class<?> selfCls;
         final MethodHandle mh;
-        final boolean p0Int, p1Int, p2Int, p3Int;
+        final boolean isFinal;
+        Class<?> cachedClass;
 
         LeafEntry(CrossHeapRegistry registry, LeafSpec spec) {
             this.registry = registry;
+            this.spec = spec;
             this.selfCls = spec.selfCls;
             this.mh = spec.mh;
-            this.p0Int = spec.p0Int;
-            this.p1Int = spec.p1Int;
-            this.p2Int = spec.p2Int;
-            this.p3Int = spec.p3Int;
+            this.isFinal = spec.isFinal;
+            this.cachedClass = spec.isFinal ? null : spec.selfCls;
+        }
+
+        boolean isLeafReceiver(Object self) {
+            if (self == null) {
+                return false;
+            }
+            if (isFinal) {
+                return selfCls.isInstance(self);
+            }
+            Class<?> actual = self.getClass();
+            if (actual == cachedClass) {
+                return true;
+            }
+            if (spec.isLeafForConcreteClass(actual)) {
+                cachedClass = actual;
+                return true;
+            }
+            return false;
         }
     }
 
@@ -212,13 +304,18 @@ final class LeafRegistry {
         }
     }
 
+    /** Diagnostic/test helper: returns whether {@code m} is certified as a provably-leaf FFI method. */
+    static boolean isCertifiedLeaf(Method m) {
+        return METHOD_CACHE.computeIfAbsent(m, LeafRegistry::analyzeMethod) != NOT_LEAF;
+    }
+
     private static LeafSpec analyzeMethod(Method m) {
         Class<?> ret = m.getReturnType();
         Class<?>[] p = m.getParameterTypes();
         int kind;
-        if (p.length == 0 && (ret == double.class || ret == float.class || ret == int.class)) {
+        if (p.length == 0 && isNumRet(ret)) {
             kind = KIND_0D;
-        } else if (p.length == 0 && ret == boolean.class) {
+        } else if (p.length == 0 && isBoolRet(ret)) {
             kind = KIND_0B;
         } else if (p.length == 1 && isNumParam(p[0]) && isNumRet(ret)) {
             kind = KIND_1D;
@@ -238,80 +335,97 @@ final class LeafRegistry {
         try {
             MethodHandle raw = MethodHandles.lookup().unreflect(m);
             MethodHandle adapted;
-            if (kind == KIND_0D) {
-                adapted = raw.asType(MethodType.methodType(double.class, Object.class));
-            } else if (kind == KIND_0B) {
-                adapted = raw.asType(MethodType.methodType(boolean.class, Object.class));
-            } else if (kind == KIND_1D) {
-                adapted = adaptNumArgs(raw, p, 1);
-            } else if (kind == KIND_2D) {
-                adapted = adaptNumArgs(raw, p, 2);
+            if (kind == KIND_0B) {
+                MethodHandle retFilter = ret == boolean.class
+                        ? MH_BOOL2I
+                        : MH_BOXED_BOOL2I.asType(MethodType.methodType(int.class, ret));
+                adapted = MethodHandles.filterReturnValue(raw, retFilter)
+                        .asType(MethodType.methodType(int.class, Object.class));
             } else {
-                adapted = adaptNumArgs(raw, p, 4);
+                adapted = adaptNumCall(raw, p, ret);
             }
-            return new LeafSpec(
-                    kind,
-                    m.getDeclaringClass(),
-                    adapted,
-                    ret,
-                    p.length > 0 && p[0] == int.class,
-                    p.length > 1 && p[1] == int.class,
-                    p.length > 2 && p[2] == int.class,
-                    p.length > 3 && p[3] == int.class);
+            Class<?> cls = m.getDeclaringClass();
+            boolean isFinal = Modifier.isFinal(cls.getModifiers()) || Modifier.isFinal(m.getModifiers());
+            return new LeafSpec(kind, m, cls, adapted, isFinal);
         } catch (Throwable ignored) {
             return NOT_LEAF;
         }
     }
 
-    /** Adapts (Self, int|float|double...) -> int|float|double to (Object, double...) -> double. */
-    private static MethodHandle adaptNumArgs(MethodHandle raw, Class<?>[] params, int n) throws Throwable {
+    /** Adapts (Self, primNum...) -> primNum|boxedNum to (Object, double...) -> double. */
+    private static MethodHandle adaptNumCall(MethodHandle raw, Class<?>[] params, Class<?> ret) {
         MethodHandle mh = raw;
-        MethodHandles.Lookup lk = MethodHandles.lookup();
-        MethodHandle d2i = lk.findStatic(LeafRegistry.class, "d2i", MethodType.methodType(int.class, double.class));
-        MethodHandle d2f = lk.findStatic(LeafRegistry.class, "d2f", MethodType.methodType(float.class, double.class));
-        for (int i = 0; i < n; i++) {
-            if (params[i] == int.class) {
-                mh = MethodHandles.filterArguments(mh, i + 1, d2i);
-            } else if (params[i] == float.class) {
-                mh = MethodHandles.filterArguments(mh, i + 1, d2f);
+        for (int i = 0; i < params.length; i++) {
+            Class<?> pc = params[i];
+            if (pc == int.class) {
+                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2I);
+            } else if (pc == float.class) {
+                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2F);
+            } else if (pc == long.class) {
+                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2L);
+            } else if (pc == short.class) {
+                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2S);
+            } else if (pc == byte.class) {
+                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2B);
             }
         }
-        Class<?>[] targetParams = new Class<?>[n + 1];
+        if (!ret.isPrimitive()) {
+            mh = MethodHandles.filterReturnValue(mh, MH_UNBOX_NUM.asType(MethodType.methodType(double.class, ret)));
+        }
+        Class<?>[] targetParams = new Class<?>[params.length + 1];
         targetParams[0] = Object.class;
-        Arrays.fill(targetParams, 1, n + 1, double.class);
+        Arrays.fill(targetParams, 1, params.length + 1, double.class);
         return mh.asType(MethodType.methodType(double.class, targetParams));
     }
 
-    @SuppressWarnings("unused")
-    private static int d2i(double d) {
-        return (int) d;
+    private static Method findConcreteMethod(Class<?> actual, Method base) {
+        String name = base.getName();
+        Class<?>[] params = base.getParameterTypes();
+        for (Class<?> c = actual; c != null; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name, params);
+                if (!Modifier.isStatic(m.getModifiers()) && !Modifier.isPrivate(m.getModifiers())) {
+                    return m;
+                }
+            } catch (NoSuchMethodException ignored) {
+                // Keep walking up the class hierarchy.
+            }
+        }
+        return null;
     }
 
-    @SuppressWarnings("unused")
-    private static float d2f(double d) {
-        return (float) d;
-    }
+    @SuppressWarnings("unused") private static int d2i(double d) { return (int) d; }
+    @SuppressWarnings("unused") private static float d2f(double d) { return (float) d; }
+    @SuppressWarnings("unused") private static long d2l(double d) { return (long) d; }
+    @SuppressWarnings("unused") private static short d2s(double d) { return (short) d; }
+    @SuppressWarnings("unused") private static byte d2b(double d) { return (byte) d; }
+    @SuppressWarnings("unused") private static double unboxNum(Number n) { return n != null ? n.doubleValue() : Double.NaN; }
+    @SuppressWarnings("unused") private static int bool2i(boolean b) { return b ? 1 : 0; }
+    @SuppressWarnings("unused") private static int boxedBool2i(Boolean b) { return b == null ? -1 : (b ? 1 : 0); }
 
     private static boolean isNumParam(Class<?> c) {
-        return c == double.class || c == float.class || c == int.class;
+        return c == double.class || c == float.class || c == int.class
+                || c == long.class || c == short.class || c == byte.class;
     }
 
     private static boolean isNumRet(Class<?> c) {
-        return c == double.class || c == float.class || c == int.class;
+        return c == double.class || c == float.class || c == int.class
+                || c == long.class || c == short.class || c == byte.class
+                || c == Double.class || c == Float.class || c == Integer.class;
+    }
+
+    private static boolean isBoolRet(Class<?> c) {
+        return c == boolean.class || c == Boolean.class;
     }
 
     /**
      * Proves via JDK 25 {@link ClassFile} that {@code m}'s bytecode contains no invocations
-     * (except pure {@code java.lang.Math} / {@code zombie.core.math.PZMath} static calls),
-     * guaranteeing it can never re-enter {@code lua_State* L} or allocate on Lua's GC.
+     * outside {@link #PURE_OWNERS}, guaranteeing it can never re-enter {@code lua_State* L}
+     * or allocate on Lua's GC.
      */
     private static boolean isProvablyLeafBytecode(Method m) {
         Class<?> cls = m.getDeclaringClass();
         if (Modifier.isNative(m.getModifiers()) || Modifier.isAbstract(m.getModifiers())) {
-            return false;
-        }
-        // Only certify final classes or final methods (non-overridable, so runtime target is exact).
-        if (!Modifier.isFinal(cls.getModifiers()) && !Modifier.isFinal(m.getModifiers())) {
             return false;
         }
         String res = cls.getName().replace('.', '/') + ".class";
@@ -333,8 +447,7 @@ final class LeafRegistry {
                             return false;
                         }
                         if (el instanceof InvokeInstruction inv) {
-                            String owner = inv.owner().asInternalName();
-                            if (!"java/lang/Math".equals(owner) && !"zombie/core/math/PZMath".equals(owner)) {
+                            if (!PURE_OWNERS.contains(inv.owner().asInternalName())) {
                                 return false;
                             }
                         }
@@ -354,7 +467,7 @@ final class LeafRegistry {
         LeafEntry e = ENTRIES[leafId];
         if (e == null) return Double.NaN;
         Object self = e.registry.getHandle(selfId);
-        if (!e.selfCls.isInstance(self)) return Double.NaN;
+        if (!e.isLeafReceiver(self)) return Double.NaN;
         try {
             return (double) e.mh.invokeExact(self);
         } catch (Throwable ignored) {
@@ -366,7 +479,7 @@ final class LeafRegistry {
         LeafEntry e = ENTRIES[leafId];
         if (e == null) return Double.NaN;
         Object self = e.registry.getHandle(selfId);
-        if (!e.selfCls.isInstance(self)) return Double.NaN;
+        if (!e.isLeafReceiver(self)) return Double.NaN;
         try {
             return (double) e.mh.invokeExact(self, a0);
         } catch (Throwable ignored) {
@@ -378,7 +491,7 @@ final class LeafRegistry {
         LeafEntry e = ENTRIES[leafId];
         if (e == null) return Double.NaN;
         Object self = e.registry.getHandle(selfId);
-        if (!e.selfCls.isInstance(self)) return Double.NaN;
+        if (!e.isLeafReceiver(self)) return Double.NaN;
         try {
             return (double) e.mh.invokeExact(self, a0, a1);
         } catch (Throwable ignored) {
@@ -390,7 +503,7 @@ final class LeafRegistry {
         LeafEntry e = ENTRIES[leafId];
         if (e == null) return Double.NaN;
         Object self = e.registry.getHandle(selfId);
-        if (!e.selfCls.isInstance(self)) return Double.NaN;
+        if (!e.isLeafReceiver(self)) return Double.NaN;
         try {
             return (double) e.mh.invokeExact(self, a0, a1, a2, a3);
         } catch (Throwable ignored) {
@@ -402,9 +515,9 @@ final class LeafRegistry {
         LeafEntry e = ENTRIES[leafId];
         if (e == null) return -1;
         Object self = e.registry.getHandle(selfId);
-        if (!e.selfCls.isInstance(self)) return -1;
+        if (!e.isLeafReceiver(self)) return -1;
         try {
-            return (boolean) e.mh.invokeExact(self) ? 1 : 0;
+            return (int) e.mh.invokeExact(self);
         } catch (Throwable ignored) {
             return -1;
         }
