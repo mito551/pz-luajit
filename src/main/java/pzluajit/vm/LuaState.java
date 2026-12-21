@@ -554,12 +554,7 @@ public final class LuaState implements AutoCloseable {
                 LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
                 KahluaThread kt = currentKahluaThread;
                 if (kt != null) {
-                    kt.startErrorMessage();
-                    if (failure.message() != null) {
-                        kt.startErrorMessage().append(failure.message()).append('\n');
-                    }
-                    kt.doStacktraceProper();
-                    kt.flushErrorMessage();
+                    kt.reportLuaError(failure.message());
                 }
                 offset += failed;
             }
@@ -572,10 +567,21 @@ public final class LuaState implements AutoCloseable {
     /**
      * Priority 6: Fused table-method lookup + void(self) call in 1 FFM crossing.
      * Avoids double {@code tableget} and avoids wrapping the Lua closure into a Java proxy.
-     * Returns {@code true} if handled (absent or called), {@code false} to fall back to Java.
+     * Returns {@code true} if handled, {@code false} to fall back to Java.
      */
     public boolean callTableMethodVoid(KahluaTable table, String key) {
-        if (!(table instanceof KahluaTableImpl t) || t.state != this || key == null) {
+        return callTableMethodVoid(table, key, table, true);
+    }
+
+    /**
+     * Priority 6: Fused lookup of {@code lookupTable[key]} + void({@code selfTable}) call.
+     * When {@code absentIsNoop} is {@code true} (UIElement {@code tableget}), an absent key
+     * returns {@code true} immediately; when {@code false} (LuaBackendClass {@code rawget}),
+     * an absent key returns {@code false} so non-{@code __index} metatables fall back safely.
+     */
+    public boolean callTableMethodVoid(KahluaTable lookupTable, String key, KahluaTable selfTable, boolean absentIsNoop) {
+        if (!(lookupTable instanceof KahluaTableImpl lt) || !(selfTable instanceof KahluaTableImpl st)
+                || lt.state != this || st.state != this || key == null) {
             return false;
         }
         ThreadState ts = TLS.get();
@@ -584,8 +590,11 @@ public final class LuaState implements AutoCloseable {
             MemorySegment l = activeOrMainL();
             int keyRef = tables.pinnedKeyRef(l, key);
             lastJavaThrowable = null;
-            int rc = LuaJit.pzCallMethodVoid(l, t.ref, keyRef, t.ref);
-            if (rc == 0 || rc == 1) {
+            int rc = LuaJit.pzCallMethodVoid(l, lt.ref, keyRef, st.ref);
+            if (rc == 0) {
+                return absentIsNoop;
+            }
+            if (rc == 1) {
                 return true;
             }
             if (rc == 2) {
@@ -594,12 +603,7 @@ public final class LuaState implements AutoCloseable {
                 LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
                 KahluaThread kt = currentKahluaThread;
                 if (kt != null) {
-                    StringBuilder sb = kt.startErrorMessage();
-                    if (failure.message() != null) {
-                        sb.append(failure.message()).append('\n');
-                    }
-                    kt.doStacktraceProper();
-                    kt.flushErrorMessage();
+                    kt.reportLuaError(failure.message());
                 }
                 return true;
             }

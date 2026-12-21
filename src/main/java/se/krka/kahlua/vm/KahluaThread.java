@@ -279,6 +279,10 @@ public class KahluaThread {
         return r;
     }
 
+    public void reportLuaError(Object errMsg) {
+        countErrorMsg(errMsg);
+    }
+
     private void countErrorMsg(Object errMsg) {
         recordErrorState();
         startErrorMessage();
