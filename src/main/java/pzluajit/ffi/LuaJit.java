@@ -65,6 +65,24 @@ public final class LuaJit {
     public static final long PZ_CF_RET_OFF = 16L + (long) PZ_MAX_INLINE_ARGS * PZ_VAL_SIZE;
     public static final long PZ_CF_SIZE = PZ_CF_RET_OFF + 2L * PZ_VAL_SIZE;
 
+    // ---- Priority 7: PzFrameInfo & bulk wire constants ----
+    public static final int PZ_FRAME_LUA = 0;
+    public static final int PZ_FRAME_JAVA = 1;
+    public static final int PZ_FRAME_C = 2;
+    public static final int PZ_FRAME_SIZE = 32;
+    public static final long PZ_FRAME_KIND_OFF = 0L;
+    public static final long PZ_FRAME_LINE_OFF = 4L;
+    public static final long PZ_FRAME_SRC_LEN_OFF = 8L;
+    public static final long PZ_FRAME_NAME_LEN_OFF = 12L;
+    public static final long PZ_FRAME_SRC_PTR_OFF = 16L;
+    public static final long PZ_FRAME_NAME_PTR_OFF = 24L;
+    public static final int PZ_FRAME_BUF_CAP = 128;
+
+    public static final int PZ_WIRE_FALLBACK = -1;
+    public static final int PZ_WIRE_NESTING = -2;
+    public static final int PZ_WIRE_OVERFLOW = -3;
+    public static final int PZ_WIRE_SCRATCH_CAP = 65536;
+
     private static final Linker LINKER = Linker.nativeLinker();
     private static final Linker.Option CRITICAL = Linker.Option.critical(false);
     private static final SymbolLookup LIB = SymbolLookup.libraryLookup(NativeLib.resolve(), Arena.global());
@@ -232,6 +250,16 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_CALL_METHOD_VOID = down("pz_call_method_void",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_TABLE_SAVE_BB = down("pz_table_save_bb",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_TABLE_LOAD_BB = down("pz_table_load_bb",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_REGISTER_INTERNAL_CFN = downCrit("pz_register_internal_cfn",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_FRAME_COUNT = down("pz_frame_count",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_SNAPSHOT_FRAMES = down("pz_snapshot_frames",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
 
     private static final int SCRATCH_CAP = 4096;
 
@@ -256,6 +284,8 @@ public final class LuaJit {
         public final MemorySegment buf = arena.allocate(SCRATCH_CAP, 8);
         public final MemorySegment buf2 = arena.allocate(SCRATCH_CAP, 8);
         public final MemorySegment pzVal = arena.allocate(PZ_VAL_SIZE, 8);
+        public final MemorySegment frameBuf = arena.allocate((long) PZ_FRAME_BUF_CAP * PZ_FRAME_SIZE, 8);
+        public final MemorySegment wireBuf = arena.allocate(PZ_WIRE_SCRATCH_CAP, 8);
         final byte[] strBuf = new byte[SCRATCH_CAP];
     }
 
@@ -992,6 +1022,47 @@ public final class LuaJit {
     public static int pzCallMethodVoid(MemorySegment l, int tableRef, int keyRef, int selfRef) {
         try {
             return (int) PZ_CALL_METHOD_VOID.invokeExact(l, tableRef, keyRef, selfRef);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzTableSaveBb(MemorySegment l, int tableRef, MemorySegment dst, int cap, boolean bigEndian) {
+        try {
+            return (int) PZ_TABLE_SAVE_BB.invokeExact(l, tableRef, dst, cap, bigEndian ? 1 : 0);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzTableLoadBb(MemorySegment l, int tableRef, MemorySegment src, int len,
+                                    int version, int nesting, boolean bigEndian) {
+        try {
+            return (int) PZ_TABLE_LOAD_BB.invokeExact(l, tableRef, src, len, version, nesting, bigEndian ? 1 : 0);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzRegisterInternalCfn(MemorySegment l, int idx) {
+        try {
+            PZ_REGISTER_INTERNAL_CFN.invokeExact(l, idx);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzFrameCount(MemorySegment l, int coRef) {
+        try {
+            return (int) PZ_FRAME_COUNT.invokeExact(l, coRef);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzSnapshotFrames(MemorySegment l, int coRef, MemorySegment out, int maxFrames) {
+        try {
+            return (int) PZ_SNAPSHOT_FRAMES.invokeExact(l, coRef, out, maxFrames);
         } catch (Throwable t) {
             throw wrap(t);
         }

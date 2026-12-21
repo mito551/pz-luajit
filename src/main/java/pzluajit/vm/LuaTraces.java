@@ -9,7 +9,9 @@ import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
 import se.krka.kahlua.vm.Prototype;
 
+import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 
 import static pzluajit.ffi.LuaJit.LUA_OK;
 
@@ -56,13 +58,19 @@ final class LuaTraces {
         return new LuaFailure(message, null, null, null, null, cause);
     }
 
-    /** Number of live frames (Lua, Java, and C) on the coroutine's call stack. */
+    /** Number of live frames (Lua, Java, and C) on the coroutine's call stack. Zero-Lua-alloc C walk. */
     int frameCount(Coroutine co) {
-        KahluaTable snap = snapshot(co, 0, false);
-        if (snap == null) {
+        int coRef = targetCoRef(co);
+        if (coRef < 0) {
             return 0;
         }
-        return snap.rawget("top") instanceof Double d ? d.intValue() : 0;
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prev = state.enterFast(ts);
+        try {
+            return LuaJit.pzFrameCount(state.activeOrMainL(), coRef);
+        } finally {
+            state.exitFast(ts, prev);
+        }
     }
 
     /** Live snapshot frame at Kahlua depth (0 = outermost, frameCount()-1 = innermost; negative counts from top). */
@@ -80,18 +88,32 @@ final class LuaTraces {
         return snapshotFrame(snap, idx);
     }
 
-    /** All live frames, outermost first (index 0), as Coroutine.getCallframeStack expects. */
+    /** All live frames, outermost first (index 0), as Coroutine.getCallframeStack expects. Zero-Lua-alloc C walk. */
     LuaCallFrame[] allFrames(Coroutine co) {
-        KahluaTable snap = snapshot(co, 0, false);
-        if (snap == null) {
+        int coRef = targetCoRef(co);
+        if (coRef < 0) {
             return new LuaCallFrame[0];
         }
-        int top = snap.rawget("top") instanceof Double d ? d.intValue() : 0;
-        LuaCallFrame[] out = new LuaCallFrame[top];
-        for (int depth = 0; depth < top; depth++) {
-            out[depth] = snapshotFrame(snap, top - depth);
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prev = state.enterFast(ts);
+        try {
+            MemorySegment l = state.activeOrMainL();
+            MemorySegment buf = ts.scratch.frameBuf;
+            int total = LuaJit.pzSnapshotFrames(l, coRef, buf, LuaJit.PZ_FRAME_BUF_CAP);
+            if (total <= 0) {
+                return new LuaCallFrame[0];
+            }
+            if (total <= LuaJit.PZ_FRAME_BUF_CAP) {
+                return decodeNativeFrames(buf, total);
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment big = arena.allocate((long) total * LuaJit.PZ_FRAME_SIZE, 8);
+                int got = LuaJit.pzSnapshotFrames(l, coRef, big, total);
+                return decodeNativeFrames(big, Math.min(got, total));
+            }
+        } finally {
+            state.exitFast(ts, prev);
         }
-        return out;
     }
 
     /**
@@ -106,22 +128,120 @@ final class LuaTraces {
         if (count < 0) {
             count = 0;
         }
-        KahluaTable snap = snapshot(co, 0, false);
-        if (snap == null) {
+        int coRef = targetCoRef(co);
+        if (coRef < 0) {
             return "";
         }
-        int top = snap.rawget("top") instanceof Double d ? d.intValue() : 0;
-        int maxSnap = top - maxDepth;
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prev = state.enterFast(ts);
+        try {
+            MemorySegment l = state.activeOrMainL();
+            MemorySegment buf = ts.scratch.frameBuf;
+            int total = LuaJit.pzSnapshotFrames(l, coRef, buf, LuaJit.PZ_FRAME_BUF_CAP);
+            if (total <= 0) {
+                return "";
+            }
+            if (total <= LuaJit.PZ_FRAME_BUF_CAP) {
+                return formatNativeTrace(buf, total, level, count, maxDepth);
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment big = arena.allocate((long) total * LuaJit.PZ_FRAME_SIZE, 8);
+                int got = LuaJit.pzSnapshotFrames(l, coRef, big, total);
+                return formatNativeTrace(big, Math.min(got, total), level, count, maxDepth);
+            }
+        } finally {
+            state.exitFast(ts, prev);
+        }
+    }
+
+    /** Returns 0 for active thread, co.ref for another live coroutine, or -1 if invalid/unbound. */
+    private int targetCoRef(Coroutine co) {
+        if (state.isActiveCoroutine(co)) {
+            return 0;
+        }
+        return (co != null && co.state == state && co.ref > 0) ? co.ref : -1;
+    }
+
+    private LuaCallFrame[] decodeNativeFrames(MemorySegment buf, int total) {
+        LuaCallFrame[] out = new LuaCallFrame[total];
+        for (int i = 0; i < total; i++) {
+            long off = (long) i * LuaJit.PZ_FRAME_SIZE;
+            // Native array is innermost-first (i=0); Coroutine.getCallframeStack is outermost-first.
+            out[total - 1 - i] = decodeNativeFrame(buf, off);
+        }
+        return out;
+    }
+
+    private LuaCallFrame decodeNativeFrame(MemorySegment buf, long off) {
+        int kind = buf.get(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_FRAME_KIND_OFF) & 0xFF;
+        int lineOrId = buf.get(ValueLayout.JAVA_INT, off + LuaJit.PZ_FRAME_LINE_OFF);
+        if (kind == LuaJit.PZ_FRAME_JAVA) {
+            Object h = lineOrId >= 0 ? state.registry.getHandle(lineOrId) : null;
+            JavaFunction jf = h instanceof JavaFunction j ? j : namedJavaFunction("Java function");
+            return new LuaCallFrame(state, jf);
+        }
+        int nameLen = buf.get(ValueLayout.JAVA_INT, off + LuaJit.PZ_FRAME_NAME_LEN_OFF);
+        long namePtr = buf.get(ValueLayout.JAVA_LONG, off + LuaJit.PZ_FRAME_NAME_PTR_OFF);
+        String name = (nameLen > 0 && namePtr != 0) ? LuaJit.readUtf8FromPtr(namePtr, nameLen) : null;
+        if (kind == LuaJit.PZ_FRAME_C) {
+            return new LuaCallFrame(state, namedJavaFunction(name != null && !name.isEmpty() ? name : "C function"));
+        }
+        int srcLen = buf.get(ValueLayout.JAVA_INT, off + LuaJit.PZ_FRAME_SRC_LEN_OFF);
+        long srcPtr = buf.get(ValueLayout.JAVA_LONG, off + LuaJit.PZ_FRAME_SRC_PTR_OFF);
+        String src = (srcLen > 0 && srcPtr != 0) ? LuaJit.readUtf8FromPtr(srcPtr, srcLen) : null;
+        return new LuaCallFrame(state, buildSnapshotClosure(src, name, lineOrId), 1, new String[0], new Object[0]);
+    }
+
+    private String formatNativeTrace(MemorySegment buf, int total, int level, int count, int maxDepth) {
+        int maxIdx = total - maxDepth; // exclusive 0-based upper bound (since 1-based idx <= total - maxDepth)
         StringBuilder sb = new StringBuilder();
         int emitted = 0;
-        for (int idx = 1 + level; idx <= maxSnap && emitted < count; idx++, emitted++) {
-            Object v = snap.rawget(idx);
-            if (!(v instanceof KahluaTable t)) {
-                break;
+        for (int i = level; i < maxIdx && emitted < count; i++, emitted++) {
+            long off = (long) i * LuaJit.PZ_FRAME_SIZE;
+            int kind = buf.get(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_FRAME_KIND_OFF) & 0xFF;
+            int lineOrId = buf.get(ValueLayout.JAVA_INT, off + LuaJit.PZ_FRAME_LINE_OFF);
+            sb.append("at ");
+            if (kind == LuaJit.PZ_FRAME_JAVA) {
+                Object h = lineOrId >= 0 ? state.registry.getHandle(lineOrId) : null;
+                sb.append(h instanceof JavaFunction jf ? jf.toString() : "Java function");
+            } else {
+                int nameLen = buf.get(ValueLayout.JAVA_INT, off + LuaJit.PZ_FRAME_NAME_LEN_OFF);
+                long namePtr = buf.get(ValueLayout.JAVA_LONG, off + LuaJit.PZ_FRAME_NAME_PTR_OFF);
+                String name = (nameLen > 0 && namePtr != 0) ? LuaJit.readUtf8FromPtr(namePtr, nameLen) : null;
+                if (kind == LuaJit.PZ_FRAME_C) {
+                    sb.append(name != null && !name.isEmpty() ? name : "C function");
+                } else {
+                    int srcLen = buf.get(ValueLayout.JAVA_INT, off + LuaJit.PZ_FRAME_SRC_LEN_OFF);
+                    long srcPtr = buf.get(ValueLayout.JAVA_LONG, off + LuaJit.PZ_FRAME_SRC_PTR_OFF);
+                    String src = (srcLen > 0 && srcPtr != 0) ? LuaJit.readUtf8FromPtr(srcPtr, srcLen) : null;
+                    String file = src != null ? stripAt(src) : "?";
+                    int lineNum = Math.max(lineOrId, 0);
+                    if (name != null && !name.isEmpty()) {
+                        sb.append(name).append(':').append(lineNum);
+                    } else {
+                        sb.append(file).append(':').append(lineNum);
+                    }
+                }
             }
-            formatFrame(sb, t);
+            sb.append('\n');
         }
         return sb.toString();
+    }
+
+    private LuaClosure buildSnapshotClosure(String src, String name, int lineVal) {
+        Prototype p = new Prototype();
+        String filename = src != null ? stripAt(src) : null;
+        ChunkOrigin origin = state.originOf(filename);
+        if (origin == null) {
+            origin = new ChunkOrigin(filename, filename, null);
+        }
+        p.origin = origin;
+        p.name = name != null && !name.isEmpty() ? name : filename;
+        p.lines = new int[]{ lineVal > 0 ? lineVal : 0 };
+        p.numParams = 0;
+        p.locvars = new String[0];
+        p.prototypes = new Prototype[0];
+        return new LuaClosure(p, null);
     }
 
     /** Populates a stock-shape Prototype via bridge.lua's protofn (debug.getinfo "Su"). Caller holds lock. */

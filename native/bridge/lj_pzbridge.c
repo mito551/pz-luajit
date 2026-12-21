@@ -49,6 +49,10 @@ typedef struct PzState {
   TValue   errcap;
   TValue   gcfn;
 
+  /* Internal bridge C closures skipped by pz_snapshot_frames / pz_frame_count. */
+  GCfunc  *internal_cfns[16];
+  int32_t  internal_cfn_count;
+
   /* Pre-allocated re-entrant call-frame staging stack for Lua -> Java upcalls. */
   int32_t     depth;
   PzCallFrame frames[PZ_MAX_CALL_DEPTH];
@@ -1201,4 +1205,482 @@ LUA_API int32_t pz_call_method_void(lua_State *L, int32_t table_ref,
     return 1;
   }
   return 2;
+}
+
+/* ---- Priority 7: Bulk Native TableWireCodec (ByteBuffer) --------------- */
+
+#define PZ_WIRE_MAX_NESTING 256
+
+static LJ_AINLINE void pz_put_u16(uint8_t *p, uint16_t v, int be)
+{
+  if (be) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+  } else {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+  }
+}
+
+static LJ_AINLINE void pz_put_u32(uint8_t *p, uint32_t v, int be)
+{
+  if (be) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+  } else {
+    memcpy(p, &v, 4);
+  }
+}
+
+static LJ_AINLINE void pz_put_u64(uint8_t *p, uint64_t v, int be)
+{
+  if (be) {
+    p[0] = (uint8_t)(v >> 56);
+    p[1] = (uint8_t)(v >> 48);
+    p[2] = (uint8_t)(v >> 40);
+    p[3] = (uint8_t)(v >> 32);
+    p[4] = (uint8_t)(v >> 24);
+    p[5] = (uint8_t)(v >> 16);
+    p[6] = (uint8_t)(v >> 8);
+    p[7] = (uint8_t)v;
+  } else {
+    memcpy(p, &v, 8);
+  }
+}
+
+static LJ_AINLINE int16_t pz_get_i16(const uint8_t *p, int be)
+{
+  uint16_t v;
+  if (be) {
+    v = (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+  } else {
+    memcpy(&v, p, 2);
+  }
+  return (int16_t)v;
+}
+
+static LJ_AINLINE int32_t pz_get_i32(const uint8_t *p, int be)
+{
+  uint32_t v;
+  if (be) {
+    v = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+  } else {
+    memcpy(&v, p, 4);
+  }
+  return (int32_t)v;
+}
+
+static LJ_AINLINE double pz_get_f64(const uint8_t *p, int be)
+{
+  uint64_t v;
+  if (be) {
+    v = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32)
+      | ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) | ((uint64_t)p[6] << 8)  | (uint64_t)p[7];
+  } else {
+    memcpy(&v, p, 8);
+  }
+  double d;
+  memcpy(&d, &v, 8);
+  return d;
+}
+
+/* Returns PZ wire tag (0=str, 1=num, 2=tab, 3=bool), -1=skip, -2=foreign table fallback. */
+static LJ_AINLINE int pz_wire_tag(cTValue *tv)
+{
+  if (tvisstr(tv)) return 0;
+  if (tvisnum(tv)) return 1;
+  if (tvisbool(tv)) return 3;
+  if (tvistab(tv)) {
+    return tabV(tv)->pz_proxy < 0 ? -2 : 2;
+  }
+  return -1;
+}
+
+typedef struct PzWireWriter {
+  uint8_t *dst;
+  int32_t  pos;
+  int32_t  cap;
+  int      be;
+} PzWireWriter;
+
+static int pz_wire_save_tab(PzWireWriter *w, GCtab *t, int nesting);
+
+static int pz_wire_write_val(PzWireWriter *w, int tag, cTValue *tv, int nesting)
+{
+  switch (tag) {
+  case 0: {
+    GCstr *s = strV(tv);
+    MSize len = s->len;
+    if (len > 0x7fffu) {
+      /* Matches Java ByteBuffer.putShort((short) b.length) for >32KB strings, still safe in C. */
+      if (w->pos + 2 + (int32_t)len > w->cap) return PZ_WIRE_OVERFLOW;
+    } else {
+      if (w->pos + 2 + (int32_t)len > w->cap) return PZ_WIRE_OVERFLOW;
+    }
+    pz_put_u16(w->dst + w->pos, (uint16_t)len, w->be);
+    w->pos += 2;
+    if (len > 0) {
+      memcpy(w->dst + w->pos, strdata(s), len);
+      w->pos += (int32_t)len;
+    }
+    return 0;
+  }
+  case 1: {
+    if (w->pos + 8 > w->cap) return PZ_WIRE_OVERFLOW;
+    double d = numV(tv);
+    if (d == 0.0) d = 0.0; /* normalize -0.0 to +0.0 matching Marshal.pop / BoxedStaticValues */
+    uint64_t bits;
+    memcpy(&bits, &d, 8);
+    pz_put_u64(w->dst + w->pos, bits, w->be);
+    w->pos += 8;
+    return 0;
+  }
+  case 3:
+    if (w->pos + 1 > w->cap) return PZ_WIRE_OVERFLOW;
+    w->dst[w->pos++] = boolV(tv) ? (uint8_t)1 : (uint8_t)0;
+    return 0;
+  case 2:
+    return pz_wire_save_tab(w, tabV(tv), nesting + 1);
+  default:
+    return PZ_WIRE_FALLBACK;
+  }
+}
+
+static int pz_wire_save_tab(PzWireWriter *w, GCtab *t, int nesting)
+{
+  if (LJ_UNLIKELY(nesting >= PZ_WIRE_MAX_NESTING)) return PZ_WIRE_FALLBACK;
+  if (LJ_UNLIKELY(t->pz_proxy < 0)) return PZ_WIRE_FALLBACK;
+  if (w->pos + 4 > w->cap) return PZ_WIRE_OVERFLOW;
+  int32_t count_pos = w->pos;
+  w->pos += 4;
+  int32_t count = 0;
+
+  /* 1. Array part in ascending index order (matching lua_next / TableWireCodec). */
+  uint32_t asize = t->asize;
+  if (asize > 0) {
+    cTValue *arr = tvref(t->array);
+    for (uint32_t i = 0; i < asize; i++) {
+      cTValue *val = &arr[i];
+      if (tvisnil(val)) continue;
+      int vtag = pz_wire_tag(val);
+      if (vtag == -2) return PZ_WIRE_FALLBACK;
+      if (vtag < 0) continue;
+      if (w->pos + 1 + 8 + 1 > w->cap) return PZ_WIRE_OVERFLOW;
+      w->dst[w->pos++] = 1; /* number key */
+      double kd = (double)i;
+      uint64_t kbits;
+      memcpy(&kbits, &kd, 8);
+      pz_put_u64(w->dst + w->pos, kbits, w->be);
+      w->pos += 8;
+      w->dst[w->pos++] = (uint8_t)vtag;
+      int rc = pz_wire_write_val(w, vtag, val, nesting);
+      if (rc < 0) return rc;
+      count++;
+    }
+  }
+
+  /* 2. Hash part in D1 insertion order (tabord[0..tabcount-1]). */
+  if (t->hmask > 0) {
+    uint32_t hcount = tabcount(t);
+    uint32_t *ord = tabord(t);
+    Node *node = noderef(t->node);
+    for (uint32_t i = 0; i < hcount; i++) {
+      Node *n = &node[ord[i]];
+      if (tvisnil(&n->val)) continue;
+      int ktag = pz_wire_tag(&n->key);
+      int vtag = pz_wire_tag(&n->val);
+      if (ktag == -2 || vtag == -2) return PZ_WIRE_FALLBACK;
+      if (ktag < 0 || vtag < 0) continue;
+      if (w->pos + 1 > w->cap) return PZ_WIRE_OVERFLOW;
+      w->dst[w->pos++] = (uint8_t)ktag;
+      int rc = pz_wire_write_val(w, ktag, &n->key, nesting);
+      if (rc < 0) return rc;
+      if (w->pos + 1 > w->cap) return PZ_WIRE_OVERFLOW;
+      w->dst[w->pos++] = (uint8_t)vtag;
+      rc = pz_wire_write_val(w, vtag, &n->val, nesting);
+      if (rc < 0) return rc;
+      count++;
+    }
+  }
+
+  pz_put_u32(w->dst + count_pos, (uint32_t)count, w->be);
+  return 0;
+}
+
+LUA_API int32_t pz_table_save_bb(lua_State *L, int32_t table_ref,
+                                 uint8_t *dst, int32_t cap, int32_t big_endian)
+{
+  PzState *ps = pz_of(L);
+  if (LJ_UNLIKELY(table_ref <= 0 || table_ref > ps->refs_used || !tvistab(&ps->refs[table_ref]))) {
+    return PZ_WIRE_FALLBACK;
+  }
+  PzWireWriter w;
+  w.dst = dst;
+  w.pos = 0;
+  w.cap = cap;
+  w.be = big_endian != 0;
+  int rc = pz_wire_save_tab(&w, tabV(&ps->refs[table_ref]), 0);
+  return rc < 0 ? rc : w.pos;
+}
+
+typedef struct PzWireReader {
+  const uint8_t *src;
+  int32_t        pos;
+  int32_t        len;
+  int            version;
+  int            be;
+} PzWireReader;
+
+static int pz_wire_load_tab(lua_State *L, PzWireReader *r, GCtab *t, int nesting);
+
+static int pz_wire_read_str(lua_State *L, PzWireReader *r, TValue *out)
+{
+  if (r->pos + 2 > r->len) return PZ_WIRE_FALLBACK;
+  int16_t n = pz_get_i16(r->src + r->pos, r->be);
+  r->pos += 2;
+  if (n < 0 || r->pos + n > r->len) return PZ_WIRE_FALLBACK;
+  GCstr *s = lj_str_new(L, (const char *)(r->src + r->pos), (size_t)n);
+  r->pos += n;
+  setstrV(L, out, s);
+  return 0;
+}
+
+static int pz_wire_read_val(lua_State *L, PzWireReader *r, uint8_t tag, TValue *out, int nesting)
+{
+  switch (tag) {
+  case 0:
+    return pz_wire_read_str(L, r, out);
+  case 1: {
+    if (r->pos + 8 > r->len) return PZ_WIRE_FALLBACK;
+    double d = pz_get_f64(r->src + r->pos, r->be);
+    r->pos += 8;
+    if (d == 0.0) d = 0.0;
+    pz_setnum(out, d);
+    return 0;
+  }
+  case 3:
+    if (r->pos + 1 > r->len) return PZ_WIRE_FALLBACK;
+    setboolV(out, r->src[r->pos++] != 0);
+    return 0;
+  case 2: {
+    if (nesting + 1 >= PZ_WIRE_MAX_NESTING) return PZ_WIRE_NESTING;
+    lj_state_checkstack(L, 4);
+    lj_gc_check(L);
+    GCtab *child = lj_tab_new(L, 0, 0);
+    ptrdiff_t child_off = savestack(L, L->top);
+    settabV(L, L->top++, child); /* anchor child on Lua stack across recursive load */
+    int rc = pz_wire_load_tab(L, r, child, nesting + 1);
+    child = tabV(restorestack(L, child_off));
+    L->top = restorestack(L, child_off);
+    if (rc < 0) return rc;
+    settabV(L, out, child);
+    return 0;
+  }
+  default:
+    return PZ_WIRE_FALLBACK;
+  }
+}
+
+static int pz_wire_load_tab(lua_State *L, PzWireReader *r, GCtab *t, int nesting)
+{
+  if (r->pos + 4 > r->len) return PZ_WIRE_FALLBACK;
+  int32_t count = pz_get_i32(r->src + r->pos, r->be);
+  r->pos += 4;
+  if (count < 0) return PZ_WIRE_FALLBACK;
+  lj_tab_clear(t);
+  t->nomm = 0;
+
+  lj_state_checkstack(L, 4);
+  ptrdiff_t base_off = savestack(L, L->top);
+  for (int32_t i = 0; i < count; i++) {
+    lj_state_checkstack(L, 4);
+    TValue *base = restorestack(L, base_off);
+    setnilV(base);
+    setnilV(base + 1);
+    L->top = base + 2;
+    TValue kv, vv;
+    setnilV(&kv);
+    setnilV(&vv);
+    int rc;
+    if (r->version >= 25) {
+      if (r->pos + 1 > r->len) { L->top = restorestack(L, base_off); return PZ_WIRE_FALLBACK; }
+      uint8_t ktag = r->src[r->pos++];
+      rc = pz_wire_read_val(L, r, ktag, &kv, nesting);
+      if (rc < 0) { L->top = restorestack(L, base_off); return rc; }
+      copyTV(L, restorestack(L, base_off), &kv);
+      if (r->pos + 1 > r->len) { L->top = restorestack(L, base_off); return PZ_WIRE_FALLBACK; }
+      uint8_t vtag = r->src[r->pos++];
+      rc = pz_wire_read_val(L, r, vtag, &vv, nesting);
+      if (rc < 0) { L->top = restorestack(L, base_off); return rc; }
+      copyTV(L, restorestack(L, base_off) + 1, &vv);
+    } else {
+      if (r->pos + 1 > r->len) { L->top = restorestack(L, base_off); return PZ_WIRE_FALLBACK; }
+      uint8_t vtag = r->src[r->pos++];
+      rc = pz_wire_read_str(L, r, &kv);
+      if (rc < 0) { L->top = restorestack(L, base_off); return rc; }
+      copyTV(L, restorestack(L, base_off), &kv);
+      rc = pz_wire_read_val(L, r, vtag, &vv, nesting);
+      if (rc < 0) { L->top = restorestack(L, base_off); return rc; }
+      copyTV(L, restorestack(L, base_off) + 1, &vv);
+    }
+    TValue *kslot = restorestack(L, base_off);
+    TValue *vslot = kslot + 1;
+    if (tvisnil(kslot) || tvisnan(kslot)) {
+      L->top = kslot;
+      return PZ_WIRE_FALLBACK;
+    }
+    TValue *dst = lj_tab_set(L, t, kslot);
+    copyTV(L, dst, vslot);
+    lj_gc_anybarriert(L, t);
+    L->top = restorestack(L, base_off);
+  }
+  return 0;
+}
+
+LUA_API int32_t pz_table_load_bb(lua_State *L, int32_t table_ref,
+                                 const uint8_t *src, int32_t len,
+                                 int32_t version, int32_t nesting, int32_t big_endian)
+{
+  PzState *ps = pz_of(L);
+  if (LJ_UNLIKELY(table_ref <= 0 || table_ref > ps->refs_used || !tvistab(&ps->refs[table_ref]))) {
+    return PZ_WIRE_FALLBACK;
+  }
+  GCtab *t = tabV(&ps->refs[table_ref]);
+  if (LJ_UNLIKELY(t->pz_proxy < 0)) return PZ_WIRE_FALLBACK;
+  ptrdiff_t saved_top = savestack(L, L->top);
+  PzWireReader r;
+  r.src = src;
+  r.pos = 0;
+  r.len = len;
+  r.version = version;
+  r.be = big_endian != 0;
+  int rc = pz_wire_load_tab(L, &r, t, nesting);
+  L->top = restorestack(L, saved_top);
+  return rc < 0 ? rc : r.pos;
+}
+
+/* ---- Priority 7: Zero-Lua-Alloc C Frame Introspection ------------------ */
+
+LUA_API void pz_register_internal_cfn(lua_State *L, int32_t idx)
+{
+  PzState *ps = pz_of(L);
+  cTValue *tv = pz_idx2adr(L, idx);
+  if (tvisfunc(tv) && ps->internal_cfn_count < 16) {
+    ps->internal_cfns[ps->internal_cfn_count++] = funcV(tv);
+  }
+}
+
+static LJ_AINLINE int pz_is_internal_cfn(PzState *ps, GCfunc *fn)
+{
+  if (iscfunc(fn) && fn->c.f == pz_l_jfid) return 1;
+  for (int32_t i = 0; i < ps->internal_cfn_count; i++) {
+    if (ps->internal_cfns[i] == fn) return 1;
+  }
+  return 0;
+}
+
+static LJ_AINLINE lua_State *pz_resolve_thread(lua_State *L, PzState *ps, int32_t co_ref)
+{
+  if (co_ref <= 0) return L;
+  if (co_ref <= ps->refs_used && tvisthread(&ps->refs[co_ref])) {
+    return threadV(&ps->refs[co_ref]);
+  }
+  return NULL;
+}
+
+/* Counts visible Lua/Java/C frames on L (co_ref == 0) or coroutine co_ref (> 0). */
+LUA_API int32_t pz_frame_count(lua_State *L, int32_t co_ref)
+{
+  PzState *ps = pz_of(L);
+  lua_State *target = pz_resolve_thread(L, ps, co_ref);
+  if (!target) return 0;
+  lua_Debug ar;
+  int level = 0;
+  int32_t count = 0;
+  while (lua_getstack(target, level, &ar)) {
+    if (lua_getinfo(target, "Sf", &ar)) {
+      GCfunc *fn = funcV(--target->top);
+      if (iscfunc(fn) && fn->c.f == pz_c_dispatch && fn->c.pz_proxy < 0) {
+        count++;
+      } else if (ar.what[0] == 'C') {
+        if (!pz_is_internal_cfn(ps, fn)) count++;
+      } else if (strstr(ar.short_src, "bridge.lua") == NULL) {
+        count++;
+      }
+    }
+    level++;
+  }
+  return count;
+}
+
+/*
+** Captures visible frames (innermost first, index 0) into caller's PzFrameInfo[max_frames] buffer.
+** Returns total visible frames (may exceed max_frames if truncated).
+*/
+LUA_API int32_t pz_snapshot_frames(lua_State *L, int32_t co_ref,
+                                   PzFrameInfo *out, int32_t max_frames)
+{
+  PzState *ps = pz_of(L);
+  lua_State *target = pz_resolve_thread(L, ps, co_ref);
+  if (!target) return 0;
+  lua_Debug ar;
+  int level = 0;
+  int32_t n = 0;
+  while (lua_getstack(target, level, &ar)) {
+    if (lua_getinfo(target, "Snlf", &ar)) {
+      GCfunc *fn = funcV(--target->top);
+      if (iscfunc(fn) && fn->c.f == pz_c_dispatch && fn->c.pz_proxy < 0) {
+        if (n < max_frames) {
+          out[n].kind = PZ_FRAME_JAVA;
+          out[n].line = ~fn->c.pz_proxy;
+          out[n].src_len = 0;
+          out[n].name_len = 0;
+          out[n].src_ptr = 0;
+          out[n].name_ptr = 0;
+        }
+        n++;
+      } else if (ar.what[0] == 'C') {
+        if (!pz_is_internal_cfn(ps, fn)) {
+          if (n < max_frames) {
+            out[n].kind = PZ_FRAME_C;
+            out[n].line = 0;
+            out[n].src_len = 0;
+            out[n].src_ptr = 0;
+            if (ar.name) {
+              out[n].name_len = (int32_t)strlen(ar.name);
+              out[n].name_ptr = (uint64_t)(uintptr_t)ar.name;
+            } else {
+              out[n].name_len = 0;
+              out[n].name_ptr = 0;
+            }
+          }
+          n++;
+        }
+      } else if (strstr(ar.short_src, "bridge.lua") == NULL) {
+        if (n < max_frames) {
+          out[n].kind = PZ_FRAME_LUA;
+          out[n].line = ar.currentline;
+          if (ar.source) {
+            out[n].src_len = (int32_t)strlen(ar.source);
+            out[n].src_ptr = (uint64_t)(uintptr_t)ar.source;
+          } else {
+            out[n].src_len = 0;
+            out[n].src_ptr = 0;
+          }
+          if (ar.name) {
+            out[n].name_len = (int32_t)strlen(ar.name);
+            out[n].name_ptr = (uint64_t)(uintptr_t)ar.name;
+          } else {
+            out[n].name_len = 0;
+            out[n].name_ptr = 0;
+          }
+        }
+        n++;
+      }
+    }
+    level++;
+  }
+  return n;
 }

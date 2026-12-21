@@ -198,5 +198,49 @@ public final class BoundaryBench {
         // rawset
         bench("P3 rawset(String, number)", RUN_ITERS, () -> plain.rawset("x", 456.0));
         bench("P3 rawset(int, number)", RUN_ITERS, () -> plain.rawset(1, (Object) 456.0));
+
+        // Priority 7: TableWireCodec bulk save/load & call-stack introspection
+        KahluaTableImpl wireTbl = (KahluaTableImpl) platform.newTable();
+        for (int i = 0; i < 20; i++) {
+            wireTbl.rawset("k" + i, (double) i);
+            wireTbl.rawset("s" + i, "val_" + i);
+        }
+        KahluaTableImpl nested = (KahluaTableImpl) platform.newTable();
+        for (int i = 0; i < 10; i++) {
+            nested.rawset("n" + i, (double) (i * 3));
+        }
+        wireTbl.rawset("nested", nested);
+        ByteBuffer wireBb = ByteBuffer.allocateDirect(16384);
+        KahluaTableImpl wireDst = (KahluaTableImpl) platform.newTable();
+        bench("P7 wire save (50-entry nested DirectBB)", 50_000, () -> {
+            try {
+                wireBb.clear();
+                wireTbl.save(wireBb);
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
+        wireBb.clear();
+        wireTbl.save(wireBb);
+        int wireLen = wireBb.position();
+        bench("P7 wire load (50-entry nested DirectBB)", 50_000, () -> {
+            try {
+                wireBb.position(0).limit(wireLen);
+                wireDst.load(wireBb, 25);
+            } catch (Exception e) { throw new RuntimeException(e); }
+        });
+
+        JavaFunction jfFrameTop = (LuaCallFrame f, int n) ->
+                f.push((double) thread.getCurrentCoroutine().getCallframeTop());
+        JavaFunction jfFrameStack = (LuaCallFrame f, int n) -> {
+            sink = thread.getCurrentCoroutine().getCallframeStack();
+            return 0;
+        };
+        env.rawset("jfFrameTop", jfFrameTop);
+        env.rawset("jfFrameStack", jfFrameStack);
+        benchLuaLoop("P7 coroutine.getCallframeTop()", thread, env,
+                "local n = ...; local function b() local r = jfFrameTop(); return r end; local function a() local r = b(); return r end; for i = 1, n do a() end",
+                100_000);
+        benchLuaLoop("P7 coroutine.getCallframeStack()", thread, env,
+                "local n = ...; local function b() local r = jfFrameStack(); return r end; local function a() local r = b(); return r end; for i = 1, n do a() end",
+                50_000);
     }
 }

@@ -81,6 +81,7 @@ final class LuaBridge {
                 throw new IllegalStateException("pz-luajit: bridge.lua failed to load");
             }
             pushStateClosure(l, GC_STUB);
+            LuaJit.pzRegisterInternalCfn(l, -1);
             LuaJit.pzPushJfidHelper(l);
             status = LuaJit.pcall(l, 2, 1, 0);
             if (status != LUA_OK) {
@@ -96,16 +97,20 @@ final class LuaBridge {
             // Attach Java-side class-metatable dispatchers to defaultMt.
             refs.pushDefaultMt(l);
             pushStateClosure(l, CLASSIDX_STUB);
+            LuaJit.pzRegisterInternalCfn(l, -1);
             LuaJit.setField(l, -2, "classidx");
             pushStateClosure(l, CLASSSET_STUB);
+            LuaJit.pzRegisterInternalCfn(l, -1);
             LuaJit.setField(l, -2, "classset");
             LuaJit.pop(l, 1);
 
             // Attach foreign-table dispatchers to foreignDispatch.
             refs.pushForeignDispatch(l);
             pushStateClosure(l, FZIDX_STUB);
+            LuaJit.pzRegisterInternalCfn(l, -1);
             LuaJit.setField(l, -2, "fzidx");
             pushStateClosure(l, FZSET_STUB);
+            LuaJit.pzRegisterInternalCfn(l, -1);
             LuaJit.setField(l, -2, "fzset");
             // fzlen (D13): # of a foreign table is its own len() (KahluaUtil.len over rawget), as in Kahlua;
             // the patched VM honours __len only on metatables that carry __pzforeign.

@@ -47,6 +47,26 @@ typedef struct PzCallFrame {
   PzVal   ret[2];
 } PzCallFrame;
 
+/* Priority 7: 32-byte compact call-frame record for zero-Lua-alloc stack introspection. */
+#define PZ_FRAME_LUA   0
+#define PZ_FRAME_JAVA  1
+#define PZ_FRAME_C     2
+
+typedef struct PzFrameInfo {
+  uint8_t  kind;     /* PZ_FRAME_* */
+  uint8_t  pad[3];
+  int32_t  line;     /* Lua currentline, or Java handleId */
+  int32_t  src_len;  /* byte len of source string (0 if none) */
+  int32_t  name_len; /* byte len of function name (0 if none) */
+  uint64_t src_ptr;  /* const char* into GCproto->chunkname */
+  uint64_t name_ptr; /* const char* into GCstr / static literal */
+} PzFrameInfo;
+
+/* Priority 7: Bulk wire codec error codes. */
+#define PZ_WIRE_FALLBACK (-1)
+#define PZ_WIRE_NESTING  (-2)
+#define PZ_WIRE_OVERFLOW (-3)
+
 /* Java upcall signature invoked by pz_c_dispatch. Returns >=0 on success, <0 to raise lua_error(L). */
 typedef int32_t (*PzDispatchFn)(lua_State *L, int32_t handle_id, int32_t nargs, PzCallFrame *cf);
 

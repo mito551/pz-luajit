@@ -1,12 +1,18 @@
 package pzluajit.vm;
 
+import pzluajit.ffi.LuaJit;
+import se.krka.kahlua.j2se.KahluaTableImpl;
 import se.krka.kahlua.vm.KahluaTable;
 import se.krka.kahlua.vm.KahluaTableIterator;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,12 +34,129 @@ public final class TableWireCodec {
     // ---- ByteBuffer entry points ----
 
     public static void save(KahluaTable table, ByteBuffer bb) throws IOException {
+        if (table instanceof KahluaTableImpl impl && tryNativeSave(impl, bb)) {
+            return;
+        }
         saveTable(table, new ByteBufferOut(bb));
     }
 
     public static void load(KahluaTable table, ByteBuffer bb, int version, int nesting,
             Supplier<? extends KahluaTable> newTable) throws IOException {
+        if (table instanceof KahluaTableImpl impl && tryNativeLoad(impl, bb, version, nesting)) {
+            return;
+        }
         loadTable(table, new ByteBufferIn(bb), version, nesting, newTable);
+    }
+
+    private static boolean tryNativeSave(KahluaTableImpl impl, ByteBuffer bb) {
+        int remaining = bb.remaining();
+        if (remaining < 4) {
+            return false;
+        }
+        boolean be = bb.order() == ByteOrder.BIG_ENDIAN;
+        LuaState st = impl.state;
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prev = st.enterFast(ts);
+        try {
+            MemorySegment l = st.activeOrMainL();
+            if (bb.isDirect()) {
+                MemorySegment dst = MemorySegment.ofBuffer(bb);
+                int written = LuaJit.pzTableSaveBb(l, impl.ref, dst, remaining, be);
+                if (written >= 0) {
+                    bb.position(bb.position() + written);
+                    return true;
+                }
+                return false;
+            }
+            // Heap ByteBuffer: fast path into reusable 64KB off-heap scratch, fallback to confined Arena if larger.
+            int scratchCap = Math.min(remaining, LuaJit.PZ_WIRE_SCRATCH_CAP);
+            MemorySegment wire = ts.scratch.wireBuf;
+            int written = LuaJit.pzTableSaveBb(l, impl.ref, wire, scratchCap, be);
+            if (written >= 0) {
+                copySegmentToByteBuffer(wire, written, bb);
+                return true;
+            }
+            if (written == LuaJit.PZ_WIRE_OVERFLOW && remaining > LuaJit.PZ_WIRE_SCRATCH_CAP) {
+                try (Arena arena = Arena.ofConfined()) {
+                    MemorySegment big = arena.allocate(remaining, 8);
+                    written = LuaJit.pzTableSaveBb(l, impl.ref, big, remaining, be);
+                    if (written >= 0) {
+                        copySegmentToByteBuffer(big, written, bb);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } finally {
+            st.exitFast(ts, prev);
+        }
+    }
+
+    private static void copySegmentToByteBuffer(MemorySegment src, int len, ByteBuffer bb) {
+        if (len == 0) {
+            return;
+        }
+        if (bb.hasArray()) {
+            int offset = bb.arrayOffset() + bb.position();
+            MemorySegment.copy(src, ValueLayout.JAVA_BYTE, 0L, bb.array(), offset, len);
+            bb.position(bb.position() + len);
+        } else {
+            byte[] tmp = new byte[len];
+            MemorySegment.copy(src, ValueLayout.JAVA_BYTE, 0L, tmp, 0, len);
+            bb.put(tmp);
+        }
+    }
+
+    private static boolean tryNativeLoad(KahluaTableImpl impl, ByteBuffer bb, int version, int nesting) {
+        int remaining = bb.remaining();
+        if (remaining < 4) {
+            return false;
+        }
+        boolean be = bb.order() == ByteOrder.BIG_ENDIAN;
+        LuaState st = impl.state;
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prev = st.enterFast(ts);
+        try {
+            MemorySegment l = st.activeOrMainL();
+            int consumed;
+            if (bb.isDirect()) {
+                MemorySegment src = MemorySegment.ofBuffer(bb);
+                consumed = LuaJit.pzTableLoadBb(l, impl.ref, src, remaining, version, nesting, be);
+            } else if (remaining <= LuaJit.PZ_WIRE_SCRATCH_CAP) {
+                MemorySegment wire = ts.scratch.wireBuf;
+                copyByteBufferToSegment(bb, remaining, wire);
+                consumed = LuaJit.pzTableLoadBb(l, impl.ref, wire, remaining, version, nesting, be);
+            } else {
+                try (Arena arena = Arena.ofConfined()) {
+                    MemorySegment big = arena.allocate(remaining, 8);
+                    copyByteBufferToSegment(bb, remaining, big);
+                    consumed = LuaJit.pzTableLoadBb(l, impl.ref, big, remaining, version, nesting, be);
+                }
+            }
+            if (consumed >= 0) {
+                bb.position(bb.position() + consumed);
+                st.classMetatables.invalidateIf(impl);
+                return true;
+            }
+            if (consumed == LuaJit.PZ_WIRE_NESTING) {
+                throw new RuntimeException(NESTING_EXCEEDED_MESSAGE);
+            }
+            return false;
+        } finally {
+            st.exitFast(ts, prev);
+        }
+    }
+
+    private static void copyByteBufferToSegment(ByteBuffer bb, int len, MemorySegment dst) {
+        if (bb.hasArray()) {
+            MemorySegment.copy(bb.array(), bb.arrayOffset() + bb.position(), dst, ValueLayout.JAVA_BYTE, 0L, len);
+        } else {
+            byte[] tmp = new byte[len];
+            int pos = bb.position();
+            bb.get(tmp);
+            bb.position(pos);
+            MemorySegment.copy(tmp, 0, dst, ValueLayout.JAVA_BYTE, 0L, len);
+        }
     }
 
     public static Object loadValue(ByteBuffer bb, int version, byte tag,
