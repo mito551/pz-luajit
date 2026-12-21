@@ -3,6 +3,7 @@ build/
 lib/
 native/*/
 !native/patches/
+!native/bridge/
 !native/loader/
 native/loader/*
 !native/loader/*.c

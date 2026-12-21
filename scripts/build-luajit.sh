@@ -9,8 +9,9 @@ if [ "$HAVE" != "$WANT" ]; then
   echo "pz-luajit: LuaJIT checkout is $HAVE, expected $WANT (see native/LUAJIT_COMMIT)" >&2
   exit 1
 fi
-# Kahlua compatibility patches (docs/compat-catchers.md), applied in order to the pristine export.
+# Kahlua compatibility patches (docs/compat-catchers.md) + native bridge, applied in order.
 apply_patches() {
+  cp "$ROOT"/native/bridge/lj_pzbridge.h "$ROOT"/native/bridge/lj_pzbridge.c "$1/src/"
   for p in "$ROOT"/native/patches/*.patch; do
     patch -s -d "$1" -p1 < "$p" || { echo "pz-luajit: $p does not apply" >&2; exit 1; }
   done

@@ -6,7 +6,10 @@ import se.krka.kahlua.vm.KahluaTable;
 
 import java.lang.foreign.MemorySegment;
 import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -22,6 +25,7 @@ public final class ClassMetatables {
     private final LuaState state;
     private KahluaTableImpl classCmTable;
     private final Map<Class<?>, Object> classMtCache = new ConcurrentHashMap<>();
+    private final Set<KahluaTable> gcEnsured = Collections.newSetFromMap(new IdentityHashMap<>());
 
     ClassMetatables(LuaState state) {
         this.state = state;
@@ -30,12 +34,19 @@ public final class ClassMetatables {
     void reset(KahluaTableImpl cmTable) {
         classCmTable = cmTable;
         classMtCache.clear();
+        gcEnsured.clear();
     }
 
     void invalidateIf(KahluaTableImpl table) {
         if (classCmTable == table) {
             classMtCache.clear();
+            gcEnsured.clear();
         }
+    }
+
+    /** Returns true the first time a class metatable is attached to a userdata (caller ensures __gc once). */
+    boolean claimEnsureGc(KahluaTable mt) {
+        return gcEnsured.add(mt);
     }
 
     /** Stock Kahlua BFS over superclass then interfaces against __classmetatables, with invalidation. */

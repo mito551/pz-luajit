@@ -7,18 +7,12 @@ import java.lang.foreign.MemorySegment;
 import static pzluajit.ffi.LuaJit.LUA_REGISTRYINDEX;
 
 /**
- * Registry reference bundle for all values exported by {@code bridge.lua} plus interned
- * metatable-probe string keys. Centralizes {@link LuaJit#pushRegistryRef} so bridge code
- * never threads raw registry index boilerplate across call sites.
+ * Flat-ref bundle for values exported by {@code bridge.lua}.
+ * JavaFunction/userdata/forward-proxy caches now live natively in {@code PzState} (lj_pzbridge.c).
  */
 final class BridgeRefs {
-    final int wrap;
-    final int wrappedFuncs;
-    final int javaFuncIds;
-    final int userdataByHandle;
     final int defaultMt;
     final int gcFn;
-    final int forwardProxyIds;
     final int protofn;
     final int tableget;
     final int tableset;
@@ -32,18 +26,11 @@ final class BridgeRefs {
     final int foreignTables;
     final int foreignDispatch;
     final int newForeignFront;
-    final int foreignKey;
-    final int gcKey;
     private int foreignNext;
 
     private BridgeRefs(MemorySegment l, int bridgeIdx) {
-        this.wrap = refMember(l, bridgeIdx, "wrap");
-        this.wrappedFuncs = refMember(l, bridgeIdx, "wrappedFuncs");
-        this.javaFuncIds = refMember(l, bridgeIdx, "javaFuncIds");
-        this.userdataByHandle = refMember(l, bridgeIdx, "userdataByHandle");
         this.defaultMt = refMember(l, bridgeIdx, "defaultMt");
         this.gcFn = refMember(l, bridgeIdx, "gcfn");
-        this.forwardProxyIds = refMember(l, bridgeIdx, "forwardProxyIds");
         this.protofn = refMember(l, bridgeIdx, "protofn");
         this.tableget = refMember(l, bridgeIdx, "tableget");
         this.tableset = refMember(l, bridgeIdx, "tableset");
@@ -57,11 +44,6 @@ final class BridgeRefs {
         this.foreignTables = refMember(l, bridgeIdx, "foreignTables");
         this.foreignDispatch = refMember(l, bridgeIdx, "foreignDispatch");
         this.newForeignFront = refMember(l, bridgeIdx, "newForeignFront");
-
-        LuaJit.pushString(l, "__pzforeign");
-        this.foreignKey = LuaJit.ref(l, LUA_REGISTRYINDEX);
-        LuaJit.pushString(l, "__gc");
-        this.gcKey = LuaJit.ref(l, LUA_REGISTRYINDEX);
     }
 
     static BridgeRefs capture(MemorySegment l, int bridgeIdx) {
@@ -80,32 +62,8 @@ final class BridgeRefs {
         LuaJit.pushRegistryRef(l, ref);
     }
 
-    void pushWrap(MemorySegment l) {
-        LuaJit.pushRegistryRef(l, wrap);
-    }
-
-    void pushWrappedFuncs(MemorySegment l) {
-        LuaJit.pushRegistryRef(l, wrappedFuncs);
-    }
-
-    void pushJavaFuncIds(MemorySegment l) {
-        LuaJit.pushRegistryRef(l, javaFuncIds);
-    }
-
-    void pushUserdataByHandle(MemorySegment l) {
-        LuaJit.pushRegistryRef(l, userdataByHandle);
-    }
-
     void pushDefaultMt(MemorySegment l) {
         LuaJit.pushRegistryRef(l, defaultMt);
-    }
-
-    void pushGcFn(MemorySegment l) {
-        LuaJit.pushRegistryRef(l, gcFn);
-    }
-
-    void pushForwardProxyIds(MemorySegment l) {
-        LuaJit.pushRegistryRef(l, forwardProxyIds);
     }
 
     void pushProtofn(MemorySegment l) {
@@ -130,14 +88,6 @@ final class BridgeRefs {
 
     void pushNewForeignFront(MemorySegment l) {
         LuaJit.pushRegistryRef(l, newForeignFront);
-    }
-
-    void pushForeignKey(MemorySegment l) {
-        LuaJit.pushRegistryRef(l, foreignKey);
-    }
-
-    void pushGcKey(MemorySegment l) {
-        LuaJit.pushRegistryRef(l, gcKey);
     }
 
     private static int refMember(MemorySegment l, int tableIdx, String name) {

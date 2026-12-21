@@ -4,13 +4,17 @@ import pzluajit.ffi.LuaJit;
 import pzluajit.vm.LuaState;
 import pzluajit.vm.Marshal;
 import se.krka.kahlua.j2se.J2SEPlatform;
+import se.krka.kahlua.j2se.KahluaTableImpl;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
 
 /**
- * Shadow of the stock Kahlua call frame, built over the dispatch upcall's
- * argument window: get(i) reads argument i, push appends results.
+ * Shadow of the stock Kahlua call frame, backed by the native {@code PzCallFrame}
+ * staging buffer when dispatched via {@code pz_c_dispatch}: {@code get(i)} reads
+ * inline staged args with zero FFM downcalls, and {@code push} stages primitive/ref
+ * returns with zero FFM downcalls (falling back to the Lua stack transparently).
  */
 public class LuaCallFrame {
     public static final String PZLUAJIT = "1";
@@ -25,27 +29,37 @@ public class LuaCallFrame {
     private static final Object UNSET = new Object();
 
     private final LuaState state;
-    private final MemorySegment l; // the thread the upcall runs on; may be a coroutine or the finalizer thread
+    private final MemorySegment l;
+    private final MemorySegment cf; // native PzCallFrame staging buffer, or null
     private final int argBase;
-    private final int resultBase; // first result slot (just above the Boolean.TRUE upcall marker)
+    private final int resultBase;
     public final int nArguments; // public like stock
     private final Platform platform;
 
-    // Cache unmarshaled incoming arguments: MultiLuaJavaInvoker probes each overload via get(i)
-    // and then calls prepareCall() which reads get(i) again. Inline first 3 to avoid array allocs.
+    // Inline return staging (0..2 primitive/nil/ref values staged in cf->ret[] with zero FFM calls)
+    private int stagedCount;
+    private boolean directStack;
+
+    // Cache unmarshaled incoming arguments (MultiLuaJavaInvoker probes get(i) repeatedly)
     private Object arg0 = UNSET;
     private Object arg1 = UNSET;
     private Object arg2 = UNSET;
     private Object[] extraArgs;
 
     public LuaCallFrame(LuaState state, MemorySegment l, int argBase, int nArguments, Platform platform) {
+        this(state, l, null, argBase, nArguments, platform);
+    }
+
+    public LuaCallFrame(LuaState state, MemorySegment l, MemorySegment cf, int argBase, int nArguments, Platform platform) {
         this.state = state;
         this.l = l;
+        this.cf = cf;
         this.argBase = argBase;
-        this.resultBase = argBase + nArguments + 1;
+        this.resultBase = argBase + nArguments;
         this.localBase = argBase;
         this.nArguments = nArguments;
         this.platform = platform;
+        this.directStack = (cf == null);
         this.coroutine = state != null ? state.currentCoroutine() : null;
     }
 
@@ -56,11 +70,13 @@ public class LuaCallFrame {
     public LuaCallFrame(LuaState state, LuaClosure closure, int pc, String[] localNames, Object[] localValues) {
         this.state = state;
         this.l = null;
+        this.cf = null;
         this.argBase = 0;
         this.resultBase = 0;
         this.localBase = 0;
         this.nArguments = 0;
         this.platform = null;
+        this.directStack = true;
         this.closure = closure;
         this.pc = pc;
         this.localNames = localNames;
@@ -72,13 +88,25 @@ public class LuaCallFrame {
     public LuaCallFrame(LuaState state, JavaFunction javaFunction) {
         this.state = state;
         this.l = null;
+        this.cf = null;
         this.argBase = 0;
         this.resultBase = 0;
         this.localBase = 0;
         this.nArguments = 0;
         this.platform = null;
+        this.directStack = true;
         this.javaFunction = javaFunction;
         this.coroutine = state != null ? state.currentCoroutine() : null;
+    }
+
+    private Object readArg(int index) {
+        if (cf != null && index < LuaJit.PZ_MAX_INLINE_ARGS) {
+            Object v = Marshal.decodePzVal(state, cf, LuaJit.PZ_CF_ARGS_OFF + (long) index * LuaJit.PZ_VAL_SIZE);
+            if (v != Marshal.NEEDS_SLOW_POP) {
+                return v;
+            }
+        }
+        return Marshal.pop(l, state, argBase + index);
     }
 
     public Object get(int index) {
@@ -88,21 +116,21 @@ public class LuaCallFrame {
         if (index == 0) {
             Object v = arg0;
             if (v == UNSET) {
-                arg0 = v = Marshal.pop(l, state, argBase);
+                arg0 = v = readArg(0);
             }
             return v;
         }
         if (index == 1) {
             Object v = arg1;
             if (v == UNSET) {
-                arg1 = v = Marshal.pop(l, state, argBase + 1);
+                arg1 = v = readArg(1);
             }
             return v;
         }
         if (index == 2) {
             Object v = arg2;
             if (v == UNSET) {
-                arg2 = v = Marshal.pop(l, state, argBase + 2);
+                arg2 = v = readArg(2);
             }
             return v;
         }
@@ -115,20 +143,143 @@ public class LuaCallFrame {
         }
         Object v = cache[ei];
         if (v == UNSET) {
-            cache[ei] = v = Marshal.pop(l, state, argBase + index);
+            cache[ei] = v = readArg(index);
         }
         return v;
     }
 
+    // ---- Unboxed fast accessors for Priority 2 bytecode-generated invokers ----
+
+    public int getArgTag(int index) {
+        if (cf != null && index >= 0 && index < nArguments && index < LuaJit.PZ_MAX_INLINE_ARGS) {
+            return cf.get(ValueLayout.JAVA_BYTE, LuaJit.PZ_CF_ARGS_OFF + (long) index * LuaJit.PZ_VAL_SIZE + LuaJit.PZ_VAL_TAG_OFF) & 0xFF;
+        }
+        return LuaJit.PZ_TAG_SLOW;
+    }
+
+    public double getArgDouble(int index) {
+        return cf.get(ValueLayout.JAVA_DOUBLE, LuaJit.PZ_CF_ARGS_OFF + (long) index * LuaJit.PZ_VAL_SIZE + LuaJit.PZ_VAL_DATA_OFF);
+    }
+
+    public boolean getArgBoolean(int index) {
+        return cf.get(ValueLayout.JAVA_LONG, LuaJit.PZ_CF_ARGS_OFF + (long) index * LuaJit.PZ_VAL_SIZE + LuaJit.PZ_VAL_DATA_OFF) != 0L;
+    }
+
+    public int getArgHandleId(int index) {
+        return (int) cf.get(ValueLayout.JAVA_LONG, LuaJit.PZ_CF_ARGS_OFF + (long) index * LuaJit.PZ_VAL_SIZE + LuaJit.PZ_VAL_DATA_OFF);
+    }
+
+    public int pushDouble(double d) {
+        if (!directStack && stagedCount < 2) {
+            long off = LuaJit.PZ_CF_RET_OFF + (long) stagedCount * LuaJit.PZ_VAL_SIZE;
+            cf.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_NUM);
+            cf.set(ValueLayout.JAVA_DOUBLE, off + LuaJit.PZ_VAL_DATA_OFF, d);
+            stagedCount++;
+            return 1;
+        }
+        flushToStack();
+        LuaJit.pushNumber(l, d);
+        return 1;
+    }
+
+    public int pushBoolean(boolean b) {
+        if (!directStack && stagedCount < 2) {
+            long off = LuaJit.PZ_CF_RET_OFF + (long) stagedCount * LuaJit.PZ_VAL_SIZE;
+            cf.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_BOOL);
+            cf.set(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, b ? 1L : 0L);
+            stagedCount++;
+            return 1;
+        }
+        flushToStack();
+        LuaJit.pushBoolean(l, b);
+        return 1;
+    }
+
     public int push(Object a) {
+        if (!directStack && stagedCount < 2) {
+            long off = LuaJit.PZ_CF_RET_OFF + (long) stagedCount * LuaJit.PZ_VAL_SIZE;
+            if (a == null) {
+                cf.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_NIL);
+                stagedCount++;
+                return 1;
+            }
+            if (a instanceof Double d) {
+                cf.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_NUM);
+                cf.set(ValueLayout.JAVA_DOUBLE, off + LuaJit.PZ_VAL_DATA_OFF, d);
+                stagedCount++;
+                return 1;
+            }
+            if (a instanceof Boolean b) {
+                cf.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_BOOL);
+                cf.set(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, b ? 1L : 0L);
+                stagedCount++;
+                return 1;
+            }
+            if (a instanceof KahluaTableImpl t && t.state == state) {
+                cf.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_REF);
+                cf.set(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, t.ref);
+                stagedCount++;
+                return 1;
+            }
+            if (a instanceof LuaClosure c && c.state == state) {
+                cf.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_REF);
+                cf.set(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, c.ref);
+                stagedCount++;
+                return 1;
+            }
+            if (a instanceof Coroutine co && co.state == state) {
+                cf.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_REF);
+                cf.set(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, co.ref);
+                stagedCount++;
+                return 1;
+            }
+        }
+        flushToStack();
         Marshal.push(l, state, a);
         return 1;
     }
 
     public int push(Object a, Object b) {
-        Marshal.push(l, state, a);
-        Marshal.push(l, state, b);
+        push(a);
+        push(b);
         return 2;
+    }
+
+    /** Flushes any inline staged return values onto the Lua stack and switches to direct-stack mode. */
+    public void flushToStack() {
+        if (directStack) {
+            return;
+        }
+        directStack = true;
+        for (int i = 0; i < stagedCount; i++) {
+            long off = LuaJit.PZ_CF_RET_OFF + (long) i * LuaJit.PZ_VAL_SIZE;
+            int tag = cf.get(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF) & 0xFF;
+            switch (tag) {
+                case LuaJit.PZ_TAG_NIL -> LuaJit.pushNil(l);
+                case LuaJit.PZ_TAG_NUM -> LuaJit.pushNumber(l, cf.get(ValueLayout.JAVA_DOUBLE, off + LuaJit.PZ_VAL_DATA_OFF));
+                case LuaJit.PZ_TAG_BOOL -> LuaJit.pushBoolean(l, cf.get(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF) != 0L);
+                case LuaJit.PZ_TAG_REF -> LuaJit.pushRegistryRef(l, (int) cf.get(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF));
+                default -> LuaJit.pushNil(l);
+            }
+        }
+        stagedCount = 0;
+    }
+
+    /** Commits return count to {@code cf} before returning to {@code pz_c_dispatch}. */
+    public int finishReturn(int rc) {
+        if (cf == null) {
+            return rc;
+        }
+        if (!directStack) {
+            if (rc <= stagedCount) {
+                cf.set(ValueLayout.JAVA_INT, LuaJit.PZ_CF_RET_COUNT_OFF, Math.max(rc, 0));
+                return rc;
+            }
+            flushToStack();
+        }
+        cf.set(ValueLayout.JAVA_INT, LuaJit.PZ_CF_RET_COUNT_OFF, -1);
+        cf.set(ValueLayout.JAVA_INT, LuaJit.PZ_CF_RET_AUX_OFF, rc);
+        return rc;
     }
 
     /** Stock frames always carry the platform (Java functions build tables with it); the game has one. */
@@ -185,18 +336,30 @@ public class LuaCallFrame {
     public void stackCopy(int from, int to, int len) {
     }
 
-    // Stock-consumed members; minimal stubs until Task 9.
     public KahluaThread getThread() {
         return state == null ? null : state.currentKahluaThread;
     }
-    public int getTop() { return nArguments; }
-    public void init() { }
-    public boolean isLua() { return closure != null; }
-    public int pushNil() { return push(null); }
+
+    public int getTop() {
+        return nArguments;
+    }
+
+    public void init() {
+    }
+
+    public boolean isLua() {
+        return closure != null;
+    }
+
+    public int pushNil() {
+        return push(null);
+    }
+
     public void set(int index, Object value) {
         if (l == null || index < 0) {
             return;
         }
+        flushToStack();
         int slot = resultBase + index;
         if (LuaJit.getTop(l) < slot) {
             LuaJit.setTop(l, slot);
@@ -209,8 +372,10 @@ public class LuaCallFrame {
         if (l == null || top < 0) {
             return;
         }
+        flushToStack();
         LuaJit.setTop(l, resultBase + top - 1);
     }
+
     public java.lang.StackTraceElement toStackTraceElement() {
         return closure == null ? null : closure.toStackTraceElement(pc);
     }

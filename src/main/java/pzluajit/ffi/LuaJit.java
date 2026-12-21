@@ -11,9 +11,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /**
- * Typed FFM seam onto libluajit using {@code invokeExact} downcalls.
- * Owns all {@link FunctionDescriptor}, {@link Arena}, {@link ValueLayout},
- * C-string codec, userdata int-id layout, and upcall stub mechanics.
+ * Typed FFM seam onto libluajit + lj_pzbridge using {@code invokeExact} downcalls.
+ * Uses {@link Linker.Option#critical(boolean)} strictly on pure, non-allocating,
+ * non-throwing C functions. Owns all {@link FunctionDescriptor}, {@link Arena},
+ * {@link ValueLayout}, {@code PzVal}/{@code PzCallFrame} struct offsets, and upcall stubs.
  */
 public final class LuaJit {
     public static final int LUA_MULTRET = -1;
@@ -34,11 +35,45 @@ public final class LuaJit {
     public static final int LUA_TUSERDATA = 7;
     public static final int LUA_TTHREAD = 8;
 
+    // ---- lj_pzbridge.h shared value tags & binary struct layouts ----
+    public static final int PZ_TAG_NIL = 0;
+    public static final int PZ_TAG_BOOL = 1;
+    public static final int PZ_TAG_NUM = 2;
+    public static final int PZ_TAG_STR = 3;
+    public static final int PZ_TAG_USERDATA = 4;
+    public static final int PZ_TAG_TABLE_PROXY = 5;
+    public static final int PZ_TAG_TABLE_NEW = 6;
+    public static final int PZ_TAG_FUNC_PROXY = 7;
+    public static final int PZ_TAG_FUNC_JAVA = 8;
+    public static final int PZ_TAG_FUNC_NEW = 9;
+    public static final int PZ_TAG_THREAD_PROXY = 10;
+    public static final int PZ_TAG_THREAD_NEW = 11;
+    public static final int PZ_TAG_FOREIGN_TAB = 12;
+    public static final int PZ_TAG_REF = 13;
+    public static final int PZ_TAG_SLOW = 14;
+
+    public static final int PZ_MAX_INLINE_ARGS = 16;
+    public static final int PZ_VAL_SIZE = 16;
+    public static final long PZ_VAL_TAG_OFF = 0L;
+    public static final long PZ_VAL_AUX_OFF = 4L;
+    public static final long PZ_VAL_DATA_OFF = 8L;
+
+    public static final long PZ_CF_NARGS_OFF = 0L;
+    public static final long PZ_CF_RET_COUNT_OFF = 4L;
+    public static final long PZ_CF_RET_AUX_OFF = 8L;
+    public static final long PZ_CF_ARGS_OFF = 16L;
+    public static final long PZ_CF_RET_OFF = 16L + (long) PZ_MAX_INLINE_ARGS * PZ_VAL_SIZE;
+    public static final long PZ_CF_SIZE = PZ_CF_RET_OFF + 2L * PZ_VAL_SIZE;
+
     private static final Linker LINKER = Linker.nativeLinker();
+    private static final Linker.Option CRITICAL = Linker.Option.critical(false);
     private static final SymbolLookup LIB = SymbolLookup.libraryLookup(NativeLib.resolve(), Arena.global());
     private static final FunctionDescriptor CFUNCTION_DESC =
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS);
+    private static final FunctionDescriptor PZ_DISPATCH_DESC =
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS);
 
+    // ---- Stock Lua C API downcalls ----
     private static final MethodHandle LUA_L_NEWSTATE = down("luaL_newstate",
             FunctionDescriptor.of(ValueLayout.ADDRESS));
     private static final MethodHandle LUA_L_OPENLIBS = down("luaL_openlibs",
@@ -47,7 +82,7 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
     private static final MethodHandle LUA_PCALL = down("lua_pcall",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-    private static final MethodHandle LUA_GETTOP = down("lua_gettop",
+    private static final MethodHandle LUA_GETTOP = downCrit("lua_gettop",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle LUA_TOLSTRING = down("lua_tolstring",
             FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
@@ -56,26 +91,26 @@ public final class LuaJit {
     private static final MethodHandle LUA_CLOSE = down("lua_close",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
 
-    private static final MethodHandle LUA_TYPE = down("lua_type",
+    private static final MethodHandle LUA_TYPE = downCrit("lua_type",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-    private static final MethodHandle LUA_TONUMBER = down("lua_tonumber",
+    private static final MethodHandle LUA_TONUMBER = downCrit("lua_tonumber",
             FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-    private static final MethodHandle LUA_TOBOOLEAN = down("lua_toboolean",
+    private static final MethodHandle LUA_TOBOOLEAN = downCrit("lua_toboolean",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-    private static final MethodHandle LUA_TOUSERDATA = down("lua_touserdata",
+    private static final MethodHandle LUA_TOUSERDATA = downCrit("lua_touserdata",
             FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
 
-    private static final MethodHandle LUA_PUSHNIL = down("lua_pushnil",
+    private static final MethodHandle LUA_PUSHNIL = downCrit("lua_pushnil",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
-    private static final MethodHandle LUA_PUSHNUMBER = down("lua_pushnumber",
+    private static final MethodHandle LUA_PUSHNUMBER = downCrit("lua_pushnumber",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_DOUBLE));
-    private static final MethodHandle LUA_PUSHBOOLEAN = down("lua_pushboolean",
+    private static final MethodHandle LUA_PUSHBOOLEAN = downCrit("lua_pushboolean",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle LUA_PUSHLSTRING = down("lua_pushlstring",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
-    private static final MethodHandle LUA_PUSHVALUE = down("lua_pushvalue",
+    private static final MethodHandle LUA_PUSHVALUE = downCrit("lua_pushvalue",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-    private static final MethodHandle LUA_PUSHTHREAD = down("lua_pushthread",
+    private static final MethodHandle LUA_PUSHTHREAD = downCrit("lua_pushthread",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle LUA_PUSHCCLOSURE = down("lua_pushcclosure",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
@@ -86,18 +121,18 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
     private static final MethodHandle LUA_SETMETATABLE = down("lua_setmetatable",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-    private static final MethodHandle LUA_GETMETATABLE = down("lua_getmetatable",
+    private static final MethodHandle LUA_GETMETATABLE = downCrit("lua_getmetatable",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
 
-    private static final MethodHandle LUA_RAWGET = down("lua_rawget",
+    private static final MethodHandle LUA_RAWGET = downCrit("lua_rawget",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-    private static final MethodHandle LUA_RAWGETI = down("lua_rawgeti",
+    private static final MethodHandle LUA_RAWGETI = downCrit("lua_rawgeti",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
     private static final MethodHandle LUA_RAWSET = down("lua_rawset",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle LUA_RAWSETI = down("lua_rawseti",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-    private static final MethodHandle LUA_REPLACE = down("lua_replace",
+    private static final MethodHandle LUA_REPLACE = downCrit("lua_replace",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle LUA_SETFIELD = down("lua_setfield",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
@@ -113,6 +148,86 @@ public final class LuaJit {
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
     private static final MethodHandle LUA_NEXT = down("lua_next",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+
+    // ---- lj_pzbridge.c native bridge downcalls ----
+    private static final MethodHandle PZ_INIT = down("pz_init",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_PUSH_JFID_HELPER = down("pz_push_jfid_helper",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_SET_ERRCAP = downCrit("pz_set_errcap",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_SET_GCFN = downCrit("pz_set_gcfn",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+
+    private static final MethodHandle PZ_REF_POP = down("pz_ref_pop",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_PUSH_REF = down("pz_push_ref",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_UNREF = downCrit("pz_unref",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_UNREF_PROXY = downCrit("pz_unref_proxy",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_POP_TO = downCrit("pz_pop_to",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+
+    private static final MethodHandle PZ_GET_PROXY_AT = downCrit("pz_get_proxy_at",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_MARK_FOREIGN_TABLE = downCrit("pz_mark_foreign_table",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_WRAP_AT = down("pz_wrap_at",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_NEW_TABLE_PROXY = down("pz_new_table_proxy",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+
+    private static final MethodHandle PZ_PUSH_JAVAFUNC = down("pz_push_javafunc",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_UDATA_IS_CACHED = downCrit("pz_udata_is_cached",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_PUSH_CACHED_USERDATA = down("pz_push_cached_userdata",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_NEW_USERDATA_CACHED = down("pz_new_userdata_cached",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+
+    private static final MethodHandle PZ_RAWGET_STR_DIRECT = downCrit("pz_rawget_str_direct",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_RAWGET_STR_MT = downCrit("pz_rawget_str_mt",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_RAWGET_INT_MT = downCrit("pz_rawget_int_mt",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_TABLE_GET_STR = downCrit("pz_table_get_str",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_INTERN_STR_REF = down("pz_intern_str_ref",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_RAWGET_STRREF_MT = downCrit("pz_rawget_strref_mt",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_TABLE_GET_STRREF = downCrit("pz_table_get_strref",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_TABLE_ISEMPTY = downCrit("pz_table_isempty",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_TABLE_SIZE = downCrit("pz_table_size",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+
+    private static final MethodHandle PZ_RAWSET_STR_NUM = down("pz_rawset_str_num",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_DOUBLE));
+    private static final MethodHandle PZ_RAWSET_STR_BOOL = down("pz_rawset_str_bool",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_RAWSET_STR_NIL = down("pz_rawset_str_nil",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_RAWSET_STR_STR = down("pz_rawset_str_str",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_RAWSET_STR_REF = down("pz_rawset_str_ref",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_RAWSET_STR_JFUNC = down("pz_rawset_str_jfunc",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_RAWSET_INT_NUM = down("pz_rawset_int_num",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_DOUBLE));
+    private static final MethodHandle PZ_RAWSET_INT_NIL = down("pz_rawset_int_nil",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+
+    private static final MethodHandle PZ_PCALL_VOID_0 = down("pz_pcall_void_0",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_PCALL_VOID_1_REF = down("pz_pcall_void_1_ref",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
 
     private static final int SCRATCH_CAP = 4096;
 
@@ -131,14 +246,20 @@ public final class LuaJit {
     }
 
     /** Per-thread reusable native scratch memory (GC-managed via Arena.ofAuto) to avoid per-call Arena/malloc. */
-    private static final class Scratch {
+    public static final class Scratch {
         final Arena arena = Arena.ofAuto();
         final MemorySegment sizePtr = arena.allocate(ValueLayout.JAVA_LONG);
-        final MemorySegment buf = arena.allocate(SCRATCH_CAP, 1);
+        final MemorySegment buf = arena.allocate(SCRATCH_CAP, 8);
+        final MemorySegment buf2 = arena.allocate(SCRATCH_CAP, 8);
+        public final MemorySegment pzVal = arena.allocate(PZ_VAL_SIZE, 8);
         final byte[] strBuf = new byte[SCRATCH_CAP];
     }
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+
+    public static Scratch scratch() {
+        return SCRATCH.get();
+    }
 
     private LuaJit() {
     }
@@ -149,9 +270,54 @@ public final class LuaJit {
         return LINKER.downcallHandle(symbol, descriptor);
     }
 
+    private static MethodHandle downCrit(String name, FunctionDescriptor descriptor) {
+        MemorySegment symbol = LIB.find(name)
+                .orElseThrow(() -> new NoSuchMethodError("pz-luajit: missing symbol " + name));
+        return LINKER.downcallHandle(symbol, descriptor, CRITICAL);
+    }
+
     /** Allocates a permanent C-function upcall stub (call once statically per handler). */
     public static MemorySegment createUpcallStub(MethodHandle target) {
         return LINKER.upcallStub(target, CFUNCTION_DESC, Arena.global());
+    }
+
+    /** Allocates the permanent native C-trampoline dispatch upcall stub. */
+    public static MemorySegment createDispatchUpcallStub(MethodHandle target) {
+        return LINKER.upcallStub(target, PZ_DISPATCH_DESC, Arena.global());
+    }
+
+    // ---- Native bridge lifecycle ----
+
+    public static MemorySegment pzInit(MemorySegment l, MemorySegment dispatchStub) {
+        try {
+            return (MemorySegment) PZ_INIT.invokeExact(l, dispatchStub);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzPushJfidHelper(MemorySegment l) {
+        try {
+            PZ_PUSH_JFID_HELPER.invokeExact(l);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzSetErrcap(MemorySegment l, int errcapRef) {
+        try {
+            PZ_SET_ERRCAP.invokeExact(l, errcapRef);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzSetGcfn(MemorySegment l, int gcfnRef) {
+        try {
+            PZ_SET_GCFN.invokeExact(l, gcfnRef);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
     }
 
     // ---- Lifecycle ----
@@ -193,6 +359,15 @@ public final class LuaJit {
     public static void setTop(MemorySegment l, int n) {
         try {
             LUA_SETTOP.invokeExact(l, n);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    /** Critical-safe fast stack shrink to {@code base} (never grows stack). */
+    public static void popTo(MemorySegment l, int base) {
+        try {
+            PZ_POP_TO.invokeExact(l, base);
         } catch (Throwable t) {
             throw wrap(t);
         }
@@ -259,6 +434,20 @@ public final class LuaJit {
         } catch (Throwable t) {
             throw wrap(t);
         }
+    }
+
+    /** Reads UTF-8 string directly from a native GCstr data pointer (zero FFM downcalls). */
+    public static String readUtf8FromPtr(long addr, int len) {
+        if (len <= 0) {
+            return "";
+        }
+        MemorySegment view = MemorySegment.ofAddress(addr).reinterpret(len);
+        if (len <= SCRATCH_CAP) {
+            byte[] dst = SCRATCH.get().strBuf;
+            MemorySegment.copy(view, ValueLayout.JAVA_BYTE, 0, dst, 0, len);
+            return new String(dst, 0, len, StandardCharsets.UTF_8);
+        }
+        return new String(view.toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
     }
 
     /** Reads the value at idx as raw Lua string bytes; null if not a string or number. Converts numbers in place. */
@@ -355,7 +544,7 @@ public final class LuaJit {
     }
 
     public static void pushString(MemorySegment l, String s) {
-        MemorySegment ascii = copyAsciiToScratch(s, false);
+        MemorySegment ascii = copyAsciiToScratch(SCRATCH.get().buf, s, false);
         if (ascii != null) {
             try {
                 LUA_PUSHLSTRING.invokeExact(l, ascii, (long) s.length());
@@ -417,6 +606,376 @@ public final class LuaJit {
         return new UserdataHandle(id, gen);
     }
 
+    // ---- Native bridge proxy / ref / handle helpers ----
+
+    public static int pzGetProxyAt(MemorySegment l, int idx) {
+        try {
+            return (int) PZ_GET_PROXY_AT.invokeExact(l, idx);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzMarkForeignTable(MemorySegment l, int idx, int foreignHandleId) {
+        try {
+            PZ_MARK_FOREIGN_TABLE.invokeExact(l, idx, foreignHandleId);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzWrapAt(MemorySegment l, int idx, int newProxyId, boolean overwriteDead) {
+        try {
+            return (int) PZ_WRAP_AT.invokeExact(l, idx, newProxyId, overwriteDead ? 1 : 0);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzNewTableProxy(MemorySegment l, int newProxyId) {
+        try {
+            return (int) PZ_NEW_TABLE_PROXY.invokeExact(l, newProxyId);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzUnrefProxy(MemorySegment l, int ref, int expectedProxyId) {
+        try {
+            PZ_UNREF_PROXY.invokeExact(l, ref, expectedProxyId);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzPushJavaFunc(MemorySegment l, int handleId) {
+        try {
+            PZ_PUSH_JAVAFUNC.invokeExact(l, handleId);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static boolean pzUdataIsCached(MemorySegment l, int handleId) {
+        try {
+            return (int) PZ_UDATA_IS_CACHED.invokeExact(l, handleId) != 0;
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static boolean pzPushCachedUserdata(MemorySegment l, int handleId) {
+        try {
+            return (int) PZ_PUSH_CACHED_USERDATA.invokeExact(l, handleId) != 0;
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzNewUserdataCached(MemorySegment l, int handleId, int gen, int mtRef, boolean ensureGc) {
+        try {
+            PZ_NEW_USERDATA_CACHED.invokeExact(l, handleId, gen, mtRef, ensureGc ? 1 : 0);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    // ---- Native bridge table fast paths ----
+
+    public static int pzInternStrRef(MemorySegment l, String key) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment seg = copyAsciiToScratch(sc.buf, key, false);
+        try {
+            if (seg != null) {
+                return (int) PZ_INTERN_STR_REF.invokeExact(l, seg, key.length());
+            }
+            byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length <= SCRATCH_CAP) {
+                MemorySegment.copy(bytes, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, bytes.length);
+                return (int) PZ_INTERN_STR_REF.invokeExact(l, sc.buf, bytes.length);
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment alloc = arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes);
+                return (int) PZ_INTERN_STR_REF.invokeExact(l, alloc, bytes.length);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzRawgetStrDirect(MemorySegment l, int tableRef, String key, MemorySegment outVal) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment seg = copyAsciiToScratch(sc.buf, key, false);
+        try {
+            if (seg != null) {
+                return (int) PZ_RAWGET_STR_DIRECT.invokeExact(l, tableRef, seg, key.length(), outVal);
+            }
+            byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length <= SCRATCH_CAP) {
+                MemorySegment.copy(bytes, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, bytes.length);
+                return (int) PZ_RAWGET_STR_DIRECT.invokeExact(l, tableRef, sc.buf, bytes.length, outVal);
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment alloc = arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes);
+                return (int) PZ_RAWGET_STR_DIRECT.invokeExact(l, tableRef, alloc, bytes.length, outVal);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzRawgetStrMt(MemorySegment l, int tableRef, String key, MemorySegment outVal) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment seg = copyAsciiToScratch(sc.buf, key, false);
+        try {
+            if (seg != null) {
+                return (int) PZ_RAWGET_STR_MT.invokeExact(l, tableRef, seg, key.length(), outVal);
+            }
+            byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length <= SCRATCH_CAP) {
+                MemorySegment.copy(bytes, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, bytes.length);
+                return (int) PZ_RAWGET_STR_MT.invokeExact(l, tableRef, sc.buf, bytes.length, outVal);
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment alloc = arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes);
+                return (int) PZ_RAWGET_STR_MT.invokeExact(l, tableRef, alloc, bytes.length, outVal);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzRawgetStrRefMt(MemorySegment l, int tableRef, int keyRef, MemorySegment outVal) {
+        try {
+            return (int) PZ_RAWGET_STRREF_MT.invokeExact(l, tableRef, keyRef, outVal);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzRawgetIntMt(MemorySegment l, int tableRef, int key, MemorySegment outVal) {
+        try {
+            return (int) PZ_RAWGET_INT_MT.invokeExact(l, tableRef, key, outVal);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzTableGetStr(MemorySegment l, int tableRef, String key, MemorySegment outVal) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment seg = copyAsciiToScratch(sc.buf, key, false);
+        try {
+            if (seg != null) {
+                return (int) PZ_TABLE_GET_STR.invokeExact(l, tableRef, seg, key.length(), outVal);
+            }
+            byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length <= SCRATCH_CAP) {
+                MemorySegment.copy(bytes, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, bytes.length);
+                return (int) PZ_TABLE_GET_STR.invokeExact(l, tableRef, sc.buf, bytes.length, outVal);
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment alloc = arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes);
+                return (int) PZ_TABLE_GET_STR.invokeExact(l, tableRef, alloc, bytes.length, outVal);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzTableGetStrRef(MemorySegment l, int tableRef, int keyRef, MemorySegment outVal) {
+        try {
+            return (int) PZ_TABLE_GET_STRREF.invokeExact(l, tableRef, keyRef, outVal);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static boolean pzTableIsEmpty(MemorySegment l, int tableRef) {
+        try {
+            return (int) PZ_TABLE_ISEMPTY.invokeExact(l, tableRef) != 0;
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzTableSize(MemorySegment l, int tableRef) {
+        try {
+            return (int) PZ_TABLE_SIZE.invokeExact(l, tableRef);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzRawsetStrNum(MemorySegment l, int tableRef, String key, double val) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment seg = copyAsciiToScratch(sc.buf, key, false);
+        try {
+            if (seg != null) {
+                PZ_RAWSET_STR_NUM.invokeExact(l, tableRef, seg, key.length(), val);
+                return;
+            }
+            byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length <= SCRATCH_CAP) {
+                MemorySegment.copy(bytes, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, bytes.length);
+                PZ_RAWSET_STR_NUM.invokeExact(l, tableRef, sc.buf, bytes.length, val);
+                return;
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                PZ_RAWSET_STR_NUM.invokeExact(l, tableRef, arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), bytes.length, val);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzRawsetStrBool(MemorySegment l, int tableRef, String key, boolean val) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment seg = copyAsciiToScratch(sc.buf, key, false);
+        int b = val ? 1 : 0;
+        try {
+            if (seg != null) {
+                PZ_RAWSET_STR_BOOL.invokeExact(l, tableRef, seg, key.length(), b);
+                return;
+            }
+            byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length <= SCRATCH_CAP) {
+                MemorySegment.copy(bytes, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, bytes.length);
+                PZ_RAWSET_STR_BOOL.invokeExact(l, tableRef, sc.buf, bytes.length, b);
+                return;
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                PZ_RAWSET_STR_BOOL.invokeExact(l, tableRef, arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), bytes.length, b);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzRawsetStrNil(MemorySegment l, int tableRef, String key) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment seg = copyAsciiToScratch(sc.buf, key, false);
+        try {
+            if (seg != null) {
+                PZ_RAWSET_STR_NIL.invokeExact(l, tableRef, seg, key.length());
+                return;
+            }
+            byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length <= SCRATCH_CAP) {
+                MemorySegment.copy(bytes, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, bytes.length);
+                PZ_RAWSET_STR_NIL.invokeExact(l, tableRef, sc.buf, bytes.length);
+                return;
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                PZ_RAWSET_STR_NIL.invokeExact(l, tableRef, arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), bytes.length);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzRawsetStrStr(MemorySegment l, int tableRef, String key, String val) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment kseg = copyAsciiToScratch(sc.buf, key, false);
+        MemorySegment vseg = copyAsciiToScratch(sc.buf2, val, false);
+        try {
+            if (kseg != null && vseg != null) {
+                PZ_RAWSET_STR_STR.invokeExact(l, tableRef, kseg, key.length(), vseg, val.length());
+                return;
+            }
+            byte[] kb = key.getBytes(StandardCharsets.UTF_8);
+            byte[] vb = val.getBytes(StandardCharsets.UTF_8);
+            if (kb.length <= SCRATCH_CAP && vb.length <= SCRATCH_CAP) {
+                if (kb.length > 0) MemorySegment.copy(kb, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, kb.length);
+                if (vb.length > 0) MemorySegment.copy(vb, 0, sc.buf2, ValueLayout.JAVA_BYTE, 0, vb.length);
+                PZ_RAWSET_STR_STR.invokeExact(l, tableRef, sc.buf, kb.length, sc.buf2, vb.length);
+                return;
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment ka = arena.allocateFrom(ValueLayout.JAVA_BYTE, kb);
+                MemorySegment va = arena.allocateFrom(ValueLayout.JAVA_BYTE, vb);
+                PZ_RAWSET_STR_STR.invokeExact(l, tableRef, ka, kb.length, va, vb.length);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzRawsetStrRef(MemorySegment l, int tableRef, String key, int valRef) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment seg = copyAsciiToScratch(sc.buf, key, false);
+        try {
+            if (seg != null) {
+                PZ_RAWSET_STR_REF.invokeExact(l, tableRef, seg, key.length(), valRef);
+                return;
+            }
+            byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length <= SCRATCH_CAP) {
+                MemorySegment.copy(bytes, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, bytes.length);
+                PZ_RAWSET_STR_REF.invokeExact(l, tableRef, sc.buf, bytes.length, valRef);
+                return;
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                PZ_RAWSET_STR_REF.invokeExact(l, tableRef, arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), bytes.length, valRef);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzRawsetStrJfunc(MemorySegment l, int tableRef, String key, int handleId) {
+        Scratch sc = SCRATCH.get();
+        MemorySegment seg = copyAsciiToScratch(sc.buf, key, false);
+        try {
+            if (seg != null) {
+                PZ_RAWSET_STR_JFUNC.invokeExact(l, tableRef, seg, key.length(), handleId);
+                return;
+            }
+            byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length <= SCRATCH_CAP) {
+                MemorySegment.copy(bytes, 0, sc.buf, ValueLayout.JAVA_BYTE, 0, bytes.length);
+                PZ_RAWSET_STR_JFUNC.invokeExact(l, tableRef, sc.buf, bytes.length, handleId);
+                return;
+            }
+            try (Arena arena = Arena.ofConfined()) {
+                PZ_RAWSET_STR_JFUNC.invokeExact(l, tableRef, arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), bytes.length, handleId);
+            }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzRawsetIntNum(MemorySegment l, int tableRef, int key, double val) {
+        try {
+            PZ_RAWSET_INT_NUM.invokeExact(l, tableRef, key, val);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzRawsetIntNil(MemorySegment l, int tableRef, int key) {
+        try {
+            PZ_RAWSET_INT_NIL.invokeExact(l, tableRef, key);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzPcallVoid0(MemorySegment l, int fnRef) {
+        try {
+            return (int) PZ_PCALL_VOID_0.invokeExact(l, fnRef);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzPcallVoid1Ref(MemorySegment l, int fnRef, int arg0Ref) {
+        try {
+            return (int) PZ_PCALL_VOID_1_REF.invokeExact(l, fnRef, arg0Ref);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
     // ---- Tables, metatables, registry & chunks ----
 
     public static void createTable(MemorySegment l, int narr, int nrec) {
@@ -443,9 +1002,13 @@ public final class LuaJit {
         }
     }
 
-    /** Pushes the Lua value stored at registry reference {@code ref}. */
+    /** Pushes the Lua value stored at flat ref {@code ref}. */
     public static void pushRegistryRef(MemorySegment l, int ref) {
-        rawGetI(l, LUA_REGISTRYINDEX, ref);
+        try {
+            PZ_PUSH_REF.invokeExact(l, ref);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
     }
 
     public static void rawSet(MemorySegment l, int idx) {
@@ -466,7 +1029,7 @@ public final class LuaJit {
 
     public static void setField(MemorySegment l, int tableIdx, String name) {
         try {
-            MemorySegment ascii = copyAsciiToScratch(name, true);
+            MemorySegment ascii = copyAsciiToScratch(SCRATCH.get().buf, name, true);
             if (ascii != null) {
                 LUA_SETFIELD.invokeExact(l, tableIdx, ascii);
                 return;
@@ -506,6 +1069,9 @@ public final class LuaJit {
 
     public static int ref(MemorySegment l, int tableIdx) {
         try {
+            if (tableIdx == LUA_REGISTRYINDEX) {
+                return (int) PZ_REF_POP.invokeExact(l);
+            }
             return (int) LUA_L_REF.invokeExact(l, tableIdx);
         } catch (Throwable t) {
             throw wrap(t);
@@ -514,6 +1080,10 @@ public final class LuaJit {
 
     public static void unref(MemorySegment l, int tableIdx, int ref) {
         try {
+            if (tableIdx == LUA_REGISTRYINDEX) {
+                PZ_UNREF.invokeExact(l, ref);
+                return;
+            }
             LUA_L_UNREF.invokeExact(l, tableIdx, ref);
         } catch (Throwable t) {
             throw wrap(t);
@@ -546,14 +1116,13 @@ public final class LuaJit {
         }
     }
 
-    /** Copies an ASCII string into thread-local scratch memory if it fits, or returns null. */
-    private static MemorySegment copyAsciiToScratch(String s, boolean nullTerminate) {
+    /** Copies an ASCII string into the given scratch buffer if it fits, or returns null. */
+    private static MemorySegment copyAsciiToScratch(MemorySegment seg, String s, boolean nullTerminate) {
         int len = s.length();
         int limit = nullTerminate ? SCRATCH_CAP - 1 : SCRATCH_CAP;
         if (len > limit) {
             return null;
         }
-        MemorySegment seg = SCRATCH.get().buf;
         for (int i = 0; i < len; i++) {
             char c = s.charAt(i);
             if (c >= 0x80) {

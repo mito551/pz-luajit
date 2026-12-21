@@ -1,0 +1,245 @@
+diff -ru p8/src/lj_func.c p9/src/lj_func.c
+--- p8/src/lj_func.c	2026-10-30 19:07:02.000000000 +0100
++++ p9/src/lj_func.c	2026-12-21 11:43:31.837314349 +0100
+@@ -13,6 +13,7 @@
+ #include "lj_gc.h"
+ #include "lj_func.h"
+ #include "lj_trace.h"
++#include "lj_pzbridge.h"
+ #include "lj_vm.h"
+ 
+ /* -- Prototypes ---------------------------------------------------------- */
+@@ -114,6 +115,7 @@
+   fn->c.gct = ~LJ_TFUNC;
+   fn->c.ffid = FF_C;
+   fn->c.nupvalues = (uint8_t)nelems;
++  fn->c.pz_proxy = 0;  /* pz-luajit */
+   /* NOBARRIER: The GCfunc is new (marked white). */
+   setmref(fn->c.pc, &G(L)->bc_cfunc_ext);
+   setgcref(fn->c.env, obj2gco(env));
+@@ -126,7 +128,8 @@
+   GCfunc *fn = (GCfunc *)lj_mem_newgco(L, sizeLfunc((MSize)pt->sizeuv));
+   fn->l.gct = ~LJ_TFUNC;
+   fn->l.ffid = FF_LUA;
+-  fn->l.nupvalues = 0;  /* Set to zero until upvalues are initialized. */
++  fn->l.nupvalues = 0;
++  fn->l.pz_proxy = 0;  /* pz-luajit */  /* Set to zero until upvalues are initialized. */
+   /* NOBARRIER: Really a setgcref. But the GCfunc is new (marked white). */
+   setmref(fn->l.pc, proto_bc(pt));
+   setgcref(fn->l.env, obj2gco(env));
+@@ -184,6 +187,7 @@
+ 
+ void LJ_FASTCALL lj_func_free(global_State *g, GCfunc *fn)
+ {
++  pz_on_func_free(g, fn);
+   MSize size = isluafunc(fn) ? sizeLfunc((MSize)fn->l.nupvalues) :
+ 			       sizeCfunc((MSize)fn->c.nupvalues);
+   lj_mem_free(g, fn, size);
+diff -ru p8/src/lj_gc.c p9/src/lj_gc.c
+--- p8/src/lj_gc.c	2026-10-30 19:07:02.000000000 +0100
++++ p9/src/lj_gc.c	2026-12-21 11:43:31.838715429 +0100
+@@ -25,6 +25,7 @@
+ #include "lj_cdata.h"
+ #endif
+ #include "lj_trace.h"
++#include "lj_pzbridge.h"
+ #include "lj_dispatch.h"
+ #include "lj_vm.h"
+ #include "lj_vmevent.h"
+@@ -89,6 +90,11 @@
+   }
+ }
+ 
++void lj_gc_marktv_ext(global_State *g, TValue *tv)
++{
++  gc_marktv(g, tv);
++}
++
+ /* Mark GC roots. */
+ static void gc_mark_gcroot(global_State *g)
+ {
+@@ -96,6 +102,7 @@
+   for (i = 0; i < GCROOT_MAX; i++)
+     if (gcref(g->gcroot[i]) != NULL)
+       gc_markobj(g, gcref(g->gcroot[i]));
++  pz_gc_mark(g);  /* pz-luajit */
+ }
+ 
+ /* Start a GC cycle and mark the root set. */
+@@ -647,6 +654,7 @@
+ 
+   /* All marking done, clear weak tables. */
+   gc_clearweak(g, gcref(g->gc.weak));
++  pz_gc_clearweak(g);  /* pz-luajit */
+ 
+   lj_buf_shrink(L, &g->tmpbuf);  /* Shrink temp buffer. */
+ 
+diff -ru p8/src/lj_obj.h p9/src/lj_obj.h
+--- p8/src/lj_obj.h	2026-10-30 19:07:02.000000000 +0100
++++ p9/src/lj_obj.h	2026-12-21 11:43:31.836598396 +0100
+@@ -453,7 +453,7 @@
+ 
+ /* Common header for functions. env should be at same offset in GCudata. */
+ #define GCfuncHeader \
+-  GCHeader; uint8_t ffid; uint8_t nupvalues; \
++  GCHeader; uint8_t ffid; uint8_t nupvalues; int32_t pz_proxy; \
+   GCRef env; GCRef gclist; MRef pc
+ 
+ typedef struct GCfuncC {
+@@ -500,6 +500,7 @@
+   GCHeader;
+   uint8_t nomm;		/* Negative cache for fast metamethods. */
+   int8_t colo;		/* Array colocation. */
++  int32_t pz_proxy;	/* pz-luajit: 0=none, >0=proxyId+1, <0=~foreignHandleId. */
+   MRef array;		/* Array part. */
+   GCRef gclist;
+   GCRef metatable;	/* Must be at same offset in GCudata. */
+@@ -662,6 +663,7 @@
+   MRef ctype_state;	/* Pointer to C type state. */
+   PRNGState prng;	/* Global PRNG state. */
+   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
++  void *pz_state;	/* pz-luajit native bridge state (lj_pzbridge.c). */
+ } global_State;
+ 
+ #define mainthread(g)	(&gcref(g->mainthref)->th)
+@@ -693,6 +695,7 @@
+   GCHeader;
+   uint8_t dummy_ffid;	/* Fake FF_C for curr_funcisL() on dummy frames. */
+   uint8_t status;	/* Thread status. */
++  int32_t pz_proxy;	/* pz-luajit: 0=none, >0=proxyId+1. */
+   MRef glref;		/* Link to global state. */
+   GCRef gclist;		/* GC chain. */
+   TValue *base;		/* Base of currently executing function. */
+diff -ru p8/src/lj_state.c p9/src/lj_state.c
+--- p8/src/lj_state.c	2026-10-30 19:07:02.000000000 +0100
++++ p9/src/lj_state.c	2026-12-21 11:43:31.838171918 +0100
+@@ -23,6 +23,7 @@
+ #include "lj_ctype.h"
+ #endif
+ #include "lj_trace.h"
++#include "lj_pzbridge.h"
+ #include "lj_dispatch.h"
+ #include "lj_vm.h"
+ #include "lj_prng.h"
+@@ -216,6 +217,7 @@
+   global_State *g = G(L);
+   lj_func_closeuv(L, tvref(L->stack));
+   lj_gc_freeall(g);
++  pz_destroy(g);  /* pz-luajit */
+   lj_assertG(gcref(g->gc.root) == obj2gco(L),
+ 	     "main thread is not first GC object");
+   lj_assertG(g->str.num == 0, "leaked %d strings", g->str.num);
+@@ -365,6 +367,7 @@
+   L1->gct = ~LJ_TTHREAD;
+   L1->dummy_ffid = FF_C;
+   L1->status = LUA_OK;
++  L1->pz_proxy = 0;  /* pz-luajit */
+   L1->stacksize = 0;
+   setmref(L1->stack, NULL);
+   L1->cframe = NULL;
+diff -ru p8/src/lj_str.c p9/src/lj_str.c
+--- p8/src/lj_str.c	2026-12-21 11:43:31.784604588 +0100
++++ p9/src/lj_str.c	2026-12-21 11:43:31.838958777 +0100
+@@ -385,6 +385,33 @@
+   }
+ }
+ 
++/* pz-luajit: pure read-only, non-allocating interned string lookup (critical FFM safe). */
++GCstr *lj_str_find_interned(global_State *g, const char *str, size_t lenx)
++{
++  if (lenx == 0)
++    return &g->strempty;
++  if (lenx-1 < LJ_MAX_STR-1) {
++    MSize len = (MSize)lenx;
++    StrHash hash = hash_sparse(g->str.seed, str, len);
++    GCobj *o = gcref(g->str.tab[hash & g->str.mask]);
++#if LUAJIT_SECURITY_STRHASH
++    if (LJ_UNLIKELY((uintptr_t)o & 1)) {
++      hash = hash_dense(g->str.seed, hash, str, len);
++      o = (GCobj *)(gcrefu(g->str.tab[hash & g->str.mask]) & ~(uintptr_t)1);
++    }
++#endif
++    while (o != NULL) {
++      GCstr *sx = gco2str(o);
++      if (sx->hash == hash && sx->len == len && memcmp(str, strdata(sx), len) == 0) {
++        if (isdead(g, o)) return NULL;
++        return sx;
++      }
++      o = gcnext(o);
++    }
++  }
++  return NULL;
++}
++
+ void LJ_FASTCALL lj_str_free(global_State *g, GCstr *s)
+ {
+   g->str.num--;
+diff -ru p8/src/lj_str.h p9/src/lj_str.h
+--- p8/src/lj_str.h	2026-12-21 11:43:31.785301689 +0100
++++ p9/src/lj_str.h	2026-12-21 11:43:31.838838057 +0100
+@@ -21,6 +21,7 @@
+ /* String interning. */
+ LJ_FUNC void lj_str_resize(lua_State *L, MSize newmask);
+ LJ_FUNCA GCstr *lj_str_new(lua_State *L, const char *str, size_t len);
++LJ_FUNC GCstr *lj_str_find_interned(global_State *g, const char *str, size_t len);
+ LJ_FUNC void LJ_FASTCALL lj_str_free(global_State *g, GCstr *s);
+ LJ_FUNC void LJ_FASTCALL lj_str_init(lua_State *L);
+ #define lj_str_freetab(g) \
+diff -ru p8/src/lj_tab.c p9/src/lj_tab.c
+--- p8/src/lj_tab.c	2026-12-21 11:43:31.791375085 +0100
++++ p9/src/lj_tab.c	2026-12-21 11:43:31.836867781 +0100
+@@ -91,6 +91,7 @@
+     t->gct = ~LJ_TTAB;
+     t->nomm = (uint8_t)~0;
+     t->colo = (int8_t)asize;
++    t->pz_proxy = 0;  /* pz-luajit */
+     setmref(t->array, (TValue *)((char *)t + sizeof(GCtab)));
+     setgcrefnull(t->metatable);
+     t->asize = asize;
+@@ -106,6 +107,7 @@
+     t->gct = ~LJ_TTAB;
+     t->nomm = (uint8_t)~0;
+     t->colo = 0;
++    t->pz_proxy = 0;  /* pz-luajit */
+     setmref(t->array, NULL);
+     setgcrefnull(t->metatable);
+     t->asize = 0;  /* In case the array allocation fails. */
+diff -ru p8/src/lj_udata.c p9/src/lj_udata.c
+--- p8/src/lj_udata.c	2026-10-30 19:07:02.000000000 +0100
++++ p9/src/lj_udata.c	2026-12-21 11:43:31.837693645 +0100
+@@ -10,6 +10,7 @@
+ #include "lj_gc.h"
+ #include "lj_err.h"
+ #include "lj_udata.h"
++#include "lj_pzbridge.h"
+ 
+ GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env)
+ {
+@@ -18,6 +19,7 @@
+   newwhite(g, ud);  /* Not finalized. */
+   ud->gct = ~LJ_TUDATA;
+   ud->udtype = UDTYPE_USERDATA;
++  ud->unused2 = 0;  /* pz-luajit */
+   ud->len = sz;
+   /* NOBARRIER: The GCudata is new (marked white). */
+   setgcrefnull(ud->metatable);
+@@ -30,6 +32,7 @@
+ 
+ void LJ_FASTCALL lj_udata_free(global_State *g, GCudata *ud)
+ {
++  pz_on_udata_free(g, ud);
+   lj_mem_free(g, ud, sizeudata(ud));
+ }
+ 
+diff -ru p8/src/Makefile p9/src/Makefile
+--- p8/src/Makefile	2026-10-30 19:07:02.000000000 +0100
++++ p9/src/Makefile	2026-12-21 11:43:31.835900699 +0100
+@@ -518,7 +518,7 @@
+ 	  lj_str.o lj_tab.o lj_func.o lj_udata.o lj_meta.o lj_debug.o \
+ 	  lj_prng.o lj_state.o lj_dispatch.o lj_vmevent.o lj_vmmath.o \
+ 	  lj_strscan.o lj_strfmt.o lj_strfmt_num.o lj_serialize.o \
+-	  lj_api.o lj_profile.o \
++	  lj_api.o lj_profile.o lj_pzbridge.o \
+ 	  lj_lex.o lj_parse.o lj_bcread.o lj_bcwrite.o lj_load.o \
+ 	  lj_ir.o lj_opt_mem.o lj_opt_fold.o lj_opt_narrow.o \
+ 	  lj_opt_dce.o lj_opt_loop.o lj_opt_split.o lj_opt_sink.o \

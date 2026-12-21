@@ -1,8 +1,8 @@
--- Lua side of the Java bridge. Runs with two chunk arguments: the dispatch
--- upcall (int id, ... -> true, results... | false, message) and the userdata
--- __gc stub (userdata -> 0). Returns tables the Java side refs in the registry.
+-- Lua side of the Java bridge. Runs with two chunk arguments: the userdata
+-- __gc stub (userdata -> 0) and the native pzjfid helper (cfunc -> handleId | nil).
+-- JavaFunction calls dispatch directly through native pz_c_dispatch C closures.
 
-local dispatch, gcfn = ...
+local gcfn, pzjfid = ...
 
 local nat = {
 	pcall = pcall, error = error, setmetatable = setmetatable,
@@ -37,30 +37,6 @@ local nat_tremove = nat.table.remove
 local nonascii = nat.pznonascii
 
 
-local function finish(ok, ...)
-	if ok then return ... end
-	error((...), 0)
-end
-
-local wrappedFuncs = setmetatable({}, {__mode = "v"})
-local javaFuncIds = setmetatable({}, {__mode = "k"})
-
-local function wrap(id)
-	local f = wrappedFuncs[id]
-	if f == nil then
-		f = function(...) return finish(dispatch(id, ...)) end
-		wrappedFuncs[id] = f
-		javaFuncIds[f] = id
-	end
-	return f
-end
-
--- id -> userdata, weak values: the userdata itself is not kept alive by us.
-local userdataByHandle = setmetatable({}, {__mode = "v"})
-
--- Lua object -> proxy id, weak keys so dead Lua objects drop their id.
-local forwardProxyIds = setmetatable({}, {__mode = "k"})
-
 local function protofn(f)
 	local i = nat.debug.getinfo(f, "Su")
 	return i.source, i.linedefined, i.nparams
@@ -80,7 +56,11 @@ local function errcap(msg)
 	while true do
 		local i = nat.debug.getinfo(k, "Snlf")
 		if i == nil then break end
-		if i.what == "C" then
+		local jfId = i.func and pzjfid(i.func)
+		if jfId ~= nil then
+			n = n + 1
+			frames[n] = {what = "J", jfid = jfId}
+		elseif i.what == "C" then
 			if i.name == "pcall" or i.name == "xpcall" then break end
 			n = n + 1
 			frames[n] = {what = "C", name = i.name}
@@ -99,7 +79,7 @@ local foreignDispatch = {}
 local defaultMt
 
 local function isInternalC(fn)
-	return fn == dispatch or fn == gcfn
+	return fn == gcfn or fn == pzjfid
 		or (defaultMt ~= nil and (fn == defaultMt.classidx or fn == defaultMt.classset))
 		or fn == foreignDispatch.fzidx or fn == foreignDispatch.fzset
 end
@@ -120,7 +100,7 @@ local function snapshot(co, maxn, keepLocals)
 			i = nat.debug.getinfo(k, "Snlf")
 		end
 		if i == nil then break end
-		local jfId = i.func and javaFuncIds[i.func]
+		local jfId = i.func and pzjfid(i.func)
 		if jfId ~= nil then
 			n = n + 1
 			out[n] = {what = "J", jfid = jfId}
@@ -493,13 +473,8 @@ defaultMt = classDefaultMt()
 nat.debug.setmetatable(0, {__index = defaultMt.__index})
 
 return {
-	wrap = wrap,
-	wrappedFuncs = wrappedFuncs,
-	javaFuncIds = javaFuncIds,
-	userdataByHandle = userdataByHandle,
 	defaultMt = defaultMt,
 	gcfn = gcfn,
-	forwardProxyIds = forwardProxyIds,
 	protofn = protofn,
 	tableget = tableget,
 	tableset = tableset,

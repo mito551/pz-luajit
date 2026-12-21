@@ -2,28 +2,72 @@ package pzluajit.vm;
 
 import pzluajit.ffi.LuaJit;
 import se.krka.kahlua.j2se.KahluaTableImpl;
+import se.krka.kahlua.vm.Coroutine;
+import se.krka.kahlua.vm.JavaFunction;
 import se.krka.kahlua.vm.KahluaTable;
+import se.krka.kahlua.vm.LuaClosure;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 /**
- * All Lua table operations for one {@link LuaState}: raw access, metatable-chain fallback,
- * iteration snapshots, wiping, and metamethod-honouring {@link #get}/{@link #set}.
+ * All Lua table operations for one {@link LuaState}: critical-safe C raw access,
+ * metatable-chain fallback, pinned hot string-key cache, fast table {@code __index}
+ * dispatch (for {@code UIManager.tableget}), and fused rawset helpers.
  */
 public final class LuaTables {
     private static final int MAX_METATABLE_HOPS = 100;
+    private static final int KEY_CACHE_SIZE = 256;
+    private static final int KEY_CACHE_MASK = KEY_CACHE_SIZE - 1;
+    private static final int MAX_PINNED_KEY_LEN = 64;
 
     private final LuaState state;
+    private final String[] keyCacheStr = new String[KEY_CACHE_SIZE];
+    private final int[] keyCacheRef = new int[KEY_CACHE_SIZE];
+    private KahluaTableImpl cachedGlobals;
 
     LuaTables(LuaState state) {
         this.state = state;
     }
 
-    /** Metamethod-respecting Lua index ({@code t[k]}). */
+    /** Cached globals proxy (1:1 for the life of the state). */
+    KahluaTableImpl cachedGlobals() {
+        KahluaTableImpl g = cachedGlobals;
+        return g != null ? g : globals();
+    }
+
+    /** Metamethod-respecting Lua index ({@code t[k]}). Critical C fast path for table {@code __index} chains. */
     public Object get(Object table, Object key) {
+        if (table instanceof KahluaTableImpl t && t.state == state && key instanceof String s) {
+            LuaState.ThreadState ts = LuaState.threadState();
+            LuaState prevEntered = state.enterFast(ts);
+            try {
+                MemorySegment l = state.activeOrMainL();
+                MemorySegment out = ts.scratch.pzVal;
+                int slot = System.identityHashCode(s) & KEY_CACHE_MASK;
+                if (keyCacheStr[slot] == s) {
+                    LuaJit.pzTableGetStrRef(l, t.ref, keyCacheRef[slot], out);
+                } else {
+                    LuaJit.pzTableGetStr(l, t.ref, s, out);
+                    int tag = out.get(ValueLayout.JAVA_BYTE, LuaJit.PZ_VAL_TAG_OFF) & 0xFF;
+                    if (tag != LuaJit.PZ_TAG_NIL && tag != LuaJit.PZ_TAG_SLOW && s.length() <= MAX_PINNED_KEY_LEN) {
+                        pinKey(l, slot, s);
+                    }
+                }
+                int tag = out.get(ValueLayout.JAVA_BYTE, LuaJit.PZ_VAL_TAG_OFF) & 0xFF;
+                if (tag != LuaJit.PZ_TAG_SLOW) {
+                    Object decoded = Marshal.decodePzVal(state, out, 0L);
+                    if (decoded != Marshal.NEEDS_SLOW_POP) {
+                        return decoded;
+                    }
+                }
+            } finally {
+                state.exitFast(ts, prevEntered);
+            }
+        }
         return state.bridge.tableGet(table, key);
     }
 
@@ -32,58 +76,119 @@ public final class LuaTables {
         state.bridge.tableSet(table, key, value);
     }
 
-    /** New empty Lua table wrapped as its proxy. */
+    /** New empty Lua table wrapped as its proxy in a single C call. */
     public KahluaTableImpl newTable() {
-        try (LuaState.LuaScope s = state.enter()) {
-            LuaJit.createTable(s.l, 0, 0);
-            return (KahluaTableImpl) state.registry.wrapAt(s.l, -1);
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prevEntered = state.enterFast(ts);
+        try {
+            return state.registry.createNewTableProxy(state.activeOrMainL());
+        } finally {
+            state.exitFast(ts, prevEntered);
         }
     }
 
     /** The state's global table wrapped as its proxy. */
     public KahluaTableImpl globals() {
+        KahluaTableImpl g = cachedGlobals;
+        if (g != null) {
+            return g;
+        }
         try (LuaState.LuaScope s = state.enter()) {
             LuaJit.pushValue(s.l, LuaJit.LUA_GLOBALSINDEX);
-            return (KahluaTableImpl) state.registry.wrapAt(s.l, -1);
+            cachedGlobals = (KahluaTableImpl) state.registry.wrapAt(s.l, -1);
+            return cachedGlobals;
         }
     }
 
     /** Allocates a Lua table for a Map-constructed KahluaTableImpl, registers 1:1 proxy identity, and copies entries. */
     public void initFromMap(KahluaTableImpl table, Map<Object, Object> m) {
-        try (LuaState.LuaScope s = state.enter()) {
-            state.registry.bindNewTable(s.l, table);
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prevEntered = state.enterFast(ts);
+        try {
+            state.registry.bindNewTable(state.activeOrMainL(), table);
             if (m != null) {
                 for (Map.Entry<Object, Object> e : m.entrySet()) {
                     rawSet(table, e.getKey(), e.getValue());
                 }
             }
+        } finally {
+            state.exitFast(ts, prevEntered);
         }
     }
 
     public int size(KahluaTableImpl table) {
-        try (LuaState.LuaScope s = state.enter()) {
-            LuaJit.pushRegistryRef(s.l, table.ref);
-            int n = 0;
-            LuaJit.pushNil(s.l);
-            while (LuaJit.next(s.l, -2)) {
-                n++;
-                LuaJit.pop(s.l, 1);
-            }
-            return n;
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prevEntered = state.enterFast(ts);
+        try {
+            return LuaJit.pzTableSize(state.activeOrMainL(), table.ref);
+        } finally {
+            state.exitFast(ts, prevEntered);
         }
     }
 
     public boolean isEmpty(KahluaTableImpl table) {
-        try (LuaState.LuaScope s = state.enter()) {
-            LuaJit.pushRegistryRef(s.l, table.ref);
-            LuaJit.pushNil(s.l);
-            return !LuaJit.next(s.l, -2);
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prevEntered = state.enterFast(ts);
+        try {
+            return LuaJit.pzTableIsEmpty(state.activeOrMainL(), table.ref);
+        } finally {
+            state.exitFast(ts, prevEntered);
         }
     }
 
     public void rawSet(KahluaTableImpl table, Object key, Object value) {
         if (key == null) throw new IllegalArgumentException("pz-luajit: nil key");
         if (key instanceof Double d && d.isNaN()) throw new IllegalArgumentException("pz-luajit: NaN key");
+        if (key instanceof String s) {
+            LuaState.ThreadState ts = LuaState.threadState();
+            LuaState prevEntered = state.enterFast(ts);
+            try {
+                MemorySegment l = state.activeOrMainL();
+                if (value == null) {
+                    LuaJit.pzRawsetStrNil(l, table.ref, s);
+                    state.classMetatables.invalidateIf(table);
+                    return;
+                }
+                if (value instanceof Double d) {
+                    LuaJit.pzRawsetStrNum(l, table.ref, s, d);
+                    state.classMetatables.invalidateIf(table);
+                    return;
+                }
+                if (value instanceof Boolean b) {
+                    LuaJit.pzRawsetStrBool(l, table.ref, s, b);
+                    state.classMetatables.invalidateIf(table);
+                    return;
+                }
+                if (value instanceof String vs) {
+                    LuaJit.pzRawsetStrStr(l, table.ref, s, vs);
+                    state.classMetatables.invalidateIf(table);
+                    return;
+                }
+                if (value instanceof JavaFunction jf) {
+                    int id = state.registry.putHandle(jf);
+                    LuaJit.pzRawsetStrJfunc(l, table.ref, s, id);
+                    state.classMetatables.invalidateIf(table);
+                    return;
+                }
+                if (value instanceof KahluaTableImpl vt && vt.state == state) {
+                    LuaJit.pzRawsetStrRef(l, table.ref, s, vt.ref);
+                    state.classMetatables.invalidateIf(table);
+                    return;
+                }
+                if (value instanceof LuaClosure vc && vc.state == state) {
+                    LuaJit.pzRawsetStrRef(l, table.ref, s, vc.ref);
+                    state.classMetatables.invalidateIf(table);
+                    return;
+                }
+                if (value instanceof Coroutine vco && vco.state == state) {
+                    LuaJit.pzRawsetStrRef(l, table.ref, s, vco.ref);
+                    state.classMetatables.invalidateIf(table);
+                    return;
+                }
+            } finally {
+                state.exitFast(ts, prevEntered);
+            }
+        }
         try (LuaState.LuaScope s = state.enter()) {
             LuaJit.pushRegistryRef(s.l, table.ref);
             s.push(key);
@@ -94,6 +199,28 @@ public final class LuaTables {
     }
 
     public void rawSetInt(KahluaTableImpl table, int key, Object value) {
+        if (value == null) {
+            LuaState.ThreadState ts = LuaState.threadState();
+            LuaState prevEntered = state.enterFast(ts);
+            try {
+                LuaJit.pzRawsetIntNil(state.activeOrMainL(), table.ref, key);
+                state.classMetatables.invalidateIf(table);
+                return;
+            } finally {
+                state.exitFast(ts, prevEntered);
+            }
+        }
+        if (value instanceof Double d) {
+            LuaState.ThreadState ts = LuaState.threadState();
+            LuaState prevEntered = state.enterFast(ts);
+            try {
+                LuaJit.pzRawsetIntNum(state.activeOrMainL(), table.ref, key, d);
+                state.classMetatables.invalidateIf(table);
+                return;
+            } finally {
+                state.exitFast(ts, prevEntered);
+            }
+        }
         try (LuaState.LuaScope s = state.enter()) {
             LuaJit.pushRegistryRef(s.l, table.ref);
             s.push(value);
@@ -103,6 +230,21 @@ public final class LuaTables {
     }
 
     public Object rawGet(KahluaTableImpl table, Object key) {
+        if (key instanceof String s) {
+            LuaState.ThreadState ts = LuaState.threadState();
+            LuaState prevEntered = state.enterFast(ts);
+            try {
+                MemorySegment l = state.activeOrMainL();
+                MemorySegment out = ts.scratch.pzVal;
+                LuaJit.pzRawgetStrDirect(l, table.ref, s, out);
+                Object decoded = Marshal.decodePzVal(state, out, 0L);
+                if (decoded != Marshal.NEEDS_SLOW_POP) {
+                    return decoded;
+                }
+            } finally {
+                state.exitFast(ts, prevEntered);
+            }
+        }
         try (LuaState.LuaScope s = state.enter()) {
             LuaJit.pushRegistryRef(s.l, table.ref);
             s.push(key);
@@ -112,10 +254,50 @@ public final class LuaTables {
     }
 
     /**
-     * KahluaTableImpl.rawget with metatable-chain fallback in a single lock entry,
-     * walking metatables on the Lua stack without wrapping intermediate metatables as proxies.
+     * KahluaTableImpl.rawget with metatable-chain fallback: critical-safe single C call
+     * for String keys (with pinned hot-key ref cache), falling back only for unproxied
+     * GC objects or non-String keys.
      */
     public Object rawGetWithMetatable(KahluaTableImpl table, Object key) {
+        if (key instanceof String s) {
+            LuaState.ThreadState ts = LuaState.threadState();
+            LuaState prevEntered = state.enterFast(ts);
+            try {
+                MemorySegment l = state.activeOrMainL();
+                MemorySegment out = ts.scratch.pzVal;
+                int slot = System.identityHashCode(s) & KEY_CACHE_MASK;
+                int foreignHit;
+                if (keyCacheStr[slot] == s) {
+                    foreignHit = LuaJit.pzRawgetStrRefMt(l, table.ref, keyCacheRef[slot], out);
+                } else {
+                    foreignHit = LuaJit.pzRawgetStrMt(l, table.ref, s, out);
+                    if (foreignHit == 0 && s.length() <= MAX_PINNED_KEY_LEN) {
+                        int tag = out.get(ValueLayout.JAVA_BYTE, LuaJit.PZ_VAL_TAG_OFF) & 0xFF;
+                        if (tag != LuaJit.PZ_TAG_NIL) {
+                            pinKey(l, slot, s);
+                        }
+                    }
+                }
+                if (foreignHit != 0) {
+                    int fid = (int) out.get(ValueLayout.JAVA_LONG, LuaJit.PZ_VAL_DATA_OFF);
+                    Object foreign = state.registry.getHandle(fid);
+                    if (foreign instanceof KahluaTable fmt) {
+                        return fmt.rawget(s);
+                    }
+                    return null;
+                }
+                Object decoded = Marshal.decodePzVal(state, out, 0L);
+                if (decoded != Marshal.NEEDS_SLOW_POP) {
+                    return decoded;
+                }
+            } finally {
+                state.exitFast(ts, prevEntered);
+            }
+        }
+        return rawGetWithMetatableSlow(table, key);
+    }
+
+    private Object rawGetWithMetatableSlow(KahluaTableImpl table, Object key) {
         try (LuaState.LuaScope s = state.enter()) {
             MemorySegment l = s.l;
             LuaJit.pushRegistryRef(l, table.ref);                      // [t]
@@ -157,8 +339,33 @@ public final class LuaTables {
         }
     }
 
-    /** Integer-key rawget with metatable-chain fallback, avoiding Double boxing. */
+    /** Integer-key rawget with metatable-chain fallback: single critical C call, zero Double boxing. */
     public Object rawGetIntWithMetatable(KahluaTableImpl table, int key) {
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prevEntered = state.enterFast(ts);
+        try {
+            MemorySegment l = state.activeOrMainL();
+            MemorySegment out = ts.scratch.pzVal;
+            int foreignHit = LuaJit.pzRawgetIntMt(l, table.ref, key, out);
+            if (foreignHit != 0) {
+                int fid = (int) out.get(ValueLayout.JAVA_LONG, LuaJit.PZ_VAL_DATA_OFF);
+                Object foreign = state.registry.getHandle(fid);
+                if (foreign instanceof KahluaTable fmt) {
+                    return fmt.rawget(key);
+                }
+                return null;
+            }
+            Object decoded = Marshal.decodePzVal(state, out, 0L);
+            if (decoded != Marshal.NEEDS_SLOW_POP) {
+                return decoded;
+            }
+        } finally {
+            state.exitFast(ts, prevEntered);
+        }
+        return rawGetIntWithMetatableSlow(table, key);
+    }
+
+    private Object rawGetIntWithMetatableSlow(KahluaTableImpl table, int key) {
         try (LuaState.LuaScope s = state.enter()) {
             MemorySegment l = s.l;
             LuaJit.pushRegistryRef(l, table.ref);                      // [t]
@@ -223,5 +430,14 @@ public final class LuaTables {
             state.bridge.tableClear(s.l, table.ref);
             state.classMetatables.invalidateIf(table);
         }
+    }
+
+    private void pinKey(MemorySegment l, int slot, String s) {
+        int oldRef = keyCacheRef[slot];
+        if (oldRef != 0) {
+            LuaJit.unref(l, LuaJit.LUA_REGISTRYINDEX, oldRef);
+        }
+        keyCacheStr[slot] = s;
+        keyCacheRef[slot] = LuaJit.pzInternStrRef(l, s);
     }
 }

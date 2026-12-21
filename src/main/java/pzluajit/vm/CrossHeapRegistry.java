@@ -10,6 +10,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,7 +19,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 
 import static pzluajit.ffi.LuaJit.LUA_REGISTRYINDEX;
 import static pzluajit.ffi.LuaJit.LUA_TFUNCTION;
-import static pzluajit.ffi.LuaJit.LUA_TNUMBER;
 import static pzluajit.ffi.LuaJit.LUA_TTABLE;
 import static pzluajit.ffi.LuaJit.LUA_TTHREAD;
 
@@ -26,10 +26,10 @@ import static pzluajit.ffi.LuaJit.LUA_TTHREAD;
  * Bidirectional cross-heap identity for a single {@link LuaState}:
  * <ul>
  *   <li>Java -> Lua handles: Java objects and JavaFunctions mapped to opaque int ids,
- *       with deferred {@code __gc} release.</li>
+ *       with deferred {@code __gc} release and primitive generation/freelist arrays.</li>
  *   <li>Lua -> Java proxies: 1:1 {@link KahluaTableImpl}, {@link LuaClosure}, and
- *       {@link Coroutine} proxies tracked by Lua's weak-keyed {@code fwd} table, Java
- *       {@link WeakReference}s, and a {@link Cleaner} release queue.</li>
+ *       {@link Coroutine} proxies tracked natively via {@code GCobj.pz_proxy} and
+ *       {@code PzState.refs}, with Java {@link WeakReference}s and {@link Cleaner} release.</li>
  * </ul>
  * All mutating methods expect {@link LuaState#lock} to be held by the caller.
  */
@@ -38,11 +38,12 @@ final class CrossHeapRegistry {
 
     private final LuaState state;
 
-    // Java -> Lua handles
+    // Java -> Lua handles (primitive arrays for zero Integer boxing on generation/freelist)
     private final Map<Object, Integer> objectToId = new IdentityHashMap<>();
     private final List<Object> idToObject = new ArrayList<>();
-    private final List<Integer> handleGenerations = new ArrayList<>();
-    private final List<Integer> handleFreeIds = new ArrayList<>();
+    private int[] handleGenerations = new int[256];
+    private int[] handleFreeIds = new int[64];
+    private int handleFreeTop;
     private final List<UserdataHandle> pendingHandleReleases = new ArrayList<>();
 
     private record ReleasedProxy(int ref, int id) {
@@ -59,7 +60,8 @@ final class CrossHeapRegistry {
 
     // Lua -> Java proxies
     private int proxyCounter;
-    private final ArrayList<Integer> proxyFreeIds = new ArrayList<>();
+    private int[] proxyFreeIds = new int[64];
+    private int proxyFreeTop;
     private final ArrayList<ProxyRef> proxyById = new ArrayList<>();
     private final Queue<ReleasedProxy> proxyReleaseQueue = new ConcurrentLinkedQueue<>();
 
@@ -75,14 +77,17 @@ final class CrossHeapRegistry {
             return existing;
         }
         int id;
-        if (!handleFreeIds.isEmpty()) {
-            id = handleFreeIds.remove(handleFreeIds.size() - 1);
+        if (handleFreeTop > 0) {
+            id = handleFreeIds[--handleFreeTop];
             idToObject.set(id, o);
-            handleGenerations.set(id, handleGenerations.get(id) + 1);
+            handleGenerations[id]++;
         } else {
             id = idToObject.size();
             idToObject.add(o);
-            handleGenerations.add(1);
+            if (id >= handleGenerations.length) {
+                handleGenerations = Arrays.copyOf(handleGenerations, handleGenerations.length * 2);
+            }
+            handleGenerations[id] = 1;
         }
         objectToId.put(o, id);
         return id;
@@ -90,8 +95,7 @@ final class CrossHeapRegistry {
 
     /** Advances and returns a {@link UserdataHandle} for allocating a new Lua userdata for {@code id}. */
     UserdataHandle nextUserdataHandle(int id) {
-        int next = handleGenerations.get(id) + 1;
-        handleGenerations.set(id, next);
+        int next = ++handleGenerations[id];
         return new UserdataHandle(id, next);
     }
 
@@ -104,7 +108,7 @@ final class CrossHeapRegistry {
 
     void markHandleReleased(UserdataHandle handle) {
         int id = handle.id();
-        if (id < handleGenerations.size() && handleGenerations.get(id) == handle.gen()) {
+        if (id < idToObject.size() && handleGenerations[id] == handle.gen()) {
             pendingHandleReleases.add(handle);
         }
     }
@@ -116,74 +120,88 @@ final class CrossHeapRegistry {
     private void releaseHandle(UserdataHandle handle) {
         int id = handle.id();
         int gen = handle.gen();
-        if (id >= idToObject.size() || handleGenerations.get(id) != gen) {
+        if (id >= idToObject.size() || handleGenerations[id] != gen) {
             return;
         }
         Object o = idToObject.get(id);
         if (o == null) {
             return;
         }
-        handleGenerations.set(id, gen + 1);
+        handleGenerations[id] = gen + 1;
         Integer current = objectToId.get(o);
         if (current != null && current == id) {
             objectToId.remove(o);
         }
         idToObject.set(id, null);
-        handleFreeIds.add(id);
+        if (handleFreeTop == handleFreeIds.length) {
+            handleFreeIds = Arrays.copyOf(handleFreeIds, handleFreeIds.length * 2);
+        }
+        handleFreeIds[handleFreeTop++] = id;
     }
 
     // ---- Lua -> Java proxies (caller holds state.lock) ----
 
-    /** Wraps the Lua value at idx into its 1:1 Java proxy. Does not pop idx. */
+    /** O(1) zero-FFM lookup of an already-proxied Lua object by its native {@code pz_proxy - 1} id. */
+    Object getProxy(int id) {
+        if (id < 0 || id >= proxyById.size()) {
+            return null;
+        }
+        ProxyRef wr = proxyById.get(id);
+        return wr != null ? wr.get() : null;
+    }
+
+    /** Wraps the Lua value at idx into its 1:1 Java proxy using native {@code pz_proxy}. Does not pop idx. */
     Object wrapAt(MemorySegment l, int idx) {
-        int base = LuaJit.getTop(l);
-        try {
-            LuaJit.pushValue(l, idx);                                 // [.., O]
-            state.bridge.pushForwardTable(l);                         // [.., O, fwd]
-            LuaJit.pushValue(l, -2);                                  // [.., O, fwd, O]
-            LuaJit.rawGet(l, -2);                                     // [.., O, fwd, id?]
-            int id;
-            if (LuaJit.type(l, -1) == LUA_TNUMBER) {
-                id = (int) LuaJit.toNumber(l, -1);
-                LuaJit.setTop(l, base + 1);                           // [.., O]
-                ProxyRef wr = proxyByIdGet(id);
-                Object p = wr != null ? wr.get() : null;
+        int existing = LuaJit.pzGetProxyAt(l, idx);
+        int id;
+        int ref;
+        if (existing > 0) {
+            id = existing - 1;
+            Object p = getProxy(id);
+            if (p != null) {
+                return p;
+            }
+            // Java proxy was collected while Lua object stayed alive: reuse id with a fresh ref
+            ref = LuaJit.pzWrapAt(l, idx, id, true);
+        } else {
+            id = allocateProxyId();
+            ref = LuaJit.pzWrapAt(l, idx, id, false);
+            if (ref < 0) {
+                // Unexpected existing id
+                pushProxyFreeId(id);
+                id = (-ref) - 1;
+                Object p = getProxy(id);
                 if (p != null) {
                     return p;
                 }
-                // proxy was collected while the Lua object stayed alive: reuse id
-            } else {
-                LuaJit.setTop(l, base + 1);                           // [.., O]
-                id = allocateProxyId();
+                ref = LuaJit.pzWrapAt(l, idx, id, true);
             }
-            int type = LuaJit.type(l, -1);
-            int ref = LuaJit.ref(l, LUA_REGISTRYINDEX);               // refs and pops O
-            recordForward(l, ref, id);
-            LuaJit.setTop(l, base);
-            Object proxy = makeProxy(l, type, ref, id);
-            proxyByIdSet(id, new ProxyRef(proxy, ref));
-            registerCleanable(proxy, ref, id);
-            return proxy;
-        } finally {
-            LuaJit.setTop(l, base);
         }
+        int type = LuaJit.type(l, idx);
+        Object proxy = makeProxy(l, type, ref, id);
+        proxyByIdSet(id, new ProxyRef(proxy, ref));
+        registerCleanable(proxy, ref, id);
+        return proxy;
     }
 
-    /** Creates a new Lua table, registers 1:1 proxy identity (including fwd[t] = id), and binds table. */
+    /** Creates a new Lua table, registers 1:1 proxy identity in a single C call, and binds table. */
     void bindNewTable(MemorySegment l, KahluaTableImpl table) {
-        int base = LuaJit.getTop(l);
-        try {
-            LuaJit.createTable(l, 0, 0);
-            int ref = LuaJit.ref(l, LUA_REGISTRYINDEX);
-            int id = allocateProxyId();
-            recordForward(l, ref, id);
-            table.ref = ref;
-            table.id = id;
-            proxyByIdSet(id, new ProxyRef(table, ref));
-            registerCleanable(table, ref, id);
-        } finally {
-            LuaJit.setTop(l, base);
-        }
+        int id = allocateProxyId();
+        int ref = LuaJit.pzNewTableProxy(l, id);
+        table.ref = ref;
+        table.id = id;
+        proxyByIdSet(id, new ProxyRef(table, ref));
+        registerCleanable(table, ref, id);
+    }
+
+    /** Creates a new Lua table and returns its bound proxy in a single C call. */
+    KahluaTableImpl createNewTableProxy(MemorySegment l) {
+        int id = allocateProxyId();
+        int ref = LuaJit.pzNewTableProxy(l, id);
+        KahluaTableImpl table = new KahluaTableImpl(state, ref, id);
+        proxyByIdSet(id, new ProxyRef(table, ref));
+        registerCleanable(table, ref, id);
+        return table;
     }
 
     int liveProxyCount() {
@@ -220,44 +238,24 @@ final class CrossHeapRegistry {
             return n;
         }
 
-        int base = LuaJit.getTop(l);
-        try {
-            int drainedProxies = 0;
-            ReleasedProxy entry;
-            while (drainedProxies < maxProxies && (entry = proxyReleaseQueue.poll()) != null) {
-                int ref = entry.ref();
-                int id = entry.id();
-                ProxyRef current = id < proxyById.size() ? proxyById.get(id) : null;
-                if (current != null && current.ref == ref) {
-                    // Remove forwardProxyIds[O] before recycling id so a still-live Lua object
-                    // cannot alias a future proxy that reuses this id.
-                    LuaJit.pushRegistryRef(l, ref);
-                    if (LuaJit.type(l, -1) != LuaJit.LUA_TNIL) {
-                        state.bridge.pushForwardTable(l);
-                        LuaJit.pushValue(l, -2);
-                        LuaJit.pushNil(l);
-                        LuaJit.rawSet(l, -3);
-                    }
-                    LuaJit.setTop(l, base);
-                    proxyById.set(id, null);
-                    proxyFreeIds.add(id);
-                }
+        int drainedProxies = 0;
+        ReleasedProxy entry;
+        while (drainedProxies < maxProxies && (entry = proxyReleaseQueue.poll()) != null) {
+            int ref = entry.ref();
+            int id = entry.id();
+            ProxyRef current = id < proxyById.size() ? proxyById.get(id) : null;
+            if (current != null && current.ref == ref) {
+                // Single critical C call clears obj->pz_proxy (if still matching id+1) and unrefs.
+                LuaJit.pzUnrefProxy(l, ref, id);
+                proxyById.set(id, null);
+                pushProxyFreeId(id);
+            } else {
                 LuaJit.unref(l, LUA_REGISTRYINDEX, ref);
-                drainedProxies++;
-                n++;
             }
-        } finally {
-            LuaJit.setTop(l, base);
+            drainedProxies++;
+            n++;
         }
         return n;
-    }
-
-    private void recordForward(MemorySegment l, int ref, int id) {
-        LuaJit.pushRegistryRef(l, ref);                               // [.., O]
-        state.bridge.pushForwardTable(l);                             // [.., O, fwd]
-        LuaJit.pushValue(l, -2);                                      // [.., O, fwd, O]
-        LuaJit.pushNumber(l, (double) id);
-        LuaJit.rawSet(l, -3);
     }
 
     private void registerCleanable(Object proxy, int ref, int id) {
@@ -266,25 +264,24 @@ final class CrossHeapRegistry {
     }
 
     private int allocateProxyId() {
-        if (!proxyFreeIds.isEmpty()) {
-            return proxyFreeIds.remove(proxyFreeIds.size() - 1);
+        if (proxyFreeTop > 0) {
+            return proxyFreeIds[--proxyFreeTop];
         }
         return proxyCounter++;
     }
 
-    private ProxyRef proxyByIdGet(int id) {
-        return id < proxyById.size() ? proxyById.get(id) : null;
+    private void pushProxyFreeId(int id) {
+        if (proxyFreeTop == proxyFreeIds.length) {
+            proxyFreeIds = Arrays.copyOf(proxyFreeIds, proxyFreeIds.length * 2);
+        }
+        proxyFreeIds[proxyFreeTop++] = id;
     }
 
     private void proxyByIdSet(int id, ProxyRef wr) {
-        padProxyList(id);
-        proxyById.set(id, wr);
-    }
-
-    private void padProxyList(int id) {
         while (proxyById.size() <= id) {
             proxyById.add(null);
         }
+        proxyById.set(id, wr);
     }
 
     private Object makeProxy(MemorySegment l, int type, int ref, int id) {

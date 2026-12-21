@@ -34,13 +34,15 @@ public final class LuaState implements AutoCloseable {
     private static final Cleaner CLEANER = Cleaner.create();
     private static final Map<Long, WeakReference<LuaState>> STATES = new ConcurrentHashMap<>();
 
-    // Thread-local: the verifier thread creates its own environment concurrently with
-    // test/game init; a shared CURRENT would hand one thread's table to another state.
-    private static final ThreadLocal<LuaState> CURRENT = ThreadLocal.withInitial(() -> null);
-    /** Active LuaState currently entered on this thread; fast-path for upcall dispatch without FFM/map lookup. */
-    private static final ThreadLocal<LuaState> ENTERED_STATE = new ThreadLocal<>();
-    /** Number of LuaState locks currently held by this thread; avoids STATES.values() scan in acquireLock(). */
-    private static final ThreadLocal<int[]> HELD_LOCK_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
+    /** Consolidated per-thread VM context: replaces 4 separate ThreadLocal lookups on every hot crossing. */
+    static final class ThreadState {
+        LuaState current;
+        LuaState entered;
+        int lockDepth;
+        final LuaJit.Scratch scratch = LuaJit.scratch();
+    }
+
+    private static final ThreadLocal<ThreadState> TLS = ThreadLocal.withInitial(ThreadState::new);
     private static LuaState FALLBACK;
     // ponytail: last environment wins; per-thread-group routing if two game environments ever run at once
     private static volatile LuaState PRIMARY;
@@ -99,14 +101,14 @@ public final class LuaState implements AutoCloseable {
     final class LuaScope implements AutoCloseable {
         final MemorySegment l;
         final int base;
+        final ThreadState ts;
         final LuaState prevEntered;
-        final int[] depth;
 
-        LuaScope(MemorySegment l, int base, LuaState prevEntered, int[] depth) {
+        LuaScope(MemorySegment l, int base, ThreadState ts, LuaState prevEntered) {
             this.l = l;
             this.base = base;
+            this.ts = ts;
             this.prevEntered = prevEntered;
-            this.depth = depth;
         }
 
         void push(Object v) {
@@ -119,16 +121,63 @@ public final class LuaState implements AutoCloseable {
 
         @Override
         public void close() {
-            ENTERED_STATE.set(prevEntered);
+            ts.entered = prevEntered;
             try {
                 if (!closed.get()) {
-                    LuaJit.setTop(l, base);
+                    LuaJit.popTo(l, base);
                 }
             } finally {
-                depth[0]--;
+                ts.lockDepth--;
                 lock.unlock();
             }
         }
+    }
+
+    static ThreadState threadState() {
+        return TLS.get();
+    }
+
+    /** Zero-allocation fast state entry for C helpers that do not touch the Lua stack. */
+    LuaState enterFast(ThreadState ts) {
+        if (THREADCHECK) {
+            checkThreadAccess();
+        }
+        acquireLock(ts);
+        LuaState prevEntered = ts.entered;
+        ts.entered = this;
+        try {
+            if (closed.get()) {
+                throw new IllegalStateException("pz-luajit: state closed");
+            }
+            if (lock.getHoldCount() == 1 && !draining && registry.hasPendingReleases()) {
+                draining = true;
+                try {
+                    registry.drainReleases(L, AUTO_DRAIN_PROXY_BUDGET);
+                } finally {
+                    draining = false;
+                }
+            }
+            return prevEntered;
+        } catch (Throwable t) {
+            ts.entered = prevEntered;
+            ts.lockDepth--;
+            lock.unlock();
+            throw t;
+        }
+    }
+
+    void exitFast(ThreadState ts, LuaState prevEntered) {
+        ts.entered = prevEntered;
+        ts.lockDepth--;
+        lock.unlock();
+    }
+
+    MemorySegment activeOrMainL() {
+        return activeL != null ? activeL : L;
+    }
+
+    KahluaTableImpl cachedGlobals() {
+        return tables.cachedGlobals();
     }
 
     LuaScope enter() {
@@ -136,12 +185,13 @@ public final class LuaState implements AutoCloseable {
     }
 
     private LuaScope enter(boolean drain) {
-        checkOpen();
-        checkThreadAccess();
-        int[] depth = HELD_LOCK_DEPTH.get();
-        acquireLock(depth);
-        LuaState prevEntered = ENTERED_STATE.get();
-        ENTERED_STATE.set(this);
+        if (THREADCHECK) {
+            checkThreadAccess();
+        }
+        ThreadState ts = TLS.get();
+        acquireLock(ts);
+        LuaState prevEntered = ts.entered;
+        ts.entered = this;
         try {
             checkOpen();
             if (drain && lock.getHoldCount() == 1 && !draining && registry.hasPendingReleases()) {
@@ -153,17 +203,17 @@ public final class LuaState implements AutoCloseable {
                 }
             }
             MemorySegment cur = activeL != null ? activeL : L;
-            return new LuaScope(cur, LuaJit.getTop(cur), prevEntered, depth);
+            return new LuaScope(cur, LuaJit.getTop(cur), ts, prevEntered);
         } catch (Throwable t) {
-            ENTERED_STATE.set(prevEntered);
-            depth[0]--;
+            ts.entered = prevEntered;
+            ts.lockDepth--;
             lock.unlock();
             throw t;
         }
     }
 
     static LuaState stateForUpcall(MemorySegment l) {
-        LuaState s = ENTERED_STATE.get();
+        LuaState s = TLS.get().entered;
         if (s != null) {
             return s;
         }
@@ -195,11 +245,11 @@ public final class LuaState implements AutoCloseable {
     }
 
     static void bindCurrent(LuaState s) {
-        CURRENT.set(s);
+        TLS.get().current = s;
     }
 
     public static LuaState current() {
-        return CURRENT.get();
+        return TLS.get().current;
     }
 
     /**
@@ -207,13 +257,12 @@ public final class LuaState implements AutoCloseable {
      * and falling back to the lazy pre-init state only before any environment is created.
      */
     public static LuaState currentOrFallback() {
-        LuaState s = CURRENT.get();
+        ThreadState ts = TLS.get();
+        LuaState s = ts.current;
         if (s == null || (s == FALLBACK && PRIMARY != null && !PRIMARY.isClosed())) {
-            // Other game threads (world load) must build tables in the game's environment state,
-            // not a private fallback, or the table can't be handed back into Lua.
             LuaState p = PRIMARY;
             s = (p != null && !p.isClosed()) ? p : fallbackState();
-            CURRENT.set(s);
+            ts.current = s;
         }
         return s;
     }
@@ -239,7 +288,7 @@ public final class LuaState implements AutoCloseable {
         Stats.maybeStart();
         s.bridge.install();
         if (bindToThread) {
-            CURRENT.set(s);
+            TLS.get().current = s;
         }
         return s;
     }
@@ -385,6 +434,24 @@ public final class LuaState implements AutoCloseable {
 
     /** Zero-allocation protected call discarding results; returns null on success or the error object on failure. */
     public Object pcallVoid(Object fn) {
+        if (fn instanceof LuaClosure c && c.state == this) {
+            ThreadState ts = TLS.get();
+            LuaState prevEntered = enterFast(ts);
+            try {
+                MemorySegment l = activeOrMainL();
+                lastJavaThrowable = null;
+                int status = LuaJit.pzPcallVoid0(l, c.ref);
+                if (status == LuaJit.LUA_OK) {
+                    return null;
+                }
+                Object errObj = Marshal.pop(l, this, -1);
+                LuaJit.pop(l, 2); // pop errObj + errcap
+                LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
+                return failure.message() != null ? failure.message() : "";
+            } finally {
+                exitFast(ts, prevEntered);
+            }
+        }
         try (LuaScope s = enter()) {
             lastJavaThrowable = null;
             bridge.pushErrcap(s.l);
@@ -394,6 +461,27 @@ public final class LuaState implements AutoCloseable {
     }
 
     public Object pcallVoid(Object fn, Object a1) {
+        if (fn instanceof LuaClosure c && c.state == this) {
+            int argRef = refOfSameState(a1);
+            if (argRef > 0) {
+                ThreadState ts = TLS.get();
+                LuaState prevEntered = enterFast(ts);
+                try {
+                    MemorySegment l = activeOrMainL();
+                    lastJavaThrowable = null;
+                    int status = LuaJit.pzPcallVoid1Ref(l, c.ref, argRef);
+                    if (status == LuaJit.LUA_OK) {
+                        return null;
+                    }
+                    Object errObj = Marshal.pop(l, this, -1);
+                    LuaJit.pop(l, 2); // pop errObj + errcap
+                    LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
+                    return failure.message() != null ? failure.message() : "";
+                } finally {
+                    exitFast(ts, prevEntered);
+                }
+            }
+        }
         try (LuaScope s = enter()) {
             lastJavaThrowable = null;
             bridge.pushErrcap(s.l);
@@ -401,6 +489,13 @@ public final class LuaState implements AutoCloseable {
             s.push(a1);
             return finishPcallVoid(s, 1);
         }
+    }
+
+    private int refOfSameState(Object v) {
+        if (v instanceof KahluaTableImpl t && t.state == this) return t.ref;
+        if (v instanceof LuaClosure c && c.state == this) return c.ref;
+        if (v instanceof Coroutine co && co.state == this) return co.ref;
+        return 0;
     }
 
     public Object pcallVoid(Object fn, Object a1, Object a2) {
@@ -655,15 +750,15 @@ public final class LuaState implements AutoCloseable {
      * directions get a Lua error instead of a frozen game.
      * ponytail: a fixed wait; a lock holder legitimately busier than that also gets the error.
      */
-    private void acquireLock(int[] depth) {
-        if (lock.isHeldByCurrentThread() || depth[0] == 0) {
+    private void acquireLock(ThreadState ts) {
+        if (ts.lockDepth == 0 || lock.isHeldByCurrentThread()) {
             lock.lock();
-            depth[0]++;
+            ts.lockDepth++;
             return;
         }
         try {
             if (lock.tryLock(CROSS_STATE_WAIT_MS, TimeUnit.MILLISECONDS)) {
-                depth[0]++;
+                ts.lockDepth++;
                 return;
             }
         } catch (InterruptedException e) {
