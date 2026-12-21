@@ -498,6 +498,69 @@ public final class LuaState implements AutoCloseable {
         return 0;
     }
 
+    /**
+     * Priority 4: Batched native Event.trigger dispatch.
+     * Runs all callbacks whose args are 0 or same-state Lua proxies in a single FFM crossing.
+     * Returns {@code true} if the batch was handled, or {@code false} to fall back to stock Java dispatch.
+     */
+    public boolean triggerBatch(java.util.List<LuaClosure> callbacks, Object[] params) {
+        int count = callbacks.size();
+        if (count == 0 || count > 256) {
+            return false;
+        }
+        int nargs = params == null ? 0 : params.length;
+        if (nargs > 8) {
+            return false;
+        }
+        ThreadState ts = TLS.get();
+        LuaJit.Scratch sc = ts.scratch;
+        java.lang.foreign.MemorySegment argBuf = sc.buf2;
+        for (int j = 0; j < nargs; j++) {
+            int ref = refOfSameState(params[j]);
+            if (ref <= 0) {
+                return false;
+            }
+            argBuf.setAtIndex(java.lang.foreign.ValueLayout.JAVA_INT, j, ref);
+        }
+        java.lang.foreign.MemorySegment fnBuf = sc.buf;
+        for (int i = 0; i < count; i++) {
+            LuaClosure c = callbacks.get(i);
+            if (c == null || c.state != this || c.ref <= 0) {
+                return false;
+            }
+            fnBuf.setAtIndex(java.lang.foreign.ValueLayout.JAVA_INT, i, c.ref);
+        }
+        LuaState prevEntered = enterFast(ts);
+        try {
+            MemorySegment l = activeOrMainL();
+            int offset = 0;
+            while (offset < count) {
+                lastJavaThrowable = null;
+                MemorySegment slice = offset == 0 ? fnBuf : fnBuf.asSlice((long) offset * 4L);
+                int failed = LuaJit.pzTriggerBatch(l, slice, count - offset, argBuf, nargs);
+                if (failed == 0) {
+                    return true;
+                }
+                Object errObj = Marshal.pop(l, this, -1);
+                LuaJit.pop(l, 2); // pop errObj + errcap
+                LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
+                KahluaThread kt = currentKahluaThread;
+                if (kt != null) {
+                    kt.startErrorMessage();
+                    if (failure.message() != null) {
+                        kt.startErrorMessage().append(failure.message()).append('\n');
+                    }
+                    kt.doStacktraceProper();
+                    kt.flushErrorMessage();
+                }
+                offset += failed;
+            }
+            return true;
+        } finally {
+            exitFast(ts, prevEntered);
+        }
+    }
+
     public Object pcallVoid(Object fn, Object a1, Object a2) {
         try (LuaScope s = enter()) {
             lastJavaThrowable = null;

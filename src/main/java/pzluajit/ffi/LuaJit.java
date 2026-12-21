@@ -228,6 +228,8 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_PCALL_VOID_1_REF = down("pz_pcall_void_1_ref",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_TRIGGER_BATCH = down("pz_trigger_batch",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
 
     private static final int SCRATCH_CAP = 4096;
 
@@ -249,8 +251,8 @@ public final class LuaJit {
     public static final class Scratch {
         final Arena arena = Arena.ofAuto();
         final MemorySegment sizePtr = arena.allocate(ValueLayout.JAVA_LONG);
-        final MemorySegment buf = arena.allocate(SCRATCH_CAP, 8);
-        final MemorySegment buf2 = arena.allocate(SCRATCH_CAP, 8);
+        public final MemorySegment buf = arena.allocate(SCRATCH_CAP, 8);
+        public final MemorySegment buf2 = arena.allocate(SCRATCH_CAP, 8);
         public final MemorySegment pzVal = arena.allocate(PZ_VAL_SIZE, 8);
         final byte[] strBuf = new byte[SCRATCH_CAP];
     }
@@ -971,6 +973,15 @@ public final class LuaJit {
     public static int pzPcallVoid1Ref(MemorySegment l, int fnRef, int arg0Ref) {
         try {
             return (int) PZ_PCALL_VOID_1_REF.invokeExact(l, fnRef, arg0Ref);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzTriggerBatch(MemorySegment l, MemorySegment fnRefs, int count,
+                                     MemorySegment argRefs, int nargs) {
+        try {
+            return (int) PZ_TRIGGER_BATCH.invokeExact(l, fnRefs, count, argRefs, nargs);
         } catch (Throwable t) {
             throw wrap(t);
         }

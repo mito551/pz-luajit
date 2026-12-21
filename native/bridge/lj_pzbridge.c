@@ -1105,3 +1105,39 @@ LUA_API int32_t pz_pcall_void_1_ref(lua_State *L, int32_t fn_ref, int32_t arg0_r
   }
   return status;
 }
+
+/*
+** Priority 4: Execute a batch of Event callbacks in a single FFM crossing.
+** Returns 0 when all callbacks succeeded, or (i + 1) if callback i errored
+** (leaving errcap + error object on the Lua stack for Java error reporting).
+*/
+LUA_API int32_t pz_trigger_batch(lua_State *L, const int32_t *fn_refs, int32_t count,
+                                 const int32_t *arg_refs, int32_t nargs)
+{
+  PzState *ps = pz_of(L);
+  ptrdiff_t saved_top = savestack(L, L->top);
+  lj_state_checkstack(L, (MSize)(nargs + 3));
+  int erridx = (int)(L->top - L->base) + 1;
+  copyTV(L, L->top++, &ps->errcap);
+  for (int32_t i = 0; i < count; i++) {
+    int32_t fref = fn_refs[i];
+    if (LJ_UNLIKELY(fref <= 0 || fref > ps->refs_used)) {
+      continue;
+    }
+    copyTV(L, L->top++, &ps->refs[fref]);
+    for (int32_t j = 0; j < nargs; j++) {
+      int32_t aref = arg_refs[j];
+      if (LJ_LIKELY(aref > 0 && aref <= ps->refs_used)) {
+        copyTV(L, L->top++, &ps->refs[aref]);
+      } else {
+        setnilV(L->top++);
+      }
+    }
+    int status = lua_pcall(L, nargs, 0, erridx);
+    if (LJ_UNLIKELY(status != LUA_OK)) {
+      return i + 1;
+    }
+  }
+  L->top = restorestack(L, saved_top);
+  return 0;
+}
