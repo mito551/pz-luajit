@@ -16,6 +16,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.ObjIntConsumer;
 import java.util.function.Supplier;
 
 /**
@@ -48,6 +49,48 @@ public final class TableWireCodec {
         loadTable(table, new ByteBufferIn(bb), version, nesting, newTable);
     }
 
+    /** One native save/load attempt over the first {@code len} bytes of {@code seg}. */
+    @FunctionalInterface
+    private interface WireOp {
+        int run(MemorySegment seg, int len);
+    }
+
+    /**
+     * Runs {@code op} on a heap ByteBuffer through an off-heap window that starts at the 64KB scratch
+     * and doubles (up to {@code remaining}) while the codec reports {@code PZ_WIRE_OVERFLOW}, so a table
+     * costs O(its own wire size) in copies instead of O(whatever is left in the buffer).
+     * {@code fill} copies the window's input bytes in first (load) or is null (save).
+     */
+    private static int runWindowed(LuaState.ThreadState ts, int remaining, ObjIntConsumer<MemorySegment> fill, WireOp op,
+                                   MemorySegment[] used) {
+        int cap = Math.min(remaining, LuaJit.PZ_WIRE_SCRATCH_CAP);
+        MemorySegment seg = ts.scratch.wireBuf;
+        if (fill != null) {
+            fill.accept(seg, cap);
+        }
+        int rc = op.run(seg, cap);
+        used[0] = seg;
+        if (rc != LuaJit.PZ_WIRE_OVERFLOW || cap == remaining) {
+            return rc;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            while (rc == LuaJit.PZ_WIRE_OVERFLOW && cap < remaining) {
+                cap = (int) Math.min((long) cap * 2, remaining);
+                seg = arena.allocate(cap, 8);
+                if (fill != null) {
+                    fill.accept(seg, cap);
+                }
+                rc = op.run(seg, cap);
+            }
+            if (rc >= 0 && fill == null) {
+                // Save output lives in the confined window: hand back a heap copy before the arena closes.
+                MemorySegment out = MemorySegment.ofArray(new byte[rc]);
+                MemorySegment.copy(seg, 0L, out, 0L, rc);
+                used[0] = out;
+            }
+            return rc;
+        }
+    }
     private static boolean tryNativeSave(KahluaTableImpl impl, ByteBuffer bb) {
         int remaining = bb.remaining();
         if (remaining < 4) {
@@ -60,31 +103,19 @@ public final class TableWireCodec {
         try {
             MemorySegment l = st.activeOrMainL();
             if (bb.isDirect()) {
-                MemorySegment dst = MemorySegment.ofBuffer(bb);
-                int written = LuaJit.pzTableSaveBb(l, impl.ref, dst, remaining, be);
+                int written = LuaJit.pzTableSaveBb(l, impl.ref, MemorySegment.ofBuffer(bb), remaining, be);
                 if (written >= 0) {
                     bb.position(bb.position() + written);
                     return true;
                 }
                 return false;
             }
-            // Heap ByteBuffer: fast path into reusable 64KB off-heap scratch, fallback to confined Arena if larger.
-            int scratchCap = Math.min(remaining, LuaJit.PZ_WIRE_SCRATCH_CAP);
-            MemorySegment wire = ts.scratch.wireBuf;
-            int written = LuaJit.pzTableSaveBb(l, impl.ref, wire, scratchCap, be);
+            MemorySegment[] used = new MemorySegment[1];
+            int written = runWindowed(ts, remaining, null,
+                    (seg, len) -> LuaJit.pzTableSaveBb(l, impl.ref, seg, len, be), used);
             if (written >= 0) {
-                copySegmentToByteBuffer(wire, written, bb);
+                copySegmentToByteBuffer(used[0], written, bb);
                 return true;
-            }
-            if (written == LuaJit.PZ_WIRE_OVERFLOW && remaining > LuaJit.PZ_WIRE_SCRATCH_CAP) {
-                try (Arena arena = Arena.ofConfined()) {
-                    MemorySegment big = arena.allocate(remaining, 8);
-                    written = LuaJit.pzTableSaveBb(l, impl.ref, big, remaining, be);
-                    if (written >= 0) {
-                        copySegmentToByteBuffer(big, written, bb);
-                        return true;
-                    }
-                }
             }
             return false;
         } finally {
@@ -120,18 +151,12 @@ public final class TableWireCodec {
             MemorySegment l = st.activeOrMainL();
             int consumed;
             if (bb.isDirect()) {
-                MemorySegment src = MemorySegment.ofBuffer(bb);
-                consumed = LuaJit.pzTableLoadBb(l, impl.ref, src, remaining, version, nesting, be);
-            } else if (remaining <= LuaJit.PZ_WIRE_SCRATCH_CAP) {
-                MemorySegment wire = ts.scratch.wireBuf;
-                copyByteBufferToSegment(bb, remaining, wire);
-                consumed = LuaJit.pzTableLoadBb(l, impl.ref, wire, remaining, version, nesting, be);
+                consumed = LuaJit.pzTableLoadBb(l, impl.ref, MemorySegment.ofBuffer(bb), remaining, version, nesting, be);
             } else {
-                try (Arena arena = Arena.ofConfined()) {
-                    MemorySegment big = arena.allocate(remaining, 8);
-                    copyByteBufferToSegment(bb, remaining, big);
-                    consumed = LuaJit.pzTableLoadBb(l, impl.ref, big, remaining, version, nesting, be);
-                }
+                // A retry after OVERFLOW is safe: pz_table_load_bb clears the table before reading.
+                consumed = runWindowed(ts, remaining, (seg, len) -> copyByteBufferToSegment(bb, len, seg),
+                        (seg, len) -> LuaJit.pzTableLoadBb(l, impl.ref, seg, len, version, nesting, be),
+                        new MemorySegment[1]);
             }
             if (consumed >= 0) {
                 bb.position(bb.position() + consumed);

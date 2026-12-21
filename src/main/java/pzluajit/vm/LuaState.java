@@ -11,6 +11,7 @@ import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
@@ -449,22 +450,11 @@ public final class LuaState implements AutoCloseable {
 
     /** Zero-allocation protected call discarding results; returns null on success or the error object on failure. */
     public Object pcallVoid(Object fn) {
-        if (fn instanceof LuaClosure c && c.state == this) {
-            ThreadState ts = TLS.get();
-            LuaState prevEntered = enterFast(ts);
-            try {
-                MemorySegment l = activeOrMainL();
-                lastJavaThrowable = null;
-                int status = LuaJit.pzPcallVoid0(l, c.ref);
-                if (status == LuaJit.LUA_OK) {
-                    return null;
-                }
-                Object errObj = Marshal.pop(l, this, -1);
-                LuaJit.pop(l, 2); // pop errObj + errcap
-                LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
-                return failure.message() != null ? failure.message() : "";
-            } finally {
-                exitFast(ts, prevEntered);
+        LuaClosure c = fastClosure(fn);
+        if (c != null) {
+            Object fast = tryFastPcallVoidRef(c, 0);
+            if (fast != FAST_PCALL_FALLBACK) {
+                return fast;
             }
         }
         try (LuaScope s = enter()) {
@@ -476,25 +466,12 @@ public final class LuaState implements AutoCloseable {
     }
 
     public Object pcallVoid(Object fn, Object a1) {
-        if (fn instanceof LuaClosure c && c.state == this) {
+        LuaClosure c = fastClosure(fn);
+        if (c != null) {
             int argRef = refOfSameState(a1);
-            if (argRef > 0) {
-                ThreadState ts = TLS.get();
-                LuaState prevEntered = enterFast(ts);
-                try {
-                    MemorySegment l = activeOrMainL();
-                    lastJavaThrowable = null;
-                    int status = LuaJit.pzPcallVoid1Ref(l, c.ref, argRef);
-                    if (status == LuaJit.LUA_OK) {
-                        return null;
-                    }
-                    Object errObj = Marshal.pop(l, this, -1);
-                    LuaJit.pop(l, 2); // pop errObj + errcap
-                    LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
-                    return failure.message() != null ? failure.message() : "";
-                } finally {
-                    exitFast(ts, prevEntered);
-                }
+            Object fast = argRef > 0 ? tryFastPcallVoidRef(c, argRef) : tryFastPcallVoidArgs(c, 1, a1, null, null);
+            if (fast != FAST_PCALL_FALLBACK) {
+                return fast;
             }
         }
         try (LuaScope s = enter()) {
@@ -503,6 +480,51 @@ public final class LuaState implements AutoCloseable {
             s.push(fn);
             s.push(a1);
             return finishPcallVoid(s, 1);
+        }
+    }
+
+    /** Same-state closure with a live ref, eligible for the fused {@code pz_*} call paths; else null. */
+    private LuaClosure fastClosure(Object fn) {
+        return fn instanceof LuaClosure c && c.state == this && c.ref > 0 ? c : null;
+    }
+
+    /** Pops the error a fused {@code pz_*} call left on the stack (errcap + errObj) and records it. */
+    private LuaFailure popFastError(MemorySegment l) {
+        Object errObj = Marshal.pop(l, this, -1);
+        LuaJit.pop(l, 2); // errObj + errcap
+        return traces.captureError(errObj, lastJavaThrowable);
+    }
+
+    /** Like {@link #popFastError}, then reports it the way {@code KahluaThread.pcallvoid} does. */
+    private void reportFastError(MemorySegment l) {
+        LuaFailure failure = popFastError(l);
+        KahluaThread kt = currentKahluaThread;
+        if (kt != null) {
+            kt.reportLuaError(failure.message());
+        }
+    }
+
+    private static Object voidResult(LuaFailure failure) {
+        return failure.message() != null ? failure.message() : "";
+    }
+
+    /** Fused pcallVoid with no argument ({@code argRef == 0}) or one same-state proxy argument. */
+    private Object tryFastPcallVoidRef(LuaClosure c, int argRef) {
+        ThreadState ts = TLS.get();
+        LuaState prev = enterFast(ts);
+        try {
+            MemorySegment l = activeOrMainL();
+            lastJavaThrowable = null;
+            int status = argRef > 0 ? LuaJit.pzPcallVoid1Ref(l, c.ref, argRef) : LuaJit.pzPcallVoid0(l, c.ref);
+            if (status == LuaJit.LUA_OK) {
+                return null;
+            }
+            if (status == LuaJit.PZ_FALLBACK) {
+                return FAST_PCALL_FALLBACK;
+            }
+            return voidResult(popFastError(l));
+        } finally {
+            exitFast(ts, prev);
         }
     }
 
@@ -520,28 +542,28 @@ public final class LuaState implements AutoCloseable {
      */
     private boolean packOutboundArg(MemorySegment l, MemorySegment dst, long off, Object v) {
         if (v == null) {
-            dst.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_NIL);
+            dst.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_NIL);
             return true;
         }
         if (v instanceof Double d) {
-            dst.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_NUM);
-            dst.set(java.lang.foreign.ValueLayout.JAVA_DOUBLE, off + LuaJit.PZ_VAL_DATA_OFF, d);
+            dst.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_NUM);
+            dst.set(ValueLayout.JAVA_DOUBLE, off + LuaJit.PZ_VAL_DATA_OFF, d);
             return true;
         }
         if (v instanceof Boolean b) {
-            dst.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_BOOL);
-            dst.set(java.lang.foreign.ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, b ? 1L : 0L);
+            dst.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_BOOL);
+            dst.set(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, b ? 1L : 0L);
             return true;
         }
         if (v instanceof Number n) {
-            dst.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_NUM);
-            dst.set(java.lang.foreign.ValueLayout.JAVA_DOUBLE, off + LuaJit.PZ_VAL_DATA_OFF, n.doubleValue());
+            dst.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_NUM);
+            dst.set(ValueLayout.JAVA_DOUBLE, off + LuaJit.PZ_VAL_DATA_OFF, n.doubleValue());
             return true;
         }
         int ref = refOfSameState(v);
         if (ref > 0) {
-            dst.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_REF);
-            dst.set(java.lang.foreign.ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, ref);
+            dst.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_REF);
+            dst.set(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, ref);
             return true;
         }
         if (v instanceof String || v instanceof KahluaTable || v instanceof LuaClosure
@@ -549,8 +571,8 @@ public final class LuaState implements AutoCloseable {
             return false;
         }
         int id = bridge.ensureUserdataHandleId(l, v);
-        dst.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_USERDATA);
-        dst.set(java.lang.foreign.ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, id);
+        dst.set(ValueLayout.JAVA_BYTE, off + LuaJit.PZ_VAL_TAG_OFF, (byte) LuaJit.PZ_TAG_USERDATA);
+        dst.set(ValueLayout.JAVA_LONG, off + LuaJit.PZ_VAL_DATA_OFF, id);
         return true;
     }
 
@@ -562,17 +584,17 @@ public final class LuaState implements AutoCloseable {
      * <ul>
      *   <li>{@code 0} when all callbacks completed cleanly</li>
      *   <li>{@code -1} when unsupported (caller falls back to stock {@code Event.trigger})</li>
-     *   <li>{@code >= 1} when mid-dispatch {@code Add}/{@code Remove} mutation occurred; caller resumes
+     *   <li>{@code >= 1} when the callback list was mutated mid-dispatch; caller resumes
      *       remaining callbacks in Java starting at {@code returnVal - 1}</li>
      * </ul>
      */
     public int triggerBatch(java.util.List<LuaClosure> callbacks, Object[] params, MemorySegment genPtr) {
         int count = callbacks.size();
-        if (count == 0 || count > 256) {
+        if (count == 0 || count > LuaJit.PZ_MAX_BATCH) {
             return -1;
         }
         int nargs = params == null ? 0 : params.length;
-        if (nargs > 8) {
+        if (nargs > LuaJit.PZ_MAX_CALL_ARGS) {
             return -1;
         }
         LuaClosure[] snap = new LuaClosure[count];
@@ -605,9 +627,9 @@ public final class LuaState implements AutoCloseable {
                 MemorySegment fnBuf = sc.batchFns;
                 int rem = count - offset;
                 for (int i = 0; i < rem; i++) {
-                    fnBuf.setAtIndex(java.lang.foreign.ValueLayout.JAVA_INT, i, fnRefs[offset + i]);
+                    fnBuf.setAtIndex(ValueLayout.JAVA_INT, i, fnRefs[offset + i]);
                 }
-                int startGen = genPtr != null ? genPtr.get(java.lang.foreign.ValueLayout.JAVA_INT, 0L) : 0;
+                int startGen = genPtr != null ? genPtr.get(ValueLayout.JAVA_INT, 0L) : 0;
                 lastJavaThrowable = null;
                 int rc = LuaJit.pzTriggerBatch(l, fnBuf, rem, argBuf, nargs,
                         genPtr != null ? genPtr : MemorySegment.NULL, startGen);
@@ -615,21 +637,15 @@ public final class LuaState implements AutoCloseable {
                     return 0;
                 }
                 if (rc < 0) {
-                    // Mid-dispatch Add/Remove mutation right after callback (offset + (-rc - 1))
+                    // Mid-dispatch mutation right after callback (offset + (-rc - 1))
                     int ranIdx = offset + (-rc - 1);
                     int nextN = callbacks.contains(snap[ranIdx]) ? ranIdx + 1 : ranIdx;
                     return nextN + 1;
                 }
                 // rc > 0: Lua error at callback (offset + rc - 1); report error & check mutation
                 int ranIdx = offset + rc - 1;
-                Object errObj = Marshal.pop(l, this, -1);
-                LuaJit.pop(l, 2); // pop errObj + errcap
-                LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
-                KahluaThread kt = currentKahluaThread;
-                if (kt != null) {
-                    kt.reportLuaError(failure.message());
-                }
-                if (genPtr != null && genPtr.get(java.lang.foreign.ValueLayout.JAVA_INT, 0L) != startGen) {
+                reportFastError(l);
+                if (genPtr != null && genPtr.get(ValueLayout.JAVA_INT, 0L) != startGen) {
                     int nextN = callbacks.contains(snap[ranIdx]) ? ranIdx + 1 : ranIdx;
                     return nextN + 1;
                 }
@@ -641,14 +657,10 @@ public final class LuaState implements AutoCloseable {
         }
     }
 
-    /** Backwards-compatible overload without external mutation counter (for direct unit tests). */
-    public boolean triggerBatch(java.util.List<LuaClosure> callbacks, Object[] params) {
-        return triggerBatch(callbacks, params, null) == 0;
-    }
-
     /**
      * Priority 6 (LuaBackendClass): Fused rawget(typeTable, key) over metatable chain + void(selfTable) call.
      * Matches {@code KahluaTableImpl.rawget} semantics (walking direct metatables, NOT {@code __index}).
+     * Returns {@code true} if handled, {@code false} to fall back to Java.
      */
     public boolean callRawMethodVoid(KahluaTable typeTable, String key, KahluaTable selfTable) {
         if (!(typeTable instanceof KahluaTableImpl tt) || !(selfTable instanceof KahluaTableImpl st)
@@ -661,44 +673,19 @@ public final class LuaState implements AutoCloseable {
             MemorySegment l = activeOrMainL();
             int keyRef = tables.pinnedKeyRef(l, key);
             lastJavaThrowable = null;
-            int rc = LuaJit.pzCallRawMethodVoid(l, tt.ref, keyRef, st.ref);
-            if (rc == 1) {
-                return true;
-            }
-            if (rc == 2) {
-                Object errObj = Marshal.pop(l, this, -1);
-                LuaJit.pop(l, 2);
-                LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
-                KahluaThread kt = currentKahluaThread;
-                if (kt != null) {
-                    kt.reportLuaError(failure.message());
-                }
-                return true;
-            }
-            return false;
+            return handledCallResult(l, LuaJit.pzCallRawMethodVoid(l, tt.ref, keyRef, st.ref), false);
         } finally {
             exitFast(ts, prevEntered);
         }
     }
 
     /**
-     * Priority 6: Fused table-method lookup + void(self) call in 1 FFM crossing.
-     * Avoids double {@code tableget} and avoids wrapping the Lua closure into a Java proxy.
-     * Returns {@code true} if handled, {@code false} to fall back to Java.
+     * Priority 6: Fused {@code table[key]} lookup over {@code __index} table chains + void(table) call
+     * in 1 FFM crossing, without wrapping the Lua closure into a Java proxy. An absent method is a
+     * handled no-op (UIElement {@code tableget(...) != null} guard). Returns {@code false} to fall back.
      */
     public boolean callTableMethodVoid(KahluaTable table, String key) {
-        return callTableMethodVoid(table, key, table, true);
-    }
-
-    /**
-     * Priority 6: Fused lookup of {@code lookupTable[key]} + void({@code selfTable}) call.
-     * When {@code absentIsNoop} is {@code true} (UIElement {@code tableget}), an absent key
-     * returns {@code true} immediately; when {@code false} (LuaBackendClass {@code rawget}),
-     * an absent key returns {@code false} so non-{@code __index} metatables fall back safely.
-     */
-    public boolean callTableMethodVoid(KahluaTable lookupTable, String key, KahluaTable selfTable, boolean absentIsNoop) {
-        if (!(lookupTable instanceof KahluaTableImpl lt) || !(selfTable instanceof KahluaTableImpl st)
-                || lt.state != this || st.state != this || key == null) {
+        if (!(table instanceof KahluaTableImpl t) || t.state != this || key == null) {
             return false;
         }
         ThreadState ts = TLS.get();
@@ -707,32 +694,31 @@ public final class LuaState implements AutoCloseable {
             MemorySegment l = activeOrMainL();
             int keyRef = tables.pinnedKeyRef(l, key);
             lastJavaThrowable = null;
-            int rc = LuaJit.pzCallMethodVoid(l, lt.ref, keyRef, st.ref);
-            if (rc == 0) {
-                return absentIsNoop;
-            }
-            if (rc == 1) {
-                return true;
-            }
-            if (rc == 2) {
-                Object errObj = Marshal.pop(l, this, -1);
-                LuaJit.pop(l, 2); // pop errObj + errcap
-                LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
-                KahluaThread kt = currentKahluaThread;
-                if (kt != null) {
-                    kt.reportLuaError(failure.message());
-                }
-                return true;
-            }
-            return false;
+            return handledCallResult(l, LuaJit.pzCallMethodVoid(l, t.ref, keyRef, t.ref), true);
         } finally {
             exitFast(ts, prevEntered);
         }
     }
 
+    /** Maps a {@code pz_call_*method_void} result to "handled?", reporting a Lua error if one was left. */
+    private boolean handledCallResult(MemorySegment l, int rc, boolean absentHandled) {
+        switch (rc) {
+            case LuaJit.PZ_CALL_OK:
+                return true;
+            case LuaJit.PZ_CALL_ERROR:
+                reportFastError(l);
+                return true;
+            case LuaJit.PZ_CALL_ABSENT:
+                return absentHandled;
+            default:
+                return false;
+        }
+    }
+
     public Object pcallVoid(Object fn, Object a1, Object a2) {
-        if (fn instanceof LuaClosure c && c.state == this) {
-            Object fast = tryFastPcallVoidArgs(c, a1, a2);
+        LuaClosure c = fastClosure(fn);
+        if (c != null) {
+            Object fast = tryFastPcallVoidArgs(c, 2, a1, a2, null);
             if (fast != FAST_PCALL_FALLBACK) {
                 return fast;
             }
@@ -748,8 +734,9 @@ public final class LuaState implements AutoCloseable {
     }
 
     public Object pcallVoid(Object fn, Object a1, Object a2, Object a3) {
-        if (fn instanceof LuaClosure c && c.state == this) {
-            Object fast = tryFastPcallVoidArgs(c, a1, a2, a3);
+        LuaClosure c = fastClosure(fn);
+        if (c != null) {
+            Object fast = tryFastPcallVoidArgs(c, 3, a1, a2, a3);
             if (fast != FAST_PCALL_FALLBACK) {
                 return fast;
             }
@@ -767,47 +754,31 @@ public final class LuaState implements AutoCloseable {
 
     private static final Object FAST_PCALL_FALLBACK = new Object();
 
-    private Object tryFastPcallVoidArgs(LuaClosure c, Object a1, Object a2) {
-        ThreadState ts = TLS.get();
-        LuaState prev = enterFast(ts);
-        try {
-            MemorySegment l = activeOrMainL();
-            MemorySegment buf = ts.scratch.callArgs;
-            if (!packOutboundArg(l, buf, 0L, a1) || !packOutboundArg(l, buf, LuaJit.PZ_VAL_SIZE, a2)) {
-                return FAST_PCALL_FALLBACK;
-            }
-            lastJavaThrowable = null;
-            int status = LuaJit.pzPcallVoidArgs(l, c.ref, buf, 2);
-            if (status == LuaJit.LUA_OK) return null;
-            if (status < 0) return FAST_PCALL_FALLBACK;
-            Object errObj = Marshal.pop(l, this, -1);
-            LuaJit.pop(l, 2);
-            LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
-            return failure.message() != null ? failure.message() : "";
-        } finally {
-            exitFast(ts, prev);
-        }
+    /** Packs up to 3 outbound args into {@code buf}; false if any arg needs the slow path. */
+    private boolean packArgs(MemorySegment l, MemorySegment buf, int nargs, Object a1, Object a2, Object a3) {
+        return (nargs < 1 || packOutboundArg(l, buf, 0L, a1))
+                && (nargs < 2 || packOutboundArg(l, buf, LuaJit.PZ_VAL_SIZE, a2))
+                && (nargs < 3 || packOutboundArg(l, buf, 2L * LuaJit.PZ_VAL_SIZE, a3));
     }
 
-    private Object tryFastPcallVoidArgs(LuaClosure c, Object a1, Object a2, Object a3) {
+    private Object tryFastPcallVoidArgs(LuaClosure c, int nargs, Object a1, Object a2, Object a3) {
         ThreadState ts = TLS.get();
         LuaState prev = enterFast(ts);
         try {
             MemorySegment l = activeOrMainL();
             MemorySegment buf = ts.scratch.callArgs;
-            if (!packOutboundArg(l, buf, 0L, a1)
-                    || !packOutboundArg(l, buf, LuaJit.PZ_VAL_SIZE, a2)
-                    || !packOutboundArg(l, buf, 2L * LuaJit.PZ_VAL_SIZE, a3)) {
+            if (!packArgs(l, buf, nargs, a1, a2, a3)) {
                 return FAST_PCALL_FALLBACK;
             }
             lastJavaThrowable = null;
-            int status = LuaJit.pzPcallVoidArgs(l, c.ref, buf, 3);
-            if (status == LuaJit.LUA_OK) return null;
-            if (status < 0) return FAST_PCALL_FALLBACK;
-            Object errObj = Marshal.pop(l, this, -1);
-            LuaJit.pop(l, 2);
-            LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
-            return failure.message() != null ? failure.message() : "";
+            int status = LuaJit.pzPcallVoidArgs(l, c.ref, buf, nargs);
+            if (status == LuaJit.LUA_OK) {
+                return null;
+            }
+            if (status == LuaJit.PZ_FALLBACK) {
+                return FAST_PCALL_FALLBACK;
+            }
+            return voidResult(popFastError(l));
         } finally {
             exitFast(ts, prev);
         }
@@ -840,7 +811,8 @@ public final class LuaState implements AutoCloseable {
     public static final Object PCALL_ERROR_MARKER = new Object();
 
     public Object pcallBooleanRaw(Object fn, Object a1) {
-        if (fn instanceof LuaClosure c && c.state == this) {
+        LuaClosure c = fastClosure(fn);
+        if (c != null) {
             Object fast = tryFastPcallBoolArgs(c, 1, a1, null, null);
             if (fast != FAST_PCALL_FALLBACK) {
                 return fast;
@@ -856,7 +828,8 @@ public final class LuaState implements AutoCloseable {
     }
 
     public Object pcallBooleanRaw(Object fn, Object a1, Object a2) {
-        if (fn instanceof LuaClosure c && c.state == this) {
+        LuaClosure c = fastClosure(fn);
+        if (c != null) {
             Object fast = tryFastPcallBoolArgs(c, 2, a1, a2, null);
             if (fast != FAST_PCALL_FALLBACK) {
                 return fast;
@@ -873,7 +846,8 @@ public final class LuaState implements AutoCloseable {
     }
 
     public Object pcallBooleanRaw(Object fn, Object a1, Object a2, Object a3) {
-        if (fn instanceof LuaClosure c && c.state == this) {
+        LuaClosure c = fastClosure(fn);
+        if (c != null) {
             Object fast = tryFastPcallBoolArgs(c, 3, a1, a2, a3);
             if (fast != FAST_PCALL_FALLBACK) {
                 return fast;
@@ -896,21 +870,23 @@ public final class LuaState implements AutoCloseable {
         try {
             MemorySegment l = activeOrMainL();
             MemorySegment buf = ts.scratch.callArgs;
-            if (!packOutboundArg(l, buf, 0L, a1)) return FAST_PCALL_FALLBACK;
-            if (nargs >= 2 && !packOutboundArg(l, buf, LuaJit.PZ_VAL_SIZE, a2)) return FAST_PCALL_FALLBACK;
-            if (nargs >= 3 && !packOutboundArg(l, buf, 2L * LuaJit.PZ_VAL_SIZE, a3)) return FAST_PCALL_FALLBACK;
-            lastJavaThrowable = null;
-            int rc = LuaJit.pzPcallBoolArgs(l, c.ref, buf, nargs);
-            if (rc == 1) return Boolean.TRUE;
-            if (rc == 0) return Boolean.FALSE;
-            if (rc == 2) return null;
-            if (rc == -2) {
-                Object errObj = Marshal.pop(l, this, -1);
-                LuaJit.pop(l, 2);
-                traces.captureError(errObj, lastJavaThrowable);
-                return PCALL_ERROR_MARKER;
+            if (!packArgs(l, buf, nargs, a1, a2, a3)) {
+                return FAST_PCALL_FALLBACK;
             }
-            return FAST_PCALL_FALLBACK;
+            lastJavaThrowable = null;
+            switch (LuaJit.pzPcallBoolArgs(l, c.ref, buf, nargs)) {
+                case LuaJit.PZ_BOOL_TRUE:
+                    return Boolean.TRUE;
+                case LuaJit.PZ_BOOL_FALSE:
+                    return Boolean.FALSE;
+                case LuaJit.PZ_BOOL_OTHER:
+                    return null;
+                case LuaJit.PZ_BOOL_ERROR:
+                    popFastError(l);
+                    return PCALL_ERROR_MARKER;
+                default:
+                    return FAST_PCALL_FALLBACK;
+            }
         } finally {
             exitFast(ts, prev);
         }

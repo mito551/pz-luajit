@@ -22,7 +22,7 @@ public final class UiFastPath {
         if (!(table instanceof KahluaTableImpl t) || t.getRewriteTable() != null || key == null) {
             return false;
         }
-        return t.state.callTableMethodVoid(t, key, t, true);
+        return t.state.callTableMethodVoid(t, key);
     }
 
     /**

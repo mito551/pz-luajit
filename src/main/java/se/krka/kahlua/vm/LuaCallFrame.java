@@ -268,6 +268,12 @@ public class LuaCallFrame {
         }
         if (!directStack) {
             if (rc <= stagedCount) {
+                // Kahlua returns the top rc pushed values: slide the last rc staged slots down to ret[0].
+                int drop = stagedCount - Math.max(rc, 0);
+                if (drop > 0 && rc > 0) {
+                    MemorySegment.copy(cf, LuaJit.PZ_CF_RET_OFF + (long) drop * LuaJit.PZ_VAL_SIZE,
+                            cf, LuaJit.PZ_CF_RET_OFF, (long) rc * LuaJit.PZ_VAL_SIZE);
+                }
                 cf.set(ValueLayout.JAVA_INT, LuaJit.PZ_CF_RET_COUNT_OFF, Math.max(rc, 0));
                 return rc;
             }

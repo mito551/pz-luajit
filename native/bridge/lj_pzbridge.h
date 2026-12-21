@@ -26,7 +26,32 @@
 
 #define PZ_MAX_INLINE_ARGS  16
 #define PZ_MAX_CALL_DEPTH   128
-#define PZ_UD_JAVA_HANDLE   1
+#define PZ_MAX_CALL_ARGS    8    /* pz_pcall_*_args / pz_trigger_batch inline args */
+#define PZ_MAX_BATCH        256  /* pz_trigger_batch callbacks */
+#define PZ_UD_JAVA_HANDLE   1    /* GCudata.unused2 marker: payload is {handleId, gen} */
+
+/*
+** GCtab/GCfunc/lua_State.pz_proxy encoding:
+**   0  = no Java Lua Proxy yet
+**   >0 = proxyId + 1          (Lua Proxy)
+**   <0 = ~handleId            (Foreign Table front, or JavaFunction closure)
+*/
+#define pz_px_from_proxy(id)   ((int32_t)(id) + 1)
+#define pz_px_proxy_id(px)     ((px) - 1)
+#define pz_px_from_handle(id)  (~(int32_t)(id))
+#define pz_px_handle_id(px)    (~(px))
+#define pz_px_is_proxy(px)     ((px) > 0)
+#define pz_px_is_handle(px)    ((px) < 0)
+
+/* Fused-call result codes. */
+#define PZ_FALLBACK      (-1)  /* invalid ref/arg shape: nothing ran or was pushed; caller takes slow path */
+#define PZ_CALL_ABSENT   0     /* pz_call_*method_void: no such method */
+#define PZ_CALL_OK       1     /* called, no error */
+#define PZ_CALL_ERROR    2     /* Lua error: errcap + errObj left on the stack */
+#define PZ_BOOL_FALSE    0     /* pz_pcall_bool_args results */
+#define PZ_BOOL_TRUE     1
+#define PZ_BOOL_OTHER    2     /* returned a non-boolean */
+#define PZ_BOOL_ERROR    (-2)  /* Lua error: errcap + errObj left on the stack */
 
 /* 16-byte naturally aligned cross-boundary value slot. */
 typedef struct PzVal {

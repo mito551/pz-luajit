@@ -367,6 +367,24 @@ final class LuaBridge {
      * Returns {@code >= 0} on success (with inline results in {@code cf}), or {@code -1} with error pushed on {@code l}.
      */
     private static int upcallDispatch(MemorySegment l, int handleId, int nargs, MemorySegment cfPtr) {
+        // Never let a Throwable escape a Panama upcall: the JVM aborts instead of raising a Lua error.
+        try {
+            return upcallDispatchScoped(l, handleId, nargs, cfPtr);
+        } catch (Throwable t) {
+            try {
+                LuaState s = LuaState.threadState().entered;
+                if (s != null) {
+                    s.lastJavaThrowable = t;
+                }
+                LuaJit.pushString(l, String.valueOf(t));
+            } catch (Throwable ignored) {
+                return 0;
+            }
+            return -1;
+        }
+    }
+
+    private static int upcallDispatchScoped(MemorySegment l, int handleId, int nargs, MemorySegment cfPtr) {
         LuaState.ThreadState ts = LuaState.threadState();
         LuaState s = ts.entered;
         if (s == null) {

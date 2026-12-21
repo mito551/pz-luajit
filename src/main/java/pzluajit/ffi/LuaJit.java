@@ -83,6 +83,19 @@ public final class LuaJit {
     public static final int PZ_WIRE_OVERFLOW = -3;
     public static final int PZ_WIRE_SCRATCH_CAP = 65536;
 
+    // ---- Fused-call result codes (mirror lj_pzbridge.h) ----
+    /** Invalid ref/arg shape: nothing ran, nothing was pushed; take the slow path. */
+    public static final int PZ_FALLBACK = -1;
+    public static final int PZ_CALL_ABSENT = 0;
+    public static final int PZ_CALL_OK = 1;
+    public static final int PZ_CALL_ERROR = 2;
+    public static final int PZ_BOOL_FALSE = 0;
+    public static final int PZ_BOOL_TRUE = 1;
+    public static final int PZ_BOOL_OTHER = 2;
+    public static final int PZ_BOOL_ERROR = -2;
+    public static final int PZ_MAX_CALL_ARGS = 8;
+    public static final int PZ_MAX_BATCH = 256;
+
     private static final Linker LINKER = Linker.nativeLinker();
     private static final Linker.Option CRITICAL = Linker.Option.critical(false);
     private static final SymbolLookup LIB = SymbolLookup.libraryLookup(NativeLib.resolve(), Arena.global());
@@ -272,8 +285,6 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_REGISTER_INTERNAL_CFN = downCrit("pz_register_internal_cfn",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-    private static final MethodHandle PZ_FIRST_LUA_SOURCE = down("pz_first_lua_source",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_FRAME_COUNT = down("pz_frame_count",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_SNAPSHOT_FRAMES = down("pz_snapshot_frames",
@@ -773,7 +784,7 @@ public final class LuaJit {
         }
     }
 
-    // ---- Native bridge table fast paths ----
+    // ---- Native table read/write fast paths ----
 
     public static int pzInternStrRef(MemorySegment l, String key) {
         Scratch sc = SCRATCH.get();
@@ -846,6 +857,14 @@ public final class LuaJit {
         }
     }
 
+    public static int pzTableGetStrRef(MemorySegment l, int tableRef, int keyRef, MemorySegment outVal) {
+        try {
+            return (int) PZ_TABLE_GET_STRREF.invokeExact(l, tableRef, keyRef, outVal);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
     public static int pzRawgetIntMt(MemorySegment l, int tableRef, int key, MemorySegment outVal) {
         try {
             return (int) PZ_RAWGET_INT_MT.invokeExact(l, tableRef, key, outVal);
@@ -875,13 +894,6 @@ public final class LuaJit {
         }
     }
 
-    public static int pzTableGetStrRef(MemorySegment l, int tableRef, int keyRef, MemorySegment outVal) {
-        try {
-            return (int) PZ_TABLE_GET_STRREF.invokeExact(l, tableRef, keyRef, outVal);
-        } catch (Throwable t) {
-            throw wrap(t);
-        }
-    }
 
     public static boolean pzTableIsEmpty(MemorySegment l, int tableRef) {
         try {
@@ -1106,14 +1118,6 @@ public final class LuaJit {
     public static int pzCallRawMethodVoid(MemorySegment l, int tableRef, int keyRef, int selfRef) {
         try {
             return (int) PZ_CALL_RAW_METHOD_VOID.invokeExact(l, tableRef, keyRef, selfRef);
-        } catch (Throwable t) {
-            throw wrap(t);
-        }
-    }
-
-    public static int pzFirstLuaSource(MemorySegment l, int coRef, MemorySegment outFrame) {
-        try {
-            return (int) PZ_FIRST_LUA_SOURCE.invokeExact(l, coRef, outFrame);
         } catch (Throwable t) {
             throw wrap(t);
         }

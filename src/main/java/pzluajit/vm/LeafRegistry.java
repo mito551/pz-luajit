@@ -523,92 +523,86 @@ final class LeafRegistry {
     }
 
     // ---- Static Panama upcalls (NEVER touch lua_State* L) ----
+    // Every body runs inside try/catch(Throwable): an exception escaping a Panama upcall aborts the JVM.
+
+    /** Returns the verified leaf receiver for {@code selfId}, or null to deopt. */
+    private static Object receiver(LeafEntry e, int selfId) {
+        Object self = e.registry.getHandle(selfId);
+        return e.isLeafReceiver(self) ? self : null;
+    }
 
     private static double upcall0d(int leafId, int selfId) {
-        LeafEntry e = ENTRIES.get(leafId);
-        if (e == null) return Double.NaN;
-        Object self = e.registry.getHandle(selfId);
-        if (!e.isLeafReceiver(self)) return Double.NaN;
         try {
-            return (double) e.mh.invokeExact(self);
+            LeafEntry e = ENTRIES.get(leafId);
+            Object self = e == null ? null : receiver(e, selfId);
+            return self == null ? Double.NaN : (double) e.mh.invokeExact(self);
         } catch (Throwable ignored) {
             return Double.NaN;
         }
     }
 
     private static double upcall1d(int leafId, int selfId, double a0) {
-        LeafEntry e = ENTRIES.get(leafId);
-        if (e == null) return Double.NaN;
-        Object self = e.registry.getHandle(selfId);
-        if (!e.isLeafReceiver(self)) return Double.NaN;
         try {
-            return (double) e.mh.invokeExact(self, a0);
+            LeafEntry e = ENTRIES.get(leafId);
+            Object self = e == null ? null : receiver(e, selfId);
+            return self == null ? Double.NaN : (double) e.mh.invokeExact(self, a0);
         } catch (Throwable ignored) {
             return Double.NaN;
         }
     }
 
     private static double upcall2d(int leafId, int selfId, double a0, double a1) {
-        LeafEntry e = ENTRIES.get(leafId);
-        if (e == null) return Double.NaN;
-        Object self = e.registry.getHandle(selfId);
-        if (!e.isLeafReceiver(self)) return Double.NaN;
         try {
-            return (double) e.mh.invokeExact(self, a0, a1);
+            LeafEntry e = ENTRIES.get(leafId);
+            Object self = e == null ? null : receiver(e, selfId);
+            return self == null ? Double.NaN : (double) e.mh.invokeExact(self, a0, a1);
         } catch (Throwable ignored) {
             return Double.NaN;
         }
     }
 
     private static double upcall4d(int leafId, int selfId, double a0, double a1, double a2, double a3) {
-        LeafEntry e = ENTRIES.get(leafId);
-        if (e == null) return Double.NaN;
-        Object self = e.registry.getHandle(selfId);
-        if (!e.isLeafReceiver(self)) return Double.NaN;
         try {
-            return (double) e.mh.invokeExact(self, a0, a1, a2, a3);
+            LeafEntry e = ENTRIES.get(leafId);
+            Object self = e == null ? null : receiver(e, selfId);
+            return self == null ? Double.NaN : (double) e.mh.invokeExact(self, a0, a1, a2, a3);
         } catch (Throwable ignored) {
             return Double.NaN;
         }
     }
 
     private static int upcall0b(int leafId, int selfId) {
-        LeafEntry e = ENTRIES.get(leafId);
-        if (e == null) return -1;
-        Object self = e.registry.getHandle(selfId);
-        if (!e.isLeafReceiver(self)) return -1;
         try {
-            return (int) e.mh.invokeExact(self);
+            LeafEntry e = ENTRIES.get(leafId);
+            Object self = e == null ? null : receiver(e, selfId);
+            return self == null ? -1 : (int) e.mh.invokeExact(self);
         } catch (Throwable ignored) {
             return -1;
         }
     }
 
     private static double upcallS1d(int leafId, double a0) {
-        LeafEntry e = ENTRIES.get(leafId);
-        if (e == null) return Double.NaN;
         try {
-            return (double) e.mh.invokeExact(a0);
+            LeafEntry e = ENTRIES.get(leafId);
+            return e == null ? Double.NaN : (double) e.mh.invokeExact(a0);
         } catch (Throwable ignored) {
             return Double.NaN;
         }
     }
 
     private static double upcallS2d(int leafId, double a0, double a1) {
-        LeafEntry e = ENTRIES.get(leafId);
-        if (e == null) return Double.NaN;
         try {
-            return (double) e.mh.invokeExact(a0, a1);
+            LeafEntry e = ENTRIES.get(leafId);
+            return e == null ? Double.NaN : (double) e.mh.invokeExact(a0, a1);
         } catch (Throwable ignored) {
             return Double.NaN;
         }
     }
 
     private static double upcallS3d(int leafId, double a0, double a1, double a2) {
-        LeafEntry e = ENTRIES.get(leafId);
-        if (e == null) return Double.NaN;
         try {
-            return (double) e.mh.invokeExact(a0, a1, a2);
+            LeafEntry e = ENTRIES.get(leafId);
+            return e == null ? Double.NaN : (double) e.mh.invokeExact(a0, a1, a2);
         } catch (Throwable ignored) {
             return Double.NaN;
         }

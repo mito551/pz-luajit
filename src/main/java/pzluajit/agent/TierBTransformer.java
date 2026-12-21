@@ -2,14 +2,13 @@ package pzluajit.agent;
 
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
-import java.lang.classfile.ClassTransform;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeModel;
+import java.lang.classfile.CodeTransform;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
-import java.lang.classfile.MethodTransform;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.ConstantInstruction;
@@ -21,6 +20,10 @@ import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.IntPredicate;
 
 /**
  * Tier-B surgical bytecode optimizer using JDK 25 {@code java.lang.classfile}.
@@ -28,8 +31,9 @@ import java.util.List;
  * <ul>
  *   <li>{@code LuaJavaInvoker.call} / {@code MultiLuaJavaInvoker.call} (Priority 2)</li>
  *   <li>{@code KahluaConverterManager.addLuaConverter} / {@code addJavaConverter} (Priority 2 versioning)</li>
- *   <li>{@code LuaCaller.pcallvoid(Object[])} / {@code protectedCallVoid(Object)} (Priority 2 converter bypass)</li>
- *   <li>{@code zombie.Lua.Event.trigger} / {@code Event$Add.call} / {@code Event$Remove.call} (Priority 4)</li>
+ *   <li>{@code LuaCaller.pcallvoid(Object[])} / {@code protectedCallVoid(Object)} /
+ *       {@code protectedCallBoolean(Object)} (§3.4 converter bypass)</li>
+ *   <li>{@code zombie.Lua.Event.trigger} + {@code Event.<init>} tracked {@code callbacks} list (Priority 4)</li>
  *   <li>{@code zombie.ui.UIElement.render}/{@code update} and {@code zombie.Lua.LuaBackendClass.callVoid} (Priority 6)</li>
  * </ul>
  * Any unexpected bytecode shape logs and skips cleanly (zero impact on Tier-A).
@@ -40,8 +44,6 @@ final class TierBTransformer {
     static final String KAHLUA_CONVERTER_MANAGER = "se/krka/kahlua/converter/KahluaConverterManager";
     static final String LUA_CALLER = "se/krka/kahlua/integration/LuaCaller";
     static final String ZOMBIE_EVENT = "zombie/Lua/Event";
-    static final String ZOMBIE_EVENT_ADD = "zombie/Lua/Event$Add";
-    static final String ZOMBIE_EVENT_REMOVE = "zombie/Lua/Event$Remove";
     static final String ZOMBIE_UI_ELEMENT = "zombie/ui/UIElement";
     static final String ZOMBIE_LUA_BACKEND_CLASS = "zombie/Lua/LuaBackendClass";
 
@@ -75,6 +77,10 @@ final class TierBTransformer {
             ClassDesc.ofDescriptor("Z"), KAHLUA_THREAD, ConstantDescs.CD_Object, ConstantDescs.CD_Object);
     private static final MethodTypeDesc TRY_CALLER_VOID_ARR_DESC = MethodTypeDesc.of(
             ClassDesc.ofDescriptor("Z"), KAHLUA_THREAD, ConstantDescs.CD_Object, ConstantDescs.CD_Object.arrayType());
+    private static final MethodTypeDesc TRY_CALLER_BOOL1_DESC = MethodTypeDesc.of(
+            ConstantDescs.CD_Object, KAHLUA_THREAD, ConstantDescs.CD_Object, ConstantDescs.CD_Object);
+    private static final MethodTypeDesc TRACK_CALLBACKS_DESC = MethodTypeDesc.of(
+            ClassDesc.of("java.util.ArrayList"), ClassDesc.of("java.util.ArrayList"));
     private static final MethodTypeDesc TRY_CALL_UI_DESC = MethodTypeDesc.of(
             ClassDesc.ofDescriptor("Z"),
             KAHLUA_TABLE,
@@ -91,7 +97,6 @@ final class TierBTransformer {
     static byte[] transformIfTarget(String internalName, byte[] classBytes) {
         return switch (internalName) {
             case ZOMBIE_EVENT -> transformEvent(internalName, classBytes);
-            case ZOMBIE_EVENT_ADD, ZOMBIE_EVENT_REMOVE -> transformEventMutator(internalName, classBytes);
             case ZOMBIE_UI_ELEMENT -> transformUiElement(internalName, classBytes);
             case ZOMBIE_LUA_BACKEND_CLASS -> transformLuaBackendClass(internalName, classBytes);
             case KAHLUA_CONVERTER_MANAGER -> transformConverterManager(internalName, classBytes);
@@ -102,271 +107,196 @@ final class TierBTransformer {
         };
     }
 
-    private static byte[] transformInvoker(String internalName, byte[] classBytes,
-                                           String targetMethod, MethodTypeDesc hookDesc) {
+    /**
+     * Shared Tier-B skeleton. {@code transforms} maps {@code name + descriptor} (or a bare method name)
+     * to a factory for that method's code transform; each transform bumps {@code patched[0]} when it
+     * actually rewrites something. Returns the new bytes, or {@code null} (stock class kept) when
+     * {@code accept} rejects the patch count or anything throws.
+     */
+    private static byte[] transformMethods(String internalName, byte[] classBytes,
+                                           Map<String, Function<CodeModel, CodeTransform>> transforms,
+                                           IntPredicate accept) {
         try {
             ClassFile cf = ClassFile.of();
             ClassModel model = cf.parse(classBytes);
-            boolean[] patched = {false};
-            byte[] out = cf.transformClass(model, ClassTransform.transformingMethods(
-                    (MethodModel m) -> m.methodName().equalsString("call")
-                            && m.methodType().equalsString("(Lse/krka/kahlua/vm/LuaCallFrame;I)I"),
-                    MethodTransform.transformingCode((CodeBuilder cb, CodeElement element) -> {
-                        if (!patched[0]) {
-                            patched[0] = true;
-                            Label fallback = cb.newLabel();
-                            cb.aload(0);
-                            cb.aload(1);
-                            cb.iload(2);
-                            cb.invokestatic(FAST_INVOKER, targetMethod, hookDesc);
-                            cb.dup();
-                            cb.iflt(fallback);
-                            cb.ireturn();
-                            cb.labelBinding(fallback);
-                            cb.pop();
+            int[] patched = {0};
+            PATCHED.set(patched);
+            byte[] out;
+            try {
+                out = cf.transformClass(model, (clb, ce) -> {
+                    if (ce instanceof MethodModel m) {
+                        String name = m.methodName().stringValue();
+                        Function<CodeModel, CodeTransform> f = transforms.get(name + m.methodType().stringValue());
+                        if (f == null) {
+                            f = transforms.get(name);
                         }
-                        cb.with(element);
-                    })));
-            if (!patched[0]) {
+                        if (f != null) {
+                            Function<CodeModel, CodeTransform> ff = f;
+                            clb.transformMethod(m, (mb, me) -> {
+                                if (me instanceof CodeModel code) {
+                                    mb.transformCode(code, ff.apply(code));
+                                } else {
+                                    mb.with(me);
+                                }
+                            });
+                            return;
+                        }
+                    }
+                    clb.with(ce);
+                });
+            } finally {
+                PATCHED.remove();
+            }
+            if (!accept.test(patched[0])) {
+                AgentLog.log("tier-b skipped " + internalName + ": " + patched[0] + " sites matched");
                 return null;
             }
-            AgentLog.log("tier-b patched " + internalName);
+            AgentLog.log("tier-b patched " + internalName + " (" + patched[0] + " sites)");
             return out;
         } catch (Throwable t) {
             AgentLog.log("tier-b skipped " + internalName + ": " + t);
             return null;
         }
+    }
+
+    /** Patch counter of the {@link #transformMethods} call running on this thread. */
+    private static final ThreadLocal<int[]> PATCHED = new ThreadLocal<>();
+
+    private static void countPatch() {
+        PATCHED.get()[0]++;
+    }
+
+    /** Code transform that emits {@code hook} once, before the method's original code. */
+    private static Function<CodeModel, CodeTransform> prepend(Consumer<CodeBuilder> hook) {
+        return code -> new CodeTransform() {
+            @Override
+            public void atStart(CodeBuilder cb) {
+                countPatch();
+                hook.accept(cb);
+            }
+
+            @Override
+            public void accept(CodeBuilder cb, CodeElement element) {
+                cb.with(element);
+            }
+        };
+    }
+
+    /** Emits {@code if (hook(...) != 0) return <hookResult|onHit>;} where {@code loadArgs} pushes the hook's args. */
+    private static Consumer<CodeBuilder> guard(Consumer<CodeBuilder> loadArgs, ClassDesc owner, String hook,
+                                               MethodTypeDesc desc, Consumer<CodeBuilder> onHit) {
+        return cb -> {
+            Label fallback = cb.newLabel();
+            loadArgs.accept(cb);
+            cb.invokestatic(owner, hook, desc);
+            cb.ifeq(fallback);
+            onHit.accept(cb);
+            cb.labelBinding(fallback);
+        };
+    }
+
+    private static byte[] transformInvoker(String internalName, byte[] classBytes,
+                                           String targetMethod, MethodTypeDesc hookDesc) {
+        // int rc = FastInvoker.<hook>(this, frame, nargs); if (rc >= 0) return rc;
+        return transformMethods(internalName, classBytes, Map.of(
+                "call(Lse/krka/kahlua/vm/LuaCallFrame;I)I", prepend(cb -> {
+                    Label fallback = cb.newLabel();
+                    cb.aload(0);
+                    cb.aload(1);
+                    cb.iload(2);
+                    cb.invokestatic(FAST_INVOKER, targetMethod, hookDesc);
+                    cb.dup();
+                    cb.iflt(fallback);
+                    cb.ireturn();
+                    cb.labelBinding(fallback);
+                    cb.pop();
+                })), n -> n > 0);
     }
 
     private static byte[] transformConverterManager(String internalName, byte[] classBytes) {
-        try {
-            ClassFile cf = ClassFile.of();
-            ClassModel model = cf.parse(classBytes);
-            int[] patched = {0};
-            byte[] out = cf.transformClass(model, (clb, ce) -> {
-                if (ce instanceof MethodModel m) {
-                    String hook = null;
-                    if (m.methodName().equalsString("addLuaConverter")
-                            && m.methodType().equalsString("(Lse/krka/kahlua/converter/LuaToJavaConverter;)V")) {
-                        hook = "onLuaConverterAdded";
-                    } else if (m.methodName().equalsString("addJavaConverter")
-                            && m.methodType().equalsString("(Lse/krka/kahlua/converter/JavaToLuaConverter;)V")) {
-                        hook = "onJavaConverterAdded";
-                    }
-                    if (hook != null) {
-                        String finalHook = hook;
-                        clb.transformMethod(m, (mb, me) -> {
-                            if (me instanceof CodeModel code) {
-                                boolean[] emitted = {false};
-                                mb.transformCode(code, (cb, element) -> {
-                                    if (!emitted[0]) {
-                                        emitted[0] = true;
-                                        patched[0]++;
-                                        cb.aload(1);
-                                        cb.invokestatic(FAST_INVOKER, finalHook, ON_CONVERTER_DESC);
-                                    }
-                                    cb.with(element);
-                                });
-                            } else {
-                                mb.with(me);
-                            }
-                        });
-                        return;
-                    }
-                }
-                clb.with(ce);
-            });
-            if (patched[0] == 0) {
-                return null;
-            }
-            AgentLog.log("tier-b patched " + internalName + " (" + patched[0] + " methods)");
-            return out;
-        } catch (Throwable t) {
-            AgentLog.log("tier-b skipped " + internalName + ": " + t);
-            return null;
-        }
+        return transformMethods(internalName, classBytes, Map.of(
+                "addLuaConverter(Lse/krka/kahlua/converter/LuaToJavaConverter;)V", prepend(cb -> {
+                    cb.aload(1);
+                    cb.invokestatic(FAST_INVOKER, "onLuaConverterAdded", ON_CONVERTER_DESC);
+                }),
+                "addJavaConverter(Lse/krka/kahlua/converter/JavaToLuaConverter;)V", prepend(cb -> {
+                    cb.aload(1);
+                    cb.invokestatic(FAST_INVOKER, "onJavaConverterAdded", ON_CONVERTER_DESC);
+                })), n -> n > 0);
     }
 
     private static byte[] transformLuaCaller(String internalName, byte[] classBytes) {
-        try {
-            ClassFile cf = ClassFile.of();
-            ClassModel model = cf.parse(classBytes);
-            int[] patched = {0};
-            byte[] out = cf.transformClass(model, (clb, ce) -> {
-                if (ce instanceof MethodModel m) {
-                    String hook = null;
-                    MethodTypeDesc desc = null;
-                    if (m.methodName().equalsString("protectedCallVoid")
-                            && m.methodType().equalsString("(Lse/krka/kahlua/vm/KahluaThread;Ljava/lang/Object;Ljava/lang/Object;)V")) {
-                        hook = "tryProtectedCallVoid1";
-                        desc = TRY_CALLER_VOID1_DESC;
-                    } else if (m.methodName().equalsString("pcallvoid")
-                            && m.methodType().equalsString("(Lse/krka/kahlua/vm/KahluaThread;Ljava/lang/Object;[Ljava/lang/Object;)V")) {
-                        hook = "tryPcallVoidArray";
-                        desc = TRY_CALLER_VOID_ARR_DESC;
-                    }
-                    if (hook != null) {
-                        String finalHook = hook;
-                        MethodTypeDesc finalDesc = desc;
-                        clb.transformMethod(m, (mb, me) -> {
-                            if (me instanceof CodeModel code) {
-                                boolean[] emitted = {false};
-                                mb.transformCode(code, (cb, element) -> {
-                                    if (!emitted[0]) {
-                                        emitted[0] = true;
-                                        patched[0]++;
-                                        Label fallback = cb.newLabel();
-                                        cb.aload(1);
-                                        cb.aload(2);
-                                        cb.aload(3);
-                                        cb.invokestatic(EVENT_FAST_PATH, finalHook, finalDesc);
-                                        cb.ifeq(fallback);
-                                        cb.return_();
-                                        cb.labelBinding(fallback);
-                                    }
-                                    cb.with(element);
-                                });
-                            } else {
-                                mb.with(me);
-                            }
-                        });
-                        return;
-                    }
-                }
-                clb.with(ce);
-            });
-            if (patched[0] == 0) {
-                return null;
-            }
-            AgentLog.log("tier-b patched " + internalName + " (" + patched[0] + " methods)");
-            return out;
-        } catch (Throwable t) {
-            AgentLog.log("tier-b skipped " + internalName + ": " + t);
-            return null;
-        }
+        Consumer<CodeBuilder> load123 = cb -> {
+            cb.aload(1);
+            cb.aload(2);
+            cb.aload(3);
+        };
+        return transformMethods(internalName, classBytes, Map.of(
+                "protectedCallVoid(Lse/krka/kahlua/vm/KahluaThread;Ljava/lang/Object;Ljava/lang/Object;)V",
+                prepend(guard(load123, EVENT_FAST_PATH, "tryProtectedCallVoid1", TRY_CALLER_VOID1_DESC, CodeBuilder::return_)),
+                "pcallvoid(Lse/krka/kahlua/vm/KahluaThread;Ljava/lang/Object;[Ljava/lang/Object;)V",
+                prepend(guard(load123, EVENT_FAST_PATH, "tryPcallVoidArray", TRY_CALLER_VOID_ARR_DESC, CodeBuilder::return_)),
+                "protectedCallBoolean(Lse/krka/kahlua/vm/KahluaThread;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Boolean;",
+                prepend(cb -> {
+                    // Object r = EventFastPath.tryProtectedCallBoolean1(thread, fn, arg); if (r != FALLBACK) return (Boolean) r;
+                    Label fallback = cb.newLabel();
+                    load123.accept(cb);
+                    cb.invokestatic(EVENT_FAST_PATH, "tryProtectedCallBoolean1", TRY_CALLER_BOOL1_DESC);
+                    cb.dup();
+                    cb.getstatic(EVENT_FAST_PATH, "FALLBACK", ConstantDescs.CD_Object);
+                    cb.if_acmpeq(fallback);
+                    cb.checkcast(ConstantDescs.CD_Boolean);
+                    cb.areturn();
+                    cb.labelBinding(fallback);
+                    cb.pop();
+                })), n -> n > 0);
     }
 
+    /**
+     * Patches {@code Event.trigger} (batched dispatch) and {@code Event.<init>} (tracked {@code callbacks}
+     * list) together: the batch is only sound when every list mutation bumps the generation.
+     */
     private static byte[] transformEvent(String internalName, byte[] classBytes) {
-        try {
-            ClassFile cf = ClassFile.of();
-            ClassModel model = cf.parse(classBytes);
-            boolean[] patched = {false};
-            byte[] out = cf.transformClass(model, ClassTransform.transformingMethods(
-                    (MethodModel m) -> m.methodName().equalsString("trigger")
-                            && m.methodType().equalsString("(Lse/krka/kahlua/vm/KahluaTable;Lse/krka/kahlua/integration/LuaCaller;[Ljava/lang/Object;)Z"),
-                    MethodTransform.transformingCode((CodeBuilder cb, CodeElement element) -> {
-                        if (!patched[0]) {
-                            patched[0] = true;
-                            Label fallback = cb.newLabel();
-                            cb.aload(0);
-                            cb.aload(1);
-                            cb.aload(2);
-                            cb.aload(3);
-                            cb.invokestatic(EVENT_FAST_PATH, "tryTrigger", TRY_TRIGGER_DESC);
-                            cb.ifeq(fallback);
-                            cb.iconst_1();
-                            cb.ireturn();
-                            cb.labelBinding(fallback);
-                        }
-                        cb.with(element);
-                    })));
-            if (!patched[0]) {
-                return null;
+        Function<CodeModel, CodeTransform> trackCallbacks = code -> (cb, element) -> {
+            if (element instanceof FieldInstruction fi && fi.opcode() == Opcode.PUTFIELD
+                    && fi.owner().asInternalName().equals(ZOMBIE_EVENT)
+                    && fi.name().equalsString("callbacks")
+                    && fi.type().equalsString("Ljava/util/ArrayList;")) {
+                countPatch();
+                cb.invokestatic(EVENT_FAST_PATH, "trackCallbacks", TRACK_CALLBACKS_DESC);
             }
-            AgentLog.log("tier-b patched " + internalName);
-            return out;
-        } catch (Throwable t) {
-            AgentLog.log("tier-b skipped " + internalName + ": " + t);
-            return null;
-        }
-    }
-
-    private static byte[] transformEventMutator(String internalName, byte[] classBytes) {
-        try {
-            ClassFile cf = ClassFile.of();
-            ClassModel model = cf.parse(classBytes);
-            boolean[] patched = {false};
-            byte[] out = cf.transformClass(model, ClassTransform.transformingMethods(
-                    (MethodModel m) -> m.methodName().equalsString("call")
-                            && m.methodType().equalsString("(Lse/krka/kahlua/vm/LuaCallFrame;I)I"),
-                    MethodTransform.transformingCode((CodeBuilder cb, CodeElement element) -> {
-                        if (!patched[0]) {
-                            patched[0] = true;
-                            cb.invokestatic(EVENT_FAST_PATH, "onCallbacksMutated", ConstantDescs.MTD_void);
-                        }
-                        cb.with(element);
-                    })));
-            if (!patched[0]) {
-                return null;
-            }
-            AgentLog.log("tier-b patched " + internalName);
-            return out;
-        } catch (Throwable t) {
-            AgentLog.log("tier-b skipped " + internalName + ": " + t);
-            return null;
-        }
+            cb.with(element);
+        };
+        return transformMethods(internalName, classBytes, Map.of(
+                "trigger(Lse/krka/kahlua/vm/KahluaTable;Lse/krka/kahlua/integration/LuaCaller;[Ljava/lang/Object;)Z",
+                prepend(guard(cb -> {
+                    cb.aload(0);
+                    cb.aload(1);
+                    cb.aload(2);
+                    cb.aload(3);
+                }, EVENT_FAST_PATH, "tryTrigger", TRY_TRIGGER_DESC, cb -> {
+                    cb.iconst_1();
+                    cb.ireturn();
+                })),
+                ConstantDescs.INIT_NAME, trackCallbacks),
+                n -> n == 2); // exactly: trigger hook + the one callbacks store
     }
 
     private static byte[] transformLuaBackendClass(String internalName, byte[] classBytes) {
-        try {
-            ClassFile cf = ClassFile.of();
-            ClassModel model = cf.parse(classBytes);
-            boolean[] patched = {false};
-            byte[] out = cf.transformClass(model, ClassTransform.transformingMethods(
-                    (MethodModel m) -> m.methodName().equalsString("callVoid")
-                            && m.methodType().equalsString("(Ljava/lang/String;)V"),
-                    MethodTransform.transformingCode((CodeBuilder cb, CodeElement element) -> {
-                        if (!patched[0]) {
-                            patched[0] = true;
-                            Label fallback = cb.newLabel();
-                            cb.aload(0);
-                            cb.getfield(LUA_BACKEND_DESC, "typeTable", KAHLUA_TABLE);
-                            cb.aload(1);
-                            cb.aload(0);
-                            cb.getfield(LUA_BACKEND_DESC, "table", KAHLUA_TABLE);
-                            cb.invokestatic(UI_FAST_PATH, "tryCallBackendVoid", TRY_CALL_BACKEND_DESC);
-                            cb.ifeq(fallback);
-                            cb.return_();
-                            cb.labelBinding(fallback);
-                        }
-                        cb.with(element);
-                    })));
-            if (!patched[0]) {
-                return null;
-            }
-            AgentLog.log("tier-b patched " + internalName);
-            return out;
-        } catch (Throwable t) {
-            AgentLog.log("tier-b skipped " + internalName + ": " + t);
-            return null;
-        }
+        return transformMethods(internalName, classBytes, Map.of(
+                "callVoid(Ljava/lang/String;)V", prepend(guard(cb -> {
+                    cb.aload(0);
+                    cb.getfield(LUA_BACKEND_DESC, "typeTable", KAHLUA_TABLE);
+                    cb.aload(1);
+                    cb.aload(0);
+                    cb.getfield(LUA_BACKEND_DESC, "table", KAHLUA_TABLE);
+                }, UI_FAST_PATH, "tryCallBackendVoid", TRY_CALL_BACKEND_DESC, CodeBuilder::return_))),
+                n -> n > 0);
     }
 
     private static byte[] transformUiElement(String internalName, byte[] classBytes) {
-        try {
-            ClassFile cf = ClassFile.of();
-            ClassModel model = cf.parse(classBytes);
-            int[] patchCount = {0};
-            byte[] out = cf.transformClass(model, ClassTransform.transformingMethods(
-                    (MethodModel m) -> m.methodType().equalsString("()V")
-                            && (m.methodName().equalsString("render") || m.methodName().equalsString("update")),
-                    (mb, me) -> {
-                        if (me instanceof CodeModel code) {
-                            mb.transformCode(code, new UiMethodTransform(
-                                    code.elementList(), patchCount));
-                        } else {
-                            mb.with(me);
-                        }
-                    }));
-            if (patchCount[0] == 0) {
-                return null;
-            }
-            AgentLog.log("tier-b patched " + internalName + " (" + patchCount[0] + " sites)");
-            return out;
-        } catch (Throwable t) {
-            AgentLog.log("tier-b skipped " + internalName + ": " + t);
-            return null;
-        }
+        Function<CodeModel, CodeTransform> ui = code -> new UiMethodTransform(code.elementList());
+        return transformMethods(internalName, classBytes, Map.of("render()V", ui, "update()V", ui), n -> n > 0);
     }
 
     /**
@@ -376,14 +306,12 @@ final class TierBTransformer {
      * block's existing {@code afterLabel} on hit, falling through into the unmodified original
      * bytecode on miss.
      */
-    private static final class UiMethodTransform implements java.lang.classfile.CodeTransform {
+    private static final class UiMethodTransform implements CodeTransform {
         private final List<CodeElement> elems;
-        private final int[] patchCount;
         private int index;
 
-        UiMethodTransform(List<CodeElement> elems, int[] patchCount) {
+        UiMethodTransform(List<CodeElement> elems) {
             this.elems = elems;
-            this.patchCount = patchCount;
         }
 
         @Override
@@ -395,7 +323,7 @@ final class TierBTransformer {
                     m = matchUpdateSite(elems, i);
                 }
                 if (m != null) {
-                    patchCount[0]++;
+                    countPatch();
                     cb.aload(0);
                     cb.getfield(UI_ELEMENT_DESC, "table", KAHLUA_TABLE);
                     cb.ldc(m.key);

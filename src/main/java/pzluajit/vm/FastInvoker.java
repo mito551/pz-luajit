@@ -35,15 +35,21 @@ import static java.lang.classfile.ClassFile.*;
  * <p>Uses weak-key identity caches (preventing JVM-lifetime retention of invokers,
  * converter managers, and bound owners), tracks {@link KahluaConverterManager} mutations
  * via a version counter, and preserves exact {@link MultiLuaJavaInvoker} 3-tier overload
- * priority (Pass 1 exact reference match &rarr; Pass 2 primitive match &rarr; Pass 3 stock
- * converter fallback).
+ * priority by selecting the overload with stock's own Pass 1 ({@code matchesArgumentTypes}) and
+ * Pass 2 ({@code matchesArgumentTypesOrPrimitives}) matchers; Pass 3 (converters) stays stock.
+ * Invokers compile only after {@link #WARMUP_CALLS} calls, so one-shot methods never get a hidden class.
  */
 public final class FastInvoker {
     private static final int SENTINEL_FALLBACK = -1;
     private static final FastCall UNSUPPORTED = (frame, nargs) -> SENTINEL_FALLBACK;
 
-    private static final WeakIdentityCache<LuaJavaInvoker, CompiledInvoker> CACHE = new WeakIdentityCache<>();
-    private static final WeakIdentityCache<MultiLuaJavaInvoker, MultiEntry> MULTI_CACHE = new WeakIdentityCache<>();
+    /** Calls before an invoker is compiled (spec §3.1). */
+    static final int WARMUP_CALLS = 8;
+
+    /** Values are {@link Warmup} until warm, then {@link CompiledInvoker}. */
+    private static final WeakIdentityCache<LuaJavaInvoker, Object> CACHE = new WeakIdentityCache<>();
+    /** Values are {@link Warmup} until warm, then {@link MultiEntry}. */
+    private static final WeakIdentityCache<MultiLuaJavaInvoker, Object> MULTI_CACHE = new WeakIdentityCache<>();
 
     private static volatile int converterVersion;
     private static volatile boolean customLuaConverters;
@@ -129,25 +135,21 @@ public final class FastInvoker {
         MULTI_INVOKERS_FIELD = multiF;
     }
 
-    private record CompiledInvoker(
-            FastCall call,
-            int expectedNargs,
-            boolean tolerates1Extra,
-            boolean hasPrimitiveParam,
-            int version) {
-        boolean matchesArity(int nargs) {
-            return nargs == expectedNargs || (tolerates1Extra && nargs == 1);
+    private record CompiledInvoker(FastCall call, int version) {
+    }
+
+    /** Per-invoker call counter until {@link #WARMUP_CALLS}; replaced by the compiled entry. */
+    private static final class Warmup {
+        final int version;
+        int calls;
+
+        Warmup(int version) {
+            this.version = version;
         }
     }
 
-    private static final CompiledInvoker UNSUPPORTED_ENTRY =
-            new CompiledInvoker(UNSUPPORTED, -1, false, false, -1);
-
-    private record MultiEntry(
-            int size,
-            int version,
-            CompiledInvoker[] exactPass,
-            CompiledInvoker[] primPass) {
+    /** Compiled overloads in the invoker list's (stock-sorted) order. */
+    private record MultiEntry(int size, int version, CompiledInvoker[] invokers) {
     }
 
     /** Public nestmate contract implemented by every generated hidden invoker class. */
@@ -293,24 +295,48 @@ public final class FastInvoker {
                 || name.startsWith("se.krka.kahlua.converter.");
     }
 
+    /** Counts a call to a not-yet-compiled key; returns {@code true} once it reached {@link #WARMUP_CALLS}. */
+    private static <K> boolean warmedUp(WeakIdentityCache<K, Object> cache, K key, Object cached, int ver) {
+        if (cached instanceof Warmup w && w.version == ver) {
+            return ++w.calls >= WARMUP_CALLS;
+        }
+        Warmup w = new Warmup(ver);
+        w.calls = 1;
+        cache.put(key, w);
+        return false;
+    }
+
+    private static CompiledInvoker compiledFor(LuaJavaInvoker invoker, int ver) {
+        if (CACHE.get(invoker) instanceof CompiledInvoker ci && ci.version == ver) {
+            return ci;
+        }
+        CompiledInvoker ci = compile(invoker, ver);
+        CACHE.put(invoker, ci);
+        return ci;
+    }
+
     /** Hook invoked at the start of {@code LuaJavaInvoker.call(LuaCallFrame, int)}. */
     public static int tryCall(LuaJavaInvoker invoker, LuaCallFrame frame, int nargs) {
         if (CALLER_FIELD == null || customLuaConverters) {
             return SENTINEL_FALLBACK;
         }
         int ver = converterVersion;
-        CompiledInvoker ci = CACHE.get(invoker);
-        if (ci == null || ci.version != ver) {
-            ci = compile(invoker, ver);
-            CACHE.put(invoker, ci);
+        Object cached = CACHE.get(invoker);
+        if (cached instanceof CompiledInvoker ci && ci.version == ver) {
+            return ci.call.call(frame, nargs);
         }
-        return ci.call.call(frame, nargs);
+        if (!warmedUp(CACHE, invoker, cached, ver)) {
+            return SENTINEL_FALLBACK;
+        }
+        return compiledFor(invoker, ver).call.call(frame, nargs);
     }
 
     /**
      * Hook invoked at the start of {@code MultiLuaJavaInvoker.call(LuaCallFrame, int)}.
-     * Preserves Kahlua's exact 3-tier overload priority:
-     * Pass 1 (exact non-primitive matches) &rarr; Pass 2 (primitive matches) &rarr; Pass 3 (stock fallback).
+     * Picks the overload exactly as stock does (Pass 1 {@code matchesArgumentTypes}, then Pass 2
+     * {@code matchesArgumentTypesOrPrimitives}, first match in list order) and runs only that one.
+     * No Pass 1/2 match, or a compiled overload that cannot take these args, falls back to stock,
+     * which re-selects the same overload or runs its Pass 3 converters.
      */
     @SuppressWarnings("unchecked")
     public static int tryCallMulti(MultiLuaJavaInvoker multi, LuaCallFrame frame, int nargs) {
@@ -321,64 +347,44 @@ public final class FastInvoker {
             List<LuaJavaInvoker> list = (List<LuaJavaInvoker>) MULTI_INVOKERS_FIELD.get(multi);
             int size = list.size();
             int ver = converterVersion;
-            MultiEntry entry = MULTI_CACHE.get(multi);
-            if (entry == null || entry.size != size || entry.version != ver) {
+            Object cached = MULTI_CACHE.get(multi);
+            MultiEntry entry;
+            if (cached instanceof MultiEntry m && m.size == size && m.version == ver) {
+                entry = m;
+            } else {
+                if (!warmedUp(MULTI_CACHE, multi, cached, ver)) {
+                    return SENTINEL_FALLBACK;
+                }
                 entry = buildMultiEntry(list, size, ver);
                 MULTI_CACHE.put(multi, entry);
             }
-            // Pass 1: exact reference matches (no primitive narrowing)
-            for (CompiledInvoker ci : entry.exactPass) {
-                if (ci.call == UNSUPPORTED) {
-                    return SENTINEL_FALLBACK;
-                }
-                if (ci.matchesArity(nargs)) {
-                    int rc = ci.call.call(frame, nargs);
-                    if (rc >= 0) {
-                        return rc;
-                    }
+            int chosen = -1;
+            for (int i = 0; i < size && chosen < 0; i++) {
+                if (list.get(i).matchesArgumentTypes(frame, nargs)) {
+                    chosen = i;
                 }
             }
-            // Pass 2: primitive/number/bool matches
-            for (CompiledInvoker ci : entry.primPass) {
-                if (ci.call == UNSUPPORTED) {
-                    return SENTINEL_FALLBACK;
-                }
-                if (ci.matchesArity(nargs)) {
-                    int rc = ci.call.call(frame, nargs);
-                    if (rc >= 0) {
-                        return rc;
-                    }
+            for (int i = 0; i < size && chosen < 0; i++) {
+                if (list.get(i).matchesArgumentTypesOrPrimitives(frame, nargs)) {
+                    chosen = i;
                 }
             }
+            if (chosen < 0) {
+                return SENTINEL_FALLBACK;
+            }
+            // Generated code returns < 0 only before invoking, so stock never runs the method twice.
+            return entry.invokers[chosen].call.call(frame, nargs);
         } catch (Throwable ignored) {
-            // Fall through to stock MultiLuaJavaInvoker.call.
+            return SENTINEL_FALLBACK;
         }
-        return SENTINEL_FALLBACK;
     }
 
     private static MultiEntry buildMultiEntry(List<LuaJavaInvoker> list, int size, int ver) {
-        List<CompiledInvoker> exact = new ArrayList<>(size);
-        List<CompiledInvoker> prim = new ArrayList<>(size);
+        CompiledInvoker[] invokers = new CompiledInvoker[size];
         for (int i = 0; i < size; i++) {
-            LuaJavaInvoker inv = list.get(i);
-            CompiledInvoker ci = CACHE.get(inv);
-            if (ci == null || ci.version != ver) {
-                ci = compile(inv, ver);
-                CACHE.put(inv, ci);
-            }
-            if (ci.call == UNSUPPORTED) {
-                // Any unsupported overload must block later overloads in both passes so stock runs.
-                exact.add(ci);
-                prim.add(ci);
-            } else if (!ci.hasPrimitiveParam) {
-                exact.add(ci);
-            } else {
-                prim.add(ci);
-            }
+            invokers[i] = compiledFor(list.get(i), ver);
         }
-        return new MultiEntry(size, ver,
-                exact.toArray(new CompiledInvoker[0]),
-                prim.toArray(new CompiledInvoker[0]));
+        return new MultiEntry(size, ver, invokers);
     }
 
     private static CompiledInvoker compile(LuaJavaInvoker invoker, int ver) {
@@ -413,9 +419,7 @@ public final class FastInvoker {
                 }
                 FastCall fc = generateHiddenInvoker(declCls, method.getName(), params, ret,
                         hasSelf, isStatic, false, manager, boundOwner);
-                int expected = (hasSelf ? 1 : 0) + params.length;
-                return new CompiledInvoker(fc, expected, !hasSelf && params.length == 0,
-                        hasAnyPrimitiveOrBoxedNumeric(params), ver);
+                return new CompiledInvoker(fc, ver);
             }
             if (caller instanceof ConstructorCaller cc) {
                 Constructor<?> ctor = (Constructor<?>) CC_CTOR_FIELD.get(cc);
@@ -433,8 +437,7 @@ public final class FastInvoker {
                 }
                 FastCall fc = generateHiddenInvoker(declCls, "<init>", params, declCls,
                         false, false, true, manager, null);
-                return new CompiledInvoker(fc, params.length, params.length == 0,
-                        hasAnyPrimitiveOrBoxedNumeric(params), ver);
+                return new CompiledInvoker(fc, ver);
             }
             return unsupported(ver);
         } catch (Throwable ignored) {
@@ -443,17 +446,7 @@ public final class FastInvoker {
     }
 
     private static CompiledInvoker unsupported(int ver) {
-        return new CompiledInvoker(UNSUPPORTED, -1, false, false, ver);
-    }
-
-    /** True if any parameter requires Pass-2 primitive/narrowed numeric matching rather than Pass-1 exact isInstance. */
-    private static boolean hasAnyPrimitiveOrBoxedNumeric(Class<?>[] params) {
-        for (Class<?> p : params) {
-            if (p.isPrimitive() || isNonDoubleNumeric(p)) {
-                return true;
-            }
-        }
-        return false;
+        return new CompiledInvoker(UNSUPPORTED, ver);
     }
 
     private static boolean canGenerate(Class<?> declCls, Class<?>[] params, Class<?> ret,

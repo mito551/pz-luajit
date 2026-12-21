@@ -1,9 +1,11 @@
 package pzluajit;
 
 import org.junit.jupiter.api.Test;
+import pzluajit.vm.EventFastPath;
 import pzluajit.vm.LuaState;
 import pzluajit.vm.UiFastPath;
 import se.krka.kahlua.converter.KahluaConverterManager;
+import se.krka.kahlua.integration.LuaCaller;
 import se.krka.kahlua.integration.expose.LuaJavaClassExposer;
 import se.krka.kahlua.j2se.J2SEPlatform;
 import se.krka.kahlua.j2se.KahluaTableImpl;
@@ -223,7 +225,7 @@ public class DeepIntegrationTest {
         LuaClosure c3 = (LuaClosure) res[4];
         KahluaTable payload = (KahluaTable) res[5];
 
-        boolean handled = st.triggerBatch(List.of(c1, c2, c3), new Object[]{payload});
+        boolean handled = st.triggerBatch(List.of(c1, c2, c3), new Object[]{payload}, null) == 0;
         assertTrue(handled);
         assertEquals("c1:evt", log.rawget(1));
         assertEquals("c3:evt", log.rawget(2));
@@ -441,10 +443,10 @@ public class DeepIntegrationTest {
         LuaClosure c2 = (LuaClosure) evtSetup[3];
         LuaClosure inner = (LuaClosure) evtSetup[4];
         env.rawset("triggerInner", (JavaFunction) (f, n) -> {
-            st.triggerBatch(List.of(inner), new Object[]{99.0});
+            st.triggerBatch(List.of(inner), new Object[]{99.0}, null);
             return 0;
         });
-        assertTrue(st.triggerBatch(List.of(c1, c2), new Object[]{7.0, fin}));
+        assertEquals(0, st.triggerBatch(List.of(c1, c2), new Object[]{7.0, fin}, null));
         assertEquals("c1:7:10.5", outTbl.rawget(1));
         assertEquals("in:99", outTbl.rawget(2));
         assertEquals("c2:7:10.5", outTbl.rawget(3));
@@ -474,5 +476,111 @@ public class DeepIntegrationTest {
         assertNotNull(capturedTrace[0]);
         assertTrue(capturedTrace[0].contains("...") && capturedTrace[0].contains("leaf.lua:1"),
                 "D7 short_src must truncate >59-char paths with '...': " + capturedTrace[0]);
+    }
+
+    // ---- Review-fix regressions ----
+
+    public static class OverloadPick {
+        public String pick(double a, String b) { return "double,String"; }
+        public String pick(Object a, Object b) { return "Object,Object"; }
+    }
+
+    @Test
+    void p2MultiOverloadWithNilArgKeepsStockChoiceAfterWarmup() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        zombie.ui.UIManager.defaultthread = thread;
+        exposerFor(platform, env, OverloadPick.class);
+        env.rawset("o", new OverloadPick());
+        // Early calls run stock (FastInvoker warmup); later ones the compiled path under AGENT=1.
+        Object[] r = thread.pcall(LuaCompiler.loadstring(
+                "local first = o:pick(1, nil)\n"
+                + "for i = 1, 40 do local v = o:pick(1, nil); if v ~= first then return first, v end end\n"
+                + "return first, first",
+                "p2nil.lua", env));
+        assertEquals(Boolean.TRUE, r[0], "Lua error: " + (r.length > 1 ? r[1] : ""));
+        assertEquals(r[1], r[2], "fast path picked a different overload than stock");
+    }
+
+    @Test
+    void p1StagedReturnsKeepTopOfStackOrder() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        env.rawset("two", (JavaFunction) (frame, n) -> {
+            frame.pushDouble(1);
+            frame.pushDouble(2);
+            return 1;
+        });
+        Object[] r = thread.pcall(LuaCompiler.loadstring("return two()", "p1ret.lua", env));
+        assertEquals(Boolean.TRUE, r[0], "Lua error: " + (r.length > 1 ? r[1] : ""));
+        assertEquals(2.0, (Double) r[1], 1e-12);
+    }
+
+    @Test
+    void p4BatchSeesJavaSideCallbackMutation() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        zombie.Lua.Event event = new zombie.Lua.Event("OnPzReviewTest", 0);
+        if (!(event.callbacks instanceof EventFastPath.TrackedCallbacks)) {
+            // Without the agent, install what the Tier-B Event.<init> hook would.
+            java.lang.reflect.Field f = zombie.Lua.Event.class.getField("callbacks");
+            f.setAccessible(true);
+            f.set(event, EventFastPath.trackCallbacks(new java.util.ArrayList<>()));
+        }
+        env.rawset("clearAll", (JavaFunction) (frame, n) -> {
+            event.callbacks.clear(); // like LuaEventManager / a Java mod, not Event$Remove
+            return 0;
+        });
+        Object[] res = thread.pcall(LuaCompiler.loadstring(
+                "local log = {}\n"
+                + "return log, function() log[#log+1] = 'c1'; clearAll() end, function() log[#log+1] = 'c2' end",
+                "p4mut.lua", env));
+        assertEquals(Boolean.TRUE, res[0], "Lua error: " + (res.length > 1 ? res[1] : ""));
+        KahluaTable log = (KahluaTable) res[1];
+        event.callbacks.add((LuaClosure) res[2]);
+        event.callbacks.add((LuaClosure) res[3]);
+
+        assertTrue(EventFastPath.tryTrigger(event, env, new LuaCaller(new KahluaConverterManager()), new Object[0]));
+        assertEquals("c1", log.rawget(1));
+        assertNull(log.rawget(2), "c2 ran from a stale snapshot after callbacks.clear()");
+    }
+
+    @Test
+    void p34LuaCallerBypassMatchesStockConverters() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        Object[] res = thread.pcall(LuaCompiler.loadstring(
+                "return function(x) return type(x) == 'number' and x == 5 end", "p34.lua", env));
+        assertEquals(Boolean.TRUE, res[0]);
+        Object fn = res[1];
+        assertEquals(Boolean.TRUE, EventFastPath.tryProtectedCallBoolean1(thread, fn, 5));
+        assertEquals(Boolean.TRUE, EventFastPath.tryProtectedCallBoolean1(thread, fn, (short) 5));
+        assertEquals(Boolean.TRUE, EventFastPath.tryProtectedCallBoolean1(thread, fn, (char) 5));
+        assertSame(EventFastPath.FALLBACK, EventFastPath.tryProtectedCallBoolean1(thread, fn, new int[]{5}));
+    }
+
+    @Test
+    void p7HeapBufferWireCodecGrowsPastScratchWindow() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        platform.newEnvironment();
+        KahluaTableImpl src = (KahluaTableImpl) platform.newTable();
+        for (int i = 0; i < 6000; i++) {
+            src.rawset("key_" + i, "value_" + i);
+        }
+        ByteBuffer bb = ByteBuffer.allocate(4 << 20);
+        src.save(bb);
+        int len = bb.position();
+        assertTrue(len > 65536, "table must exceed the 64KB scratch window, was " + len);
+
+        bb.position(0); // remaining stays ~4MB: load must not need it all
+        KahluaTableImpl dst = (KahluaTableImpl) platform.newTable();
+        dst.load(bb, 25);
+        assertEquals(len, bb.position());
+        assertEquals("value_0", dst.rawget("key_0"));
+        assertEquals("value_5999", dst.rawget("key_5999"));
     }
 }
