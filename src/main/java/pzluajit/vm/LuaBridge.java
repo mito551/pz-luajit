@@ -75,6 +75,7 @@ final class LuaBridge {
         }
         try (LuaState.LuaScope scope = state.enter()) {
             MemorySegment l = scope.l;
+            LeafRegistry.ensureStubsInstalled();
             LuaJit.pzInit(l, DISPATCH_STUB);
             int status = LuaJit.loadBuffer(l, src, "@bridge.lua");
             if (status != LUA_OK) {
@@ -83,7 +84,8 @@ final class LuaBridge {
             pushStateClosure(l, GC_STUB);
             LuaJit.pzRegisterInternalCfn(l, -1);
             LuaJit.pzPushJfidHelper(l);
-            status = LuaJit.pcall(l, 2, 1, 0);
+            LuaJit.pzPushLeafPtrs(l);
+            status = LuaJit.pcall(l, 3, 1, 0);
             if (status != LUA_OK) {
                 String msg = LuaJit.toUtf8String(l, -1);
                 throw new IllegalStateException("pz-luajit: bridge.lua failed: " + (msg != null ? msg : "?"));
@@ -205,6 +207,23 @@ final class LuaBridge {
 
     void pushJavaFunction(MemorySegment l, JavaFunction fn) {
         int id = state.registry.putHandle(fn);
+        if (LuaJit.pzPushCachedJavaFunc(l, id)) {
+            return;
+        }
+        if (refs != null) {
+            LeafRegistry.RegisteredLeaf leaf = LeafRegistry.tryRegister(state, fn);
+            if (leaf != null) {
+                refs.pushMkleaf(l);
+                LuaJit.pushNumber(l, (double) leaf.kind());
+                LuaJit.pushNumber(l, (double) leaf.leafId());
+                LuaJit.pzPushRawCDispatch(l, id);
+                if (LuaJit.pcall(l, 3, 1, 0) == LUA_OK) {
+                    LuaJit.pzCacheJavaFuncAt(l, -1, id);
+                    return;
+                }
+                LuaJit.pop(l, 1);
+            }
+        }
         LuaJit.pzPushJavaFunc(l, id);
     }
 

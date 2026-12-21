@@ -385,18 +385,121 @@ static int pz_c_dispatch(lua_State *L)
   return status;
 }
 
-/* Helper exposed to bridge.lua snapshot(): returns javaFunc handleId for pz_c_dispatch closures. */
+/* Helper exposed to bridge.lua snapshot(): returns javaFunc handleId for JavaFunction C closures. */
 static int pz_l_jfid(lua_State *L)
 {
   if (L->base < L->top && tvisfunc(L->base)) {
     GCfunc *fn = funcV(L->base);
-    if (iscfunc(fn) && fn->c.f == pz_c_dispatch && fn->c.pz_proxy < 0) {
+    if (iscfunc(fn) && fn->c.pz_proxy < 0) {
       setnumV(L->top++, (lua_Number)(~fn->c.pz_proxy));
       return 1;
     }
   }
   setnilV(L->top++);
   return 1;
+}
+
+/* ---- Priority 5: FFI-Traceable Leaf Java Call Trampolines -------------- */
+
+static PzLeaf0dFn g_leaf_0d = NULL;
+static PzLeaf1dFn g_leaf_1d = NULL;
+static PzLeaf2dFn g_leaf_2d = NULL;
+static PzLeaf4dFn g_leaf_4d = NULL;
+static PzLeaf0bFn g_leaf_0b = NULL;
+
+LUA_API void pz_set_leaf_stubs(PzLeaf0dFn f0d, PzLeaf1dFn f1d, PzLeaf2dFn f2d,
+                               PzLeaf4dFn f4d, PzLeaf0bFn f0b)
+{
+  g_leaf_0d = f0d;
+  g_leaf_1d = f1d;
+  g_leaf_2d = f2d;
+  g_leaf_4d = f4d;
+  g_leaf_0b = f0b;
+}
+
+/* Called directly from JIT-compiled LuaJIT FFI traces; ud points to GCudata payload {id, gen}. */
+static LJ_AINLINE int pz_is_java_udata(const int32_t *ud)
+{
+  const GCudata *gcu = ((const GCudata *)ud) - 1;
+  return gcu->unused2 == PZ_UD_JAVA_HANDLE && gcu->len >= 8;
+}
+
+static LJ_AINLINE double pz_qnan(void)
+{
+  uint64_t bits = 0x7ff8000000000000ULL;
+  double d;
+  memcpy(&d, &bits, sizeof(d));
+  return d;
+}
+
+LUA_API double pz_leaf_call_0d(int32_t leaf_id, const int32_t *ud)
+{
+  if (LJ_UNLIKELY(!pz_is_java_udata(ud))) return pz_qnan();
+  return g_leaf_0d(leaf_id, ud[0]);
+}
+
+LUA_API double pz_leaf_call_1d(int32_t leaf_id, const int32_t *ud, double a0)
+{
+  if (LJ_UNLIKELY(!pz_is_java_udata(ud))) return pz_qnan();
+  return g_leaf_1d(leaf_id, ud[0], a0);
+}
+
+LUA_API double pz_leaf_call_2d(int32_t leaf_id, const int32_t *ud, double a0, double a1)
+{
+  if (LJ_UNLIKELY(!pz_is_java_udata(ud))) return pz_qnan();
+  return g_leaf_2d(leaf_id, ud[0], a0, a1);
+}
+
+LUA_API double pz_leaf_call_4d(int32_t leaf_id, const int32_t *ud,
+                               double a0, double a1, double a2, double a3)
+{
+  if (LJ_UNLIKELY(!pz_is_java_udata(ud))) return pz_qnan();
+  return g_leaf_4d(leaf_id, ud[0], a0, a1, a2, a3);
+}
+
+LUA_API int32_t pz_leaf_call_0b(int32_t leaf_id, const int32_t *ud)
+{
+  if (LJ_UNLIKELY(!pz_is_java_udata(ud))) return -1;
+  return g_leaf_0b(leaf_id, ud[0]);
+}
+
+/* Pushes a 5-element table of lightuserdata pointers to pz_leaf_call_* for bridge.lua ffi.cast. */
+LUA_API void pz_push_leaf_ptrs(lua_State *L)
+{
+  lj_state_checkstack(L, 3);
+  lua_createtable(L, 5, 0);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_0d); lua_rawseti(L, -2, 1);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_1d); lua_rawseti(L, -2, 2);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_2d); lua_rawseti(L, -2, 3);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_4d); lua_rawseti(L, -2, 4);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_0b); lua_rawseti(L, -2, 5);
+}
+
+/* Marks a Lua/C closure at stack idx as the canonical 1:1 wrapper for JavaFunction handle_id. */
+LUA_API void pz_cache_javafunc_at(lua_State *L, int32_t idx, int32_t handle_id)
+{
+  PzState *ps = pz_of(L);
+  cTValue *tv = pz_idx2adr(L, idx);
+  if (tvisfunc(tv) && handle_id >= 0) {
+    GCfunc *fn = funcV(tv);
+    fn->c.pz_proxy = ~handle_id;
+    pz_ensure_cfunc_cap(ps, handle_id);
+    if (handle_id < ps->cfunc_cap) {
+      ps->cfunc_by_id[handle_id] = fn;
+      if (handle_id > ps->cfunc_max_id) ps->cfunc_max_id = handle_id;
+    }
+  }
+}
+
+/* Pushes a fresh raw pz_c_dispatch C closure (not stored in cfunc_by_id) as leaf fallback. */
+LUA_API void pz_push_raw_cdispatch(lua_State *L, int32_t handle_id)
+{
+  lj_state_checkstack(L, 1);
+  lj_gc_check(L);
+  GCfunc *fn = lj_func_newC(L, 0, tabref(L->env));
+  fn->c.f = pz_c_dispatch;
+  fn->c.pz_proxy = ~handle_id;
+  setfuncV(L, L->top++, fn);
 }
 
 /* ---- Exported LUA_API surface ------------------------------------------ */
@@ -571,6 +674,17 @@ LUA_API int32_t pz_new_table_proxy(lua_State *L, int32_t new_proxy_id)
 }
 
 /* ---- JavaFunction & Userdata C Caches ---------------------------------- */
+
+LUA_API int32_t pz_push_cached_javafunc(lua_State *L, int32_t handle_id)
+{
+  PzState *ps = pz_of(L);
+  if (LJ_LIKELY(handle_id >= 0 && handle_id < ps->cfunc_cap && ps->cfunc_by_id[handle_id] != NULL)) {
+    lj_state_checkstack(L, 1);
+    setfuncV(L, L->top++, ps->cfunc_by_id[handle_id]);
+    return 1;
+  }
+  return 0;
+}
 
 LUA_API void pz_push_javafunc(lua_State *L, int32_t handle_id)
 {
@@ -1433,7 +1547,7 @@ typedef struct PzWireReader {
   int            be;
 } PzWireReader;
 
-static int pz_wire_load_tab(lua_State *L, PzWireReader *r, GCtab *t, int nesting);
+static int pz_wire_load_tab(lua_State *L, PzWireReader *r, GCtab *t, int nesting, int is_fresh);
 
 static int pz_wire_read_str(lua_State *L, PzWireReader *r, TValue *out)
 {
@@ -1466,12 +1580,17 @@ static int pz_wire_read_val(lua_State *L, PzWireReader *r, uint8_t tag, TValue *
     return 0;
   case 2: {
     if (nesting + 1 >= PZ_WIRE_MAX_NESTING) return PZ_WIRE_NESTING;
+    if (r->pos + 4 > r->len) return PZ_WIRE_FALLBACK;
+    /* Peek child entry count so we pre-size the hash part once with zero rehashes! */
+    int32_t child_count = pz_get_i32(r->src + r->pos, r->be);
+    if (child_count < 0) return PZ_WIRE_FALLBACK;
+    uint32_t hbits = child_count > 0 ? hsize2hbits((uint32_t)child_count) : 0;
+    if (hbits > LJ_MAX_HBITS) hbits = LJ_MAX_HBITS;
     lj_state_checkstack(L, 4);
-    lj_gc_check(L);
-    GCtab *child = lj_tab_new(L, 0, 0);
+    GCtab *child = lj_tab_new(L, 0, hbits);
     ptrdiff_t child_off = savestack(L, L->top);
     settabV(L, L->top++, child); /* anchor child on Lua stack across recursive load */
-    int rc = pz_wire_load_tab(L, r, child, nesting + 1);
+    int rc = pz_wire_load_tab(L, r, child, nesting + 1, 1);
     child = tabV(restorestack(L, child_off));
     L->top = restorestack(L, child_off);
     if (rc < 0) return rc;
@@ -1483,18 +1602,101 @@ static int pz_wire_read_val(lua_State *L, PzWireReader *r, uint8_t tag, TValue *
   }
 }
 
-static int pz_wire_load_tab(lua_State *L, PzWireReader *r, GCtab *t, int nesting)
+static int pz_wire_load_tab(lua_State *L, PzWireReader *r, GCtab *t, int nesting, int is_fresh)
 {
   if (r->pos + 4 > r->len) return PZ_WIRE_FALLBACK;
   int32_t count = pz_get_i32(r->src + r->pos, r->be);
   r->pos += 4;
   if (count < 0) return PZ_WIRE_FALLBACK;
-  lj_tab_clear(t);
+  if (!is_fresh) {
+    if (t->asize > 0 || t->hmask > 0) {
+      lj_tab_clear(t);
+    }
+    if (count > 0 && t->hmask + 1 < (uint32_t)count) {
+      uint32_t hbits = hsize2hbits((uint32_t)count);
+      if (hbits <= LJ_MAX_HBITS) {
+        lj_tab_resize(L, t, t->asize, hbits);
+      }
+    }
+  }
   t->nomm = 0;
 
   lj_state_checkstack(L, 4);
   ptrdiff_t base_off = savestack(L, L->top);
   for (int32_t i = 0; i < count; i++) {
+    /* Fast path for version >= 25 string keys (99% of PZ modData/save tables):
+    ** skips generic lj_tab_set dispatch and stack anchoring for primitive values. */
+    if (LJ_LIKELY(r->version >= 25 && r->pos + 3 <= r->len && r->src[r->pos] == 0)) {
+      int16_t klen = pz_get_i16(r->src + r->pos + 1, r->be);
+      if (LJ_LIKELY(klen >= 0 && r->pos + 3 + klen + 1 <= r->len)) {
+        const char *kptr = (const char *)(r->src + r->pos + 3);
+        int32_t vpos = r->pos + 3 + klen;
+        uint8_t vtag = r->src[vpos];
+        if (vtag == 1 && vpos + 9 <= r->len) {
+          GCstr *ks = lj_str_new(L, kptr, (size_t)klen);
+          double d = pz_get_f64(r->src + vpos + 1, r->be);
+          if (d == 0.0) d = 0.0;
+          TValue *dst = lj_tab_setstr(L, t, ks);
+          pz_setnum(dst, d);
+          lj_gc_anybarriert(L, t);
+          r->pos = vpos + 9;
+          continue;
+        }
+        if (vtag == 3 && vpos + 2 <= r->len) {
+          GCstr *ks = lj_str_new(L, kptr, (size_t)klen);
+          TValue *dst = lj_tab_setstr(L, t, ks);
+          setboolV(dst, r->src[vpos + 1] != 0);
+          lj_gc_anybarriert(L, t);
+          r->pos = vpos + 2;
+          continue;
+        }
+        if (vtag == 0 && vpos + 3 <= r->len) {
+          int16_t vlen = pz_get_i16(r->src + vpos + 1, r->be);
+          if (LJ_LIKELY(vlen >= 0 && vpos + 3 + vlen <= r->len)) {
+            GCstr *ks = lj_str_new(L, kptr, (size_t)klen);
+            TValue *base = restorestack(L, base_off);
+            setstrV(L, base, ks);
+            L->top = base + 1;
+            GCstr *vs = lj_str_new(L, (const char *)(r->src + vpos + 3), (size_t)vlen);
+            TValue *dst = lj_tab_setstr(L, t, ks);
+            setstrV(L, dst, vs);
+            lj_gc_anybarriert(L, t);
+            L->top = restorestack(L, base_off);
+            r->pos = vpos + 3 + vlen;
+            continue;
+          }
+        }
+        if (vtag == 2 && vpos + 5 <= r->len) {
+          if (nesting + 1 >= PZ_WIRE_MAX_NESTING) return PZ_WIRE_NESTING;
+          int32_t child_count = pz_get_i32(r->src + vpos + 1, r->be);
+          if (LJ_LIKELY(child_count >= 0)) {
+            uint32_t hbits = child_count > 0 ? hsize2hbits((uint32_t)child_count) : 0;
+            if (hbits > LJ_MAX_HBITS) hbits = LJ_MAX_HBITS;
+            lj_state_checkstack(L, 4);
+            GCstr *ks = lj_str_new(L, kptr, (size_t)klen);
+            TValue *base = restorestack(L, base_off);
+            setstrV(L, base, ks);
+            L->top = base + 1;
+            GCtab *child = lj_tab_new(L, 0, hbits);
+            base = restorestack(L, base_off);
+            settabV(L, base + 1, child);
+            L->top = base + 2;
+            r->pos = vpos + 1;
+            int rc = pz_wire_load_tab(L, r, child, nesting + 1, 1);
+            if (rc < 0) { L->top = restorestack(L, base_off); return rc; }
+            base = restorestack(L, base_off);
+            ks = strV(base);
+            child = tabV(base + 1);
+            TValue *dst = lj_tab_setstr(L, t, ks);
+            settabV(L, dst, child);
+            lj_gc_anybarriert(L, t);
+            L->top = restorestack(L, base_off);
+            continue;
+          }
+        }
+      }
+    }
+
     lj_state_checkstack(L, 4);
     TValue *base = restorestack(L, base_off);
     setnilV(base);
@@ -1527,7 +1729,7 @@ static int pz_wire_load_tab(lua_State *L, PzWireReader *r, GCtab *t, int nesting
     }
     TValue *kslot = restorestack(L, base_off);
     TValue *vslot = kslot + 1;
-    if (tvisnil(kslot) || tvisnan(kslot)) {
+    if (tvisnil(kslot) || (tvisnum(kslot) && tvisnan(kslot))) {
       L->top = kslot;
       return PZ_WIRE_FALLBACK;
     }
@@ -1549,6 +1751,7 @@ LUA_API int32_t pz_table_load_bb(lua_State *L, int32_t table_ref,
   }
   GCtab *t = tabV(&ps->refs[table_ref]);
   if (LJ_UNLIKELY(t->pz_proxy < 0)) return PZ_WIRE_FALLBACK;
+  lj_gc_check(L);
   ptrdiff_t saved_top = savestack(L, L->top);
   PzWireReader r;
   r.src = src;
@@ -1556,7 +1759,7 @@ LUA_API int32_t pz_table_load_bb(lua_State *L, int32_t table_ref,
   r.len = len;
   r.version = version;
   r.be = big_endian != 0;
-  int rc = pz_wire_load_tab(L, &r, t, nesting);
+  int rc = pz_wire_load_tab(L, &r, t, nesting, 0);
   L->top = restorestack(L, saved_top);
   return rc < 0 ? rc : r.pos;
 }

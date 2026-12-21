@@ -26,6 +26,7 @@ final class BridgeRefs {
     final int foreignTables;
     final int foreignDispatch;
     final int newForeignFront;
+    final int mkleaf;
     private int foreignNext;
 
     private BridgeRefs(MemorySegment l, int bridgeIdx) {
@@ -44,6 +45,7 @@ final class BridgeRefs {
         this.foreignTables = refMember(l, bridgeIdx, "foreignTables");
         this.foreignDispatch = refMember(l, bridgeIdx, "foreignDispatch");
         this.newForeignFront = refMember(l, bridgeIdx, "newForeignFront");
+        this.mkleaf = refMember(l, bridgeIdx, "mkleaf");
     }
 
     static BridgeRefs capture(MemorySegment l, int bridgeIdx) {
@@ -88,6 +90,10 @@ final class BridgeRefs {
 
     void pushNewForeignFront(MemorySegment l) {
         LuaJit.pushRegistryRef(l, newForeignFront);
+    }
+
+    void pushMkleaf(MemorySegment l) {
+        LuaJit.pushRegistryRef(l, mkleaf);
     }
 
     private static int refMember(MemorySegment l, int tableIdx, String name) {

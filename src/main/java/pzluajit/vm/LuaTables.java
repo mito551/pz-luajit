@@ -164,7 +164,7 @@ public final class LuaTables {
                     state.classMetatables.invalidateIf(table);
                     return;
                 }
-                if (value instanceof JavaFunction jf) {
+                if (value instanceof JavaFunction jf && !(jf instanceof se.krka.kahlua.integration.expose.LuaJavaInvoker)) {
                     int id = state.registry.putHandle(jf);
                     LuaJit.pzRawsetStrJfunc(l, table.ref, s, id);
                     state.classMetatables.invalidateIf(table);

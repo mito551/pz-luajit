@@ -197,7 +197,17 @@ public final class LuaJit {
     private static final MethodHandle PZ_NEW_TABLE_PROXY = down("pz_new_table_proxy",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
 
+    private static final MethodHandle PZ_PUSH_CACHED_JAVAFUNC = down("pz_push_cached_javafunc",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_PUSH_JAVAFUNC = down("pz_push_javafunc",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_SET_LEAF_STUBS = down("pz_set_leaf_stubs",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_PUSH_LEAF_PTRS = down("pz_push_leaf_ptrs",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_CACHE_JAVAFUNC_AT = down("pz_cache_javafunc_at",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_PUSH_RAW_CDISPATCH = down("pz_push_raw_cdispatch",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_UDATA_IS_CACHED = downCrit("pz_udata_is_cached",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
@@ -313,6 +323,11 @@ public final class LuaJit {
     /** Allocates a permanent C-function upcall stub (call once statically per handler). */
     public static MemorySegment createUpcallStub(MethodHandle target) {
         return LINKER.upcallStub(target, CFUNCTION_DESC, Arena.global());
+    }
+
+    /** Allocates a permanent typed upcall stub (call once statically per handler). */
+    public static MemorySegment createUpcallStub(MethodHandle target, FunctionDescriptor descriptor) {
+        return LINKER.upcallStub(target, descriptor, Arena.global());
     }
 
     /** Allocates the permanent native C-trampoline dispatch upcall stub. */
@@ -682,9 +697,50 @@ public final class LuaJit {
         }
     }
 
+    public static boolean pzPushCachedJavaFunc(MemorySegment l, int handleId) {
+        try {
+            return (int) PZ_PUSH_CACHED_JAVAFUNC.invokeExact(l, handleId) != 0;
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
     public static void pzPushJavaFunc(MemorySegment l, int handleId) {
         try {
             PZ_PUSH_JAVAFUNC.invokeExact(l, handleId);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzSetLeafStubs(MemorySegment s0d, MemorySegment s1d, MemorySegment s2d,
+                                      MemorySegment s4d, MemorySegment s0b) {
+        try {
+            PZ_SET_LEAF_STUBS.invokeExact(s0d, s1d, s2d, s4d, s0b);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzPushLeafPtrs(MemorySegment l) {
+        try {
+            PZ_PUSH_LEAF_PTRS.invokeExact(l);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzCacheJavaFuncAt(MemorySegment l, int idx, int handleId) {
+        try {
+            PZ_CACHE_JAVAFUNC_AT.invokeExact(l, idx, handleId);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static void pzPushRawCDispatch(MemorySegment l, int handleId) {
+        try {
+            PZ_PUSH_RAW_CDISPATCH.invokeExact(l, handleId);
         } catch (Throwable t) {
             throw wrap(t);
         }

@@ -70,6 +70,13 @@ typedef struct PzFrameInfo {
 /* Java upcall signature invoked by pz_c_dispatch. Returns >=0 on success, <0 to raise lua_error(L). */
 typedef int32_t (*PzDispatchFn)(lua_State *L, int32_t handle_id, int32_t nargs, PzCallFrame *cf);
 
+/* Priority 5: FFI-traceable leaf Java upcall signatures (NEVER touch lua_State* L). */
+typedef double  (*PzLeaf0dFn)(int32_t leaf_id, int32_t self_id);
+typedef double  (*PzLeaf1dFn)(int32_t leaf_id, int32_t self_id, double a0);
+typedef double  (*PzLeaf2dFn)(int32_t leaf_id, int32_t self_id, double a0, double a1);
+typedef double  (*PzLeaf4dFn)(int32_t leaf_id, int32_t self_id, double a0, double a1, double a2, double a3);
+typedef int32_t (*PzLeaf0bFn)(int32_t leaf_id, int32_t self_id);
+
 /* Internal GC & lifecycle hooks called from lj_gc.c, lj_state.c, lj_func.c, lj_udata.c. */
 LJ_FUNC void lj_gc_marktv_ext(global_State *g, TValue *tv);
 LJ_FUNC void pz_gc_mark(global_State *g);

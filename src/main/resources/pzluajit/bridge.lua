@@ -1,8 +1,8 @@
--- Lua side of the Java bridge. Runs with two chunk arguments: the userdata
--- __gc stub (userdata -> 0) and the native pzjfid helper (cfunc -> handleId | nil).
--- JavaFunction calls dispatch directly through native pz_c_dispatch C closures.
+-- Lua side of the Java bridge. Runs with three chunk arguments: the userdata
+-- __gc stub (userdata -> 0), the native pzjfid helper (func -> handleId | nil),
+-- and the native leaf-trampoline pointer table for FFI-traceable leaf Java calls.
 
-local gcfn, pzjfid = ...
+local gcfn, pzjfid, leafPtrs = ...
 
 local nat = {
 	pcall = pcall, error = error, setmetatable = setmetatable,
@@ -14,8 +14,72 @@ local nat = {
 	string = string, table = table, math = math, coroutine = coroutine,
 	debug = debug, next = next,
 }
-local tabclear = require("table.clear")
 local nat_type = nat.type
+local tabclear = require("table.clear")
+-- Private FFI handle captured BEFORE sandbox rebuild strips ffi from _G (Priority 5).
+local ffi = require("ffi")
+local c_leaf_0d = ffi.cast("double (*)(int32_t, const int32_t *)", leafPtrs[1])
+local c_leaf_1d = ffi.cast("double (*)(int32_t, const int32_t *, double)", leafPtrs[2])
+local c_leaf_2d = ffi.cast("double (*)(int32_t, const int32_t *, double, double)", leafPtrs[3])
+local c_leaf_4d = ffi.cast("double (*)(int32_t, const int32_t *, double, double, double, double)", leafPtrs[4])
+local c_leaf_0b = ffi.cast("int32_t (*)(int32_t, const int32_t *)", leafPtrs[5])
+
+-- Leaf wrapper factories: stay 100% inside LuaJIT traces (zero NYI C-call aborts).
+-- Deopt to fb(...) on non-userdata, wrong arg types, extra args, NaN, or Java exceptions.
+local function mkleaf(kind, leafId, fb)
+	if kind == 0 then
+		return function(self, x, y)
+			if x == nil and y == nil and nat_type(self) == "userdata" then
+				local r = c_leaf_0d(leafId, self)
+				if r == r then return r end
+			end
+			if y ~= nil then return fb(self, x, y) end
+			if x ~= nil then return fb(self, x) end
+			return fb(self)
+		end
+	elseif kind == 1 then
+		return function(self, a0, x)
+			if x == nil and nat_type(self) == "userdata" and nat_type(a0) == "number" then
+				local r = c_leaf_1d(leafId, self, a0)
+				if r == r then return r end
+			end
+			if x == nil then return fb(self, a0) end
+			return fb(self, a0, x)
+		end
+	elseif kind == 2 then
+		return function(self, a0, a1, x)
+			if x == nil and nat_type(self) == "userdata" and nat_type(a0) == "number" and nat_type(a1) == "number" then
+				local r = c_leaf_2d(leafId, self, a0, a1)
+				if r == r then return r end
+			end
+			if x == nil then return fb(self, a0, a1) end
+			return fb(self, a0, a1, x)
+		end
+	elseif kind == 4 then
+		return function(self, a0, a1, a2, a3, x)
+			if x == nil and nat_type(self) == "userdata"
+				and nat_type(a0) == "number" and nat_type(a1) == "number"
+				and nat_type(a2) == "number" and nat_type(a3) == "number" then
+				local r = c_leaf_4d(leafId, self, a0, a1, a2, a3)
+				if r == r then return r end
+			end
+			if x == nil then return fb(self, a0, a1, a2, a3) end
+			return fb(self, a0, a1, a2, a3, x)
+		end
+	elseif kind == 5 then
+		return function(self, x, y)
+			if x == nil and y == nil and nat_type(self) == "userdata" then
+				local r = c_leaf_0b(leafId, self)
+				if r == 1 then return true end
+				if r == 0 then return false end
+			end
+			if y ~= nil then return fb(self, x, y) end
+			if x ~= nil then return fb(self, x) end
+			return fb(self)
+		end
+	end
+	return fb
+end
 local nat_tostring = nat.tostring
 local nat_tonumber = nat.tonumber
 local nat_getmetatable = nat.getmetatable
@@ -486,6 +550,7 @@ return {
 	foreignTables = foreignTables,
 	foreignDispatch = foreignDispatch,
 	newForeignFront = newForeignFront,
+	mkleaf = mkleaf,
 	nat = nat,
 	slot = slot,
 	rebuild = rebuild,

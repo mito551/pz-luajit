@@ -63,6 +63,7 @@ public final class LuaState implements AutoCloseable {
     /** Active coroutine proxy during an upcall (root or child); null outside upcalls. */
     Coroutine activeCoroutine;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final java.util.List<Integer> leafIds = new java.util.ArrayList<>();
     private Cleaner.Cleanable cleanable;
     private boolean draining;
     private final Set<String> loggedThreads = ConcurrentHashMap.newKeySet();
@@ -76,11 +77,13 @@ public final class LuaState implements AutoCloseable {
         private final ReentrantLock lock;
         private final MemorySegment nativeState;
         private final AtomicBoolean closed;
+        private final java.util.List<Integer> leafIds;
 
-        StateFinalizer(ReentrantLock lock, MemorySegment nativeState, AtomicBoolean closed) {
+        StateFinalizer(ReentrantLock lock, MemorySegment nativeState, AtomicBoolean closed, java.util.List<Integer> leafIds) {
             this.lock = lock;
             this.nativeState = nativeState;
             this.closed = closed;
+            this.leafIds = leafIds;
         }
 
         @Override
@@ -89,12 +92,17 @@ public final class LuaState implements AutoCloseable {
             try {
                 if (closed.compareAndSet(false, true)) {
                     STATES.remove(nativeState.address());
+                    LeafRegistry.freeAll(leafIds);
                     LuaJit.close(nativeState);
                 }
             } finally {
                 lock.unlock();
             }
         }
+    }
+
+    void trackLeafId(int leafId) {
+        leafIds.add(leafId);
     }
 
     /** Scoped lock and Lua-stack guard: acquires {@link #lock} and always restores the Lua stack top. */
@@ -284,7 +292,7 @@ public final class LuaState implements AutoCloseable {
         }
         LuaJit.openLibs(s.L);
         STATES.put(s.L.address(), new WeakReference<>(s));
-        s.cleanable = CLEANER.register(s, new StateFinalizer(s.lock, s.L, s.closed));
+        s.cleanable = CLEANER.register(s, new StateFinalizer(s.lock, s.L, s.closed, s.leafIds));
         Stats.maybeStart();
         s.bridge.install();
         if (bindToThread) {
