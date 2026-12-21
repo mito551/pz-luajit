@@ -27,17 +27,20 @@ public final class FastInvoker {
     private static final FastCall UNSUPPORTED = (frame, nargs) -> SENTINEL_FALLBACK;
 
     private static final Map<LuaJavaInvoker, FastCall> CACHE = new ConcurrentHashMap<>();
+    private static final Map<Object, MultiEntry> MULTI_CACHE = new ConcurrentHashMap<>();
 
     private static final Field CALLER_FIELD;
     private static final Field MC_METHOD_FIELD;
     private static final Field MC_OWNER_FIELD;
     private static final Field MC_HAS_SELF_FIELD;
+    private static final Field MULTI_INVOKERS_FIELD;
 
     static {
         Field callerF = null;
         Field methodF = null;
         Field ownerF = null;
         Field hasSelfF = null;
+        Field multiF = null;
         try {
             callerF = LuaJavaInvoker.class.getDeclaredField("caller");
             callerF.setAccessible(true);
@@ -47,6 +50,8 @@ public final class FastInvoker {
             ownerF.setAccessible(true);
             hasSelfF = MethodCaller.class.getDeclaredField("hasSelf");
             hasSelfF.setAccessible(true);
+            multiF = se.krka.kahlua.integration.expose.MultiLuaJavaInvoker.class.getDeclaredField("invokers");
+            multiF.setAccessible(true);
         } catch (Throwable ignored) {
             // Leave null: tryCall always falls back cleanly.
         }
@@ -54,6 +59,10 @@ public final class FastInvoker {
         MC_METHOD_FIELD = methodF;
         MC_OWNER_FIELD = ownerF;
         MC_HAS_SELF_FIELD = hasSelfF;
+        MULTI_INVOKERS_FIELD = multiF;
+    }
+
+    private record MultiEntry(int size, FastCall[] calls) {
     }
 
     @FunctionalInterface
@@ -75,6 +84,45 @@ public final class FastInvoker {
             CACHE.put(invoker, fc);
         }
         return fc.call(frame, nargs);
+    }
+
+    /** Hook invoked at the start of {@code MultiLuaJavaInvoker.call(LuaCallFrame, int)}. */
+    @SuppressWarnings("unchecked")
+    public static int tryCallMulti(se.krka.kahlua.integration.expose.MultiLuaJavaInvoker multi,
+                                   LuaCallFrame frame, int nargs) {
+        if (CALLER_FIELD == null || MULTI_INVOKERS_FIELD == null) {
+            return SENTINEL_FALLBACK;
+        }
+        try {
+            java.util.List<LuaJavaInvoker> list = (java.util.List<LuaJavaInvoker>) MULTI_INVOKERS_FIELD.get(multi);
+            int size = list.size();
+            MultiEntry entry = MULTI_CACHE.get(multi);
+            if (entry == null || entry.size != size) {
+                FastCall[] calls = new FastCall[size];
+                for (int i = 0; i < size; i++) {
+                    LuaJavaInvoker inv = list.get(i);
+                    FastCall fc = CACHE.get(inv);
+                    if (fc == null) {
+                        fc = compile(inv);
+                        CACHE.put(inv, fc);
+                    }
+                    calls[i] = fc;
+                }
+                entry = new MultiEntry(size, calls);
+                MULTI_CACHE.put(multi, entry);
+            }
+            for (FastCall fc : entry.calls) {
+                if (fc != UNSUPPORTED) {
+                    int rc = fc.call(frame, nargs);
+                    if (rc >= 0) {
+                        return rc;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Fall through to stock MultiLuaJavaInvoker.call.
+        }
+        return SENTINEL_FALLBACK;
     }
 
     private static FastCall compile(LuaJavaInvoker invoker) {

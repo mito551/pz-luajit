@@ -1,6 +1,5 @@
 package pzluajit;
 
-import pzluajit.vm.LuaState;
 import se.krka.kahlua.converter.KahluaConverterManager;
 import se.krka.kahlua.integration.expose.LuaJavaClassExposer;
 import se.krka.kahlua.j2se.J2SEPlatform;
@@ -192,7 +191,8 @@ public final class BoundaryBench {
                 "local n = ...; local e = entity; local s = 0; for i = 1, n do s = s + e:overload(1, 2) end; return s", RUN_ITERS / 2);
 
         // Priority 4 baseline: Java -> Lua pcallVoid
-        bench("P4 Java->Lua pcallvoid(noop0)", RUN_ITERS / 2, () -> thread.pcallvoid(noop0));
+        Object[] emptyArgs = new Object[0];
+        bench("P4 Java->Lua pcallvoid(noop0)", RUN_ITERS / 2, () -> thread.pcallvoid(noop0, emptyArgs));
         bench("P4 Java->Lua pcallvoid(noop1, table)", RUN_ITERS / 2, () -> thread.pcallvoid(noop1, panel));
 
         // rawset

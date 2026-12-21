@@ -19,6 +19,7 @@ import java.lang.constant.MethodTypeDesc;
  */
 final class TierBTransformer {
     static final String LUA_JAVA_INVOKER = "se/krka/kahlua/integration/expose/LuaJavaInvoker";
+    static final String MULTI_LUA_JAVA_INVOKER = "se/krka/kahlua/integration/expose/MultiLuaJavaInvoker";
 
     private static final ClassDesc FAST_INVOKER = ClassDesc.of("pzluajit.vm.FastInvoker");
     private static final MethodTypeDesc TRY_CALL_DESC = MethodTypeDesc.of(
@@ -26,12 +27,25 @@ final class TierBTransformer {
             ClassDesc.of("se.krka.kahlua.integration.expose.LuaJavaInvoker"),
             ClassDesc.of("se.krka.kahlua.vm.LuaCallFrame"),
             ClassDesc.ofDescriptor("I"));
+    private static final MethodTypeDesc TRY_CALL_MULTI_DESC = MethodTypeDesc.of(
+            ClassDesc.ofDescriptor("I"),
+            ClassDesc.of("se.krka.kahlua.integration.expose.MultiLuaJavaInvoker"),
+            ClassDesc.of("se.krka.kahlua.vm.LuaCallFrame"),
+            ClassDesc.ofDescriptor("I"));
 
     private TierBTransformer() {
     }
 
     static byte[] transformIfTarget(String internalName, byte[] classBytes) {
-        if (!LUA_JAVA_INVOKER.equals(internalName)) {
+        String targetMethod;
+        MethodTypeDesc hookDesc;
+        if (LUA_JAVA_INVOKER.equals(internalName)) {
+            targetMethod = "tryCall";
+            hookDesc = TRY_CALL_DESC;
+        } else if (MULTI_LUA_JAVA_INVOKER.equals(internalName)) {
+            targetMethod = "tryCallMulti";
+            hookDesc = TRY_CALL_MULTI_DESC;
+        } else {
             return null;
         }
         try {
@@ -48,7 +62,7 @@ final class TierBTransformer {
                             cb.aload(0);
                             cb.aload(1);
                             cb.iload(2);
-                            cb.invokestatic(FAST_INVOKER, "tryCall", TRY_CALL_DESC);
+                            cb.invokestatic(FAST_INVOKER, targetMethod, hookDesc);
                             cb.dup();
                             cb.iflt(fallback);
                             cb.ireturn();
