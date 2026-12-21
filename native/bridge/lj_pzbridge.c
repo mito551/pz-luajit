@@ -1141,3 +1141,64 @@ LUA_API int32_t pz_trigger_batch(lua_State *L, const int32_t *fn_refs, int32_t c
   L->top = restorestack(L, saved_top);
   return 0;
 }
+
+/*
+** Priority 6: Fused table-method lookup + void(self) call in 1 FFM crossing.
+** Resolves table_ref[key_ref] over table __index chains without creating a LuaClosure proxy.
+** Returns: 0 = method absent (no-op), 1 = called & succeeded, 2 = Lua error (obj on stack),
+**         -1 = fallback (non-table __index, foreign table, or non-function value).
+*/
+LUA_API int32_t pz_call_method_void(lua_State *L, int32_t table_ref,
+                                    int32_t key_ref, int32_t self_ref)
+{
+  PzState *ps = pz_of(L);
+  global_State *g = G(L);
+  if (LJ_UNLIKELY(table_ref <= 0 || table_ref > ps->refs_used || !tvistab(&ps->refs[table_ref]) ||
+                  key_ref <= 0 || key_ref > ps->refs_used || !tvisstr(&ps->refs[key_ref]) ||
+                  self_ref <= 0 || self_ref > ps->refs_used)) {
+    return -1;
+  }
+  GCstr *ks = strV(&ps->refs[key_ref]);
+  GCstr *idx_name = mmname_str(g, MM_index);
+  GCtab *cur = tabV(&ps->refs[table_ref]);
+  cTValue *fn = NULL;
+
+  for (int hops = 0; hops < PZ_MAX_METATABLE_HOPS; hops++) {
+    if (LJ_UNLIKELY(cur->pz_proxy < 0)) {
+      return -1;
+    }
+    cTValue *v = lj_tab_getstr(cur, ks);
+    if (v && !tvisnil(v)) {
+      fn = v;
+      break;
+    }
+    GCtab *mt = tabref(cur->metatable);
+    if (!mt || (mt->nomm & (1u << MM_index))) {
+      return 0;
+    }
+    cTValue *mo = lj_meta_chain_getstr(mt, idx_name, MM_index);
+    if (!mo || tvisnil(mo)) {
+      return 0;
+    }
+    if (!tvistab(mo)) {
+      return -1;
+    }
+    cur = tabV(mo);
+  }
+  if (!fn || !tvisfunc(fn)) {
+    return -1;
+  }
+
+  ptrdiff_t saved_top = savestack(L, L->top);
+  lj_state_checkstack(L, 4);
+  int erridx = (int)(L->top - L->base) + 1;
+  copyTV(L, L->top++, &ps->errcap);
+  copyTV(L, L->top++, fn);
+  copyTV(L, L->top++, &ps->refs[self_ref]);
+  int status = lua_pcall(L, 1, 0, erridx);
+  if (LJ_LIKELY(status == LUA_OK)) {
+    L->top = restorestack(L, saved_top);
+    return 1;
+  }
+  return 2;
+}

@@ -432,6 +432,16 @@ public final class LuaTables {
         }
     }
 
+    /** Returns the pinned native string ref for {@code key}, interning it on first use. Caller holds lock. */
+    int pinnedKeyRef(MemorySegment l, String s) {
+        int slot = System.identityHashCode(s) & KEY_CACHE_MASK;
+        if (keyCacheStr[slot] == s) {
+            return keyCacheRef[slot];
+        }
+        pinKey(l, slot, s);
+        return keyCacheRef[slot];
+    }
+
     private void pinKey(MemorySegment l, int slot, String s) {
         int oldRef = keyCacheRef[slot];
         if (oldRef != 0) {

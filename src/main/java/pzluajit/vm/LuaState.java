@@ -561,6 +561,46 @@ public final class LuaState implements AutoCloseable {
         }
     }
 
+    /**
+     * Priority 6: Fused table-method lookup + void(self) call in 1 FFM crossing.
+     * Avoids double {@code tableget} and avoids wrapping the Lua closure into a Java proxy.
+     * Returns {@code true} if handled (absent or called), {@code false} to fall back to Java.
+     */
+    public boolean callTableMethodVoid(KahluaTable table, String key) {
+        if (!(table instanceof KahluaTableImpl t) || t.state != this || key == null) {
+            return false;
+        }
+        ThreadState ts = TLS.get();
+        LuaState prevEntered = enterFast(ts);
+        try {
+            MemorySegment l = activeOrMainL();
+            int keyRef = tables.pinnedKeyRef(l, key);
+            lastJavaThrowable = null;
+            int rc = LuaJit.pzCallMethodVoid(l, t.ref, keyRef, t.ref);
+            if (rc == 0 || rc == 1) {
+                return true;
+            }
+            if (rc == 2) {
+                Object errObj = Marshal.pop(l, this, -1);
+                LuaJit.pop(l, 2); // pop errObj + errcap
+                LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
+                KahluaThread kt = currentKahluaThread;
+                if (kt != null) {
+                    StringBuilder sb = kt.startErrorMessage();
+                    if (failure.message() != null) {
+                        sb.append(failure.message()).append('\n');
+                    }
+                    kt.doStacktraceProper();
+                    kt.flushErrorMessage();
+                }
+                return true;
+            }
+            return false;
+        } finally {
+            exitFast(ts, prevEntered);
+        }
+    }
+
     public Object pcallVoid(Object fn, Object a1, Object a2) {
         try (LuaScope s = enter()) {
             lastJavaThrowable = null;

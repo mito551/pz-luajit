@@ -230,6 +230,8 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_TRIGGER_BATCH = down("pz_trigger_batch",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_CALL_METHOD_VOID = down("pz_call_method_void",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
 
     private static final int SCRATCH_CAP = 4096;
 
@@ -982,6 +984,14 @@ public final class LuaJit {
                                      MemorySegment argRefs, int nargs) {
         try {
             return (int) PZ_TRIGGER_BATCH.invokeExact(l, fnRefs, count, argRefs, nargs);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzCallMethodVoid(MemorySegment l, int tableRef, int keyRef, int selfRef) {
+        try {
+            return (int) PZ_CALL_METHOD_VOID.invokeExact(l, tableRef, keyRef, selfRef);
         } catch (Throwable t) {
             throw wrap(t);
         }
