@@ -23,8 +23,10 @@ public final class ClassSwapper implements ClassFileTransformer {
         boolean systemLoader = loader == null || loader == ClassLoader.getSystemClassLoader();
         if (!systemLoader || name == null) return null;
         byte[] bytes = shadowBytes.get(name);
-        if (bytes == null) return null;
-        AgentLog.log("swapped " + name);
-        return bytes;
+        if (bytes != null) {
+            AgentLog.log("swapped " + name);
+            return bytes;
+        }
+        return TierBTransformer.transformIfTarget(name, original);
     }
 }
