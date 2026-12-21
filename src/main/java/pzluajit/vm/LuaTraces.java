@@ -214,7 +214,7 @@ final class LuaTraces {
                     int srcLen = buf.get(ValueLayout.JAVA_INT, off + LuaJit.PZ_FRAME_SRC_LEN_OFF);
                     long srcPtr = buf.get(ValueLayout.JAVA_LONG, off + LuaJit.PZ_FRAME_SRC_PTR_OFF);
                     String src = (srcLen > 0 && srcPtr != 0) ? LuaJit.readUtf8FromPtr(srcPtr, srcLen) : null;
-                    String file = src != null ? stripAt(src) : "?";
+                    String file = src != null ? shortSrc(src) : "?";
                     int lineNum = Math.max(lineOrId, 0);
                     if (name != null && !name.isEmpty()) {
                         sb.append(name).append(':').append(lineNum);
@@ -313,6 +313,29 @@ final class LuaTraces {
 
     static String stripAt(String src) {
         return src != null && src.startsWith("@") ? src.substring(1) : src;
+    }
+
+    /** Matches LuaJIT's luaO_chunkid (ar.short_src) for D7 parity on loadstring chunks without '@'. */
+    static String shortSrc(String src) {
+        if (src == null || src.isEmpty()) {
+            return "?";
+        }
+        char c0 = src.charAt(0);
+        if (c0 == '=') {
+            return src.length() > 60 ? src.substring(1, 60) : src.substring(1);
+        }
+        if (c0 == '@') {
+            String path = src.substring(1);
+            return path.length() > 59 ? "..." + path.substring(path.length() - 56) : path;
+        }
+        int nl = src.indexOf('\n');
+        boolean truncated = nl >= 0;
+        String first = truncated ? src.substring(0, nl) : src;
+        if (first.length() > 45) {
+            first = first.substring(0, 45);
+            truncated = true;
+        }
+        return "[string \"" + first + (truncated ? "..." : "") + "\"]";
     }
 
     private String extractMessage(KahluaTable frames) {

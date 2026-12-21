@@ -15,67 +15,91 @@ local nat = {
 	debug = debug, next = next,
 }
 local nat_type = nat.type
+local nat_select = nat.select
 local tabclear = require("table.clear")
 -- Private FFI handle captured BEFORE sandbox rebuild strips ffi from _G (Priority 5).
 local ffi = require("ffi")
-local c_leaf_0d = ffi.cast("double (*)(int32_t, const int32_t *)", leafPtrs[1])
-local c_leaf_1d = ffi.cast("double (*)(int32_t, const int32_t *, double)", leafPtrs[2])
-local c_leaf_2d = ffi.cast("double (*)(int32_t, const int32_t *, double, double)", leafPtrs[3])
-local c_leaf_4d = ffi.cast("double (*)(int32_t, const int32_t *, double, double, double, double)", leafPtrs[4])
-local c_leaf_0b = ffi.cast("int32_t (*)(int32_t, const int32_t *)", leafPtrs[5])
+local c_leaf_0d  = ffi.cast("double (*)(int32_t, const int32_t *)", leafPtrs[1])
+local c_leaf_1d  = ffi.cast("double (*)(int32_t, const int32_t *, double)", leafPtrs[2])
+local c_leaf_2d  = ffi.cast("double (*)(int32_t, const int32_t *, double, double)", leafPtrs[3])
+local c_leaf_4d  = ffi.cast("double (*)(int32_t, const int32_t *, double, double, double, double)", leafPtrs[4])
+local c_leaf_0b  = ffi.cast("int32_t (*)(int32_t, const int32_t *)", leafPtrs[5])
+local c_leaf_s1d = ffi.cast("double (*)(int32_t, double)", leafPtrs[6])
+local c_leaf_s2d = ffi.cast("double (*)(int32_t, double, double)", leafPtrs[7])
+local c_leaf_s3d = ffi.cast("double (*)(int32_t, double, double, double)", leafPtrs[8])
 
 -- Leaf wrapper factories: stay 100% inside LuaJIT traces (zero NYI C-call aborts).
--- Deopt to fb(...) on non-userdata, wrong arg types, extra args, NaN, or Java exceptions.
+-- Uses select("#", ...) so explicit nil args (e.g. obj:getX(nil)) and >2 extra args
+-- deopt cleanly to fb(...) with zero lost arguments.
 local function mkleaf(kind, leafId, fb)
 	if kind == 0 then
-		return function(self, x, y)
-			if x == nil and y == nil and nat_type(self) == "userdata" then
+		return function(self, ...)
+			if nat_select("#", ...) == 0 and nat_type(self) == "userdata" then
 				local r = c_leaf_0d(leafId, self)
 				if r == r then return r end
 			end
-			if y ~= nil then return fb(self, x, y) end
-			if x ~= nil then return fb(self, x) end
-			return fb(self)
+			return fb(self, ...)
 		end
 	elseif kind == 1 then
-		return function(self, a0, x)
-			if x == nil and nat_type(self) == "userdata" and nat_type(a0) == "number" then
+		return function(self, a0, ...)
+			if nat_select("#", ...) == 0 and nat_type(self) == "userdata" and nat_type(a0) == "number" then
 				local r = c_leaf_1d(leafId, self, a0)
 				if r == r then return r end
 			end
-			if x == nil then return fb(self, a0) end
-			return fb(self, a0, x)
+			return fb(self, a0, ...)
 		end
 	elseif kind == 2 then
-		return function(self, a0, a1, x)
-			if x == nil and nat_type(self) == "userdata" and nat_type(a0) == "number" and nat_type(a1) == "number" then
+		return function(self, a0, a1, ...)
+			if nat_select("#", ...) == 0 and nat_type(self) == "userdata"
+				and nat_type(a0) == "number" and nat_type(a1) == "number" then
 				local r = c_leaf_2d(leafId, self, a0, a1)
 				if r == r then return r end
 			end
-			if x == nil then return fb(self, a0, a1) end
-			return fb(self, a0, a1, x)
+			return fb(self, a0, a1, ...)
 		end
 	elseif kind == 4 then
-		return function(self, a0, a1, a2, a3, x)
-			if x == nil and nat_type(self) == "userdata"
+		return function(self, a0, a1, a2, a3, ...)
+			if nat_select("#", ...) == 0 and nat_type(self) == "userdata"
 				and nat_type(a0) == "number" and nat_type(a1) == "number"
 				and nat_type(a2) == "number" and nat_type(a3) == "number" then
 				local r = c_leaf_4d(leafId, self, a0, a1, a2, a3)
 				if r == r then return r end
 			end
-			if x == nil then return fb(self, a0, a1, a2, a3) end
-			return fb(self, a0, a1, a2, a3, x)
+			return fb(self, a0, a1, a2, a3, ...)
 		end
 	elseif kind == 5 then
-		return function(self, x, y)
-			if x == nil and y == nil and nat_type(self) == "userdata" then
+		return function(self, ...)
+			if nat_select("#", ...) == 0 and nat_type(self) == "userdata" then
 				local r = c_leaf_0b(leafId, self)
 				if r == 1 then return true end
 				if r == 0 then return false end
 			end
-			if y ~= nil then return fb(self, x, y) end
-			if x ~= nil then return fb(self, x) end
-			return fb(self)
+			return fb(self, ...)
+		end
+	elseif kind == 6 then
+		return function(a0, ...)
+			if nat_select("#", ...) == 0 and nat_type(a0) == "number" then
+				local r = c_leaf_s1d(leafId, a0)
+				if r == r then return r end
+			end
+			return fb(a0, ...)
+		end
+	elseif kind == 7 then
+		return function(a0, a1, ...)
+			if nat_select("#", ...) == 0 and nat_type(a0) == "number" and nat_type(a1) == "number" then
+				local r = c_leaf_s2d(leafId, a0, a1)
+				if r == r then return r end
+			end
+			return fb(a0, a1, ...)
+		end
+	elseif kind == 8 then
+		return function(a0, a1, a2, ...)
+			if nat_select("#", ...) == 0 and nat_type(a0) == "number"
+				and nat_type(a1) == "number" and nat_type(a2) == "number" then
+				local r = c_leaf_s3d(leafId, a0, a1, a2)
+				if r == r then return r end
+			end
+			return fb(a0, a1, a2, ...)
 		end
 	end
 	return fb
@@ -86,7 +110,6 @@ local nat_getmetatable = nat.getmetatable
 local nat_pairs = nat.pairs
 local nat_ipairs = nat.ipairs
 local nat_next = nat.next
-local nat_select = nat.select
 local nat_sub = nat.string.sub
 local nat_byte = nat.string.byte
 local nat_find = nat.string.find

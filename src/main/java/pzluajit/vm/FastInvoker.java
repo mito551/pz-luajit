@@ -18,13 +18,13 @@ import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 import static java.lang.classfile.ClassFile.*;
 
@@ -32,23 +32,22 @@ import static java.lang.classfile.ClassFile.*;
  * Priority 2 general bytecode-generated dispatcher for {@link LuaJavaInvoker} and
  * {@link MultiLuaJavaInvoker} using JDK 25 {@code java.lang.classfile} hidden classes.
  *
- * <p>Compiles each hot {@link MethodCaller} (instance, static, or bound-owner) and
- * {@link ConstructorCaller} (up to 16 arguments, arbitrary primitive / boxed / String /
- * reference / void signatures) into a tiny nestmate hidden class that emits direct
- * {@code invokevirtual}/{@code invokestatic}/{@code invokeinterface}/{@code invokespecial}
- * bytecode, reads unboxed primitives straight from {@link LuaCallFrame}'s native
- * {@code PzCallFrame} staging buffer, and honors {@link KahluaConverterManager},
- * {@code MethodCaller} exception swallowing, and 0-arg extra-argument tolerance.
- *
- * <p>Returns {@code >= 0} (Lua result count) when handled, or {@code -1} to fall back
- * cleanly to stock {@link LuaJavaInvoker#call(LuaCallFrame, int)}.
+ * <p>Uses weak-key identity caches (preventing JVM-lifetime retention of invokers,
+ * converter managers, and bound owners), tracks {@link KahluaConverterManager} mutations
+ * via a version counter, and preserves exact {@link MultiLuaJavaInvoker} 3-tier overload
+ * priority (Pass 1 exact reference match &rarr; Pass 2 primitive match &rarr; Pass 3 stock
+ * converter fallback).
  */
 public final class FastInvoker {
     private static final int SENTINEL_FALLBACK = -1;
     private static final FastCall UNSUPPORTED = (frame, nargs) -> SENTINEL_FALLBACK;
 
-    private static final Map<LuaJavaInvoker, FastCall> CACHE = new ConcurrentHashMap<>();
-    private static final Map<MultiLuaJavaInvoker, MultiEntry> MULTI_CACHE = new ConcurrentHashMap<>();
+    private static final WeakIdentityCache<LuaJavaInvoker, CompiledInvoker> CACHE = new WeakIdentityCache<>();
+    private static final WeakIdentityCache<MultiLuaJavaInvoker, MultiEntry> MULTI_CACHE = new WeakIdentityCache<>();
+
+    private static volatile int converterVersion;
+    private static volatile boolean customLuaConverters;
+    private static volatile boolean customBaseJavaConverters;
 
     private static final Field CALLER_FIELD;
     private static final Field MANAGER_FIELD;
@@ -130,7 +129,25 @@ public final class FastInvoker {
         MULTI_INVOKERS_FIELD = multiF;
     }
 
-    private record MultiEntry(int size, FastCall[] calls) {
+    private record CompiledInvoker(
+            FastCall call,
+            int expectedNargs,
+            boolean tolerates1Extra,
+            boolean hasPrimitiveParam,
+            int version) {
+        boolean matchesArity(int nargs) {
+            return nargs == expectedNargs || (tolerates1Extra && nargs == 1);
+        }
+    }
+
+    private static final CompiledInvoker UNSUPPORTED_ENTRY =
+            new CompiledInvoker(UNSUPPORTED, -1, false, false, -1);
+
+    private record MultiEntry(
+            int size,
+            int version,
+            CompiledInvoker[] exactPass,
+            CompiledInvoker[] primPass) {
     }
 
     /** Public nestmate contract implemented by every generated hidden invoker class. */
@@ -139,54 +156,198 @@ public final class FastInvoker {
         int call(LuaCallFrame frame, int nargs);
     }
 
+    /** Lock-free-read weak-key identity map preventing JVM-lifetime retention of invokers. */
+    private static final class WeakIdentityCache<K, V> {
+        private static final class Entry<K, V> extends WeakReference<K> {
+            final int hash;
+            final V value;
+            Entry(K key, int hash, V value) {
+                super(key);
+                this.hash = hash;
+                this.value = value;
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private volatile Entry<K, V>[] table = new Entry[128];
+        private int size;
+
+        V get(K key) {
+            Entry<K, V>[] tab = this.table;
+            int mask = tab.length - 1;
+            int h = mix(System.identityHashCode(key));
+            for (int i = h & mask; ; i = (i + 1) & mask) {
+                Entry<K, V> e = tab[i];
+                if (e == null) {
+                    return null;
+                }
+                if (e.hash == h && e.get() == key) {
+                    return e.value;
+                }
+            }
+        }
+
+        synchronized void put(K key, V value) {
+            Entry<K, V>[] tab = this.table;
+            if ((size + 1) * 2 >= tab.length) {
+                rehash();
+                tab = this.table;
+            }
+            int mask = tab.length - 1;
+            int h = mix(System.identityHashCode(key));
+            int firstDead = -1;
+            for (int i = h & mask; ; i = (i + 1) & mask) {
+                Entry<K, V> e = tab[i];
+                if (e == null) {
+                    int target = firstDead >= 0 ? firstDead : i;
+                    tab[target] = new Entry<>(key, h, value);
+                    if (firstDead < 0) {
+                        size++;
+                    }
+                    return;
+                }
+                K k = e.get();
+                if (k == key) {
+                    tab[i] = new Entry<>(key, h, value);
+                    return;
+                }
+                if (k == null && firstDead < 0) {
+                    firstDead = i;
+                }
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        synchronized void clear() {
+            this.table = new Entry[128];
+            this.size = 0;
+        }
+
+        @SuppressWarnings("unchecked")
+        private void rehash() {
+            Entry<K, V>[] old = this.table;
+            int live = 0;
+            for (Entry<K, V> e : old) {
+                if (e != null && e.get() != null) {
+                    live++;
+                }
+            }
+            int newCap = old.length;
+            while (live * 3 >= newCap) {
+                newCap <<= 1;
+            }
+            Entry<K, V>[] next = new Entry[newCap];
+            int mask = newCap - 1;
+            int count = 0;
+            for (Entry<K, V> e : old) {
+                if (e != null && e.get() != null) {
+                    int i = e.hash & mask;
+                    while (next[i] != null) {
+                        i = (i + 1) & mask;
+                    }
+                    next[i] = e;
+                    count++;
+                }
+            }
+            this.table = next;
+            this.size = count;
+        }
+
+        private static int mix(int h) {
+            h ^= (h >>> 16);
+            return h;
+        }
+    }
+
     private FastInvoker() {
+    }
+
+    // ---- Converter registry version hooks (Tier-B on KahluaConverterManager) ----
+
+    public static void onLuaConverterAdded(Object converter) {
+        if (converter != null && !isStockConverter(converter)) {
+            customLuaConverters = true;
+        }
+        converterVersion++;
+        CACHE.clear();
+        MULTI_CACHE.clear();
+    }
+
+    public static void onJavaConverterAdded(Object converter) {
+        if (converter != null && !isStockConverter(converter)) {
+            customBaseJavaConverters = true;
+        }
+        converterVersion++;
+        CACHE.clear();
+        MULTI_CACHE.clear();
+    }
+
+    static boolean hasCustomBaseJavaConverters() {
+        return customBaseJavaConverters;
+    }
+
+    private static boolean isStockConverter(Object converter) {
+        String name = converter.getClass().getName();
+        return name.startsWith("zombie.Lua.KahluaNumberConverter")
+                || name.startsWith("zombie.Lua.KahluaArrayConverter")
+                || name.startsWith("se.krka.kahlua.converter.");
     }
 
     /** Hook invoked at the start of {@code LuaJavaInvoker.call(LuaCallFrame, int)}. */
     public static int tryCall(LuaJavaInvoker invoker, LuaCallFrame frame, int nargs) {
-        if (CALLER_FIELD == null) {
+        if (CALLER_FIELD == null || customLuaConverters) {
             return SENTINEL_FALLBACK;
         }
-        FastCall fc = CACHE.get(invoker);
-        if (fc == null) {
-            fc = compile(invoker);
-            CACHE.put(invoker, fc);
+        int ver = converterVersion;
+        CompiledInvoker ci = CACHE.get(invoker);
+        if (ci == null || ci.version != ver) {
+            ci = compile(invoker, ver);
+            CACHE.put(invoker, ci);
         }
-        return fc.call(frame, nargs);
+        return ci.call.call(frame, nargs);
     }
 
-    /** Hook invoked at the start of {@code MultiLuaJavaInvoker.call(LuaCallFrame, int)}. */
+    /**
+     * Hook invoked at the start of {@code MultiLuaJavaInvoker.call(LuaCallFrame, int)}.
+     * Preserves Kahlua's exact 3-tier overload priority:
+     * Pass 1 (exact non-primitive matches) &rarr; Pass 2 (primitive matches) &rarr; Pass 3 (stock fallback).
+     */
     @SuppressWarnings("unchecked")
     public static int tryCallMulti(MultiLuaJavaInvoker multi, LuaCallFrame frame, int nargs) {
-        if (CALLER_FIELD == null || MULTI_INVOKERS_FIELD == null) {
+        if (CALLER_FIELD == null || MULTI_INVOKERS_FIELD == null || customLuaConverters) {
             return SENTINEL_FALLBACK;
         }
         try {
             List<LuaJavaInvoker> list = (List<LuaJavaInvoker>) MULTI_INVOKERS_FIELD.get(multi);
             int size = list.size();
+            int ver = converterVersion;
             MultiEntry entry = MULTI_CACHE.get(multi);
-            if (entry == null || entry.size != size) {
-                FastCall[] calls = new FastCall[size];
-                for (int i = 0; i < size; i++) {
-                    LuaJavaInvoker inv = list.get(i);
-                    FastCall fc = CACHE.get(inv);
-                    if (fc == null) {
-                        fc = compile(inv);
-                        CACHE.put(inv, fc);
-                    }
-                    calls[i] = fc;
-                }
-                entry = new MultiEntry(size, calls);
+            if (entry == null || entry.size != size || entry.version != ver) {
+                entry = buildMultiEntry(list, size, ver);
                 MULTI_CACHE.put(multi, entry);
             }
-            for (FastCall fc : entry.calls) {
-                if (fc == UNSUPPORTED) {
-                    // Never skip an earlier unsupported overload: preserve exact vanilla resolution order.
+            // Pass 1: exact reference matches (no primitive narrowing)
+            for (CompiledInvoker ci : entry.exactPass) {
+                if (ci.call == UNSUPPORTED) {
                     return SENTINEL_FALLBACK;
                 }
-                int rc = fc.call(frame, nargs);
-                if (rc >= 0) {
-                    return rc;
+                if (ci.matchesArity(nargs)) {
+                    int rc = ci.call.call(frame, nargs);
+                    if (rc >= 0) {
+                        return rc;
+                    }
+                }
+            }
+            // Pass 2: primitive/number/bool matches
+            for (CompiledInvoker ci : entry.primPass) {
+                if (ci.call == UNSUPPORTED) {
+                    return SENTINEL_FALLBACK;
+                }
+                if (ci.matchesArity(nargs)) {
+                    int rc = ci.call.call(frame, nargs);
+                    if (rc >= 0) {
+                        return rc;
+                    }
                 }
             }
         } catch (Throwable ignored) {
@@ -195,34 +356,49 @@ public final class FastInvoker {
         return SENTINEL_FALLBACK;
     }
 
-    /** Diagnostic/test helper: returns whether {@code invoker} compiled to a bytecode fast path. */
-    static boolean isCompiled(LuaJavaInvoker invoker) {
-        FastCall fc = CACHE.get(invoker);
-        if (fc == null) {
-            fc = compile(invoker);
-            CACHE.put(invoker, fc);
+    private static MultiEntry buildMultiEntry(List<LuaJavaInvoker> list, int size, int ver) {
+        List<CompiledInvoker> exact = new ArrayList<>(size);
+        List<CompiledInvoker> prim = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            LuaJavaInvoker inv = list.get(i);
+            CompiledInvoker ci = CACHE.get(inv);
+            if (ci == null || ci.version != ver) {
+                ci = compile(inv, ver);
+                CACHE.put(inv, ci);
+            }
+            if (ci.call == UNSUPPORTED) {
+                // Any unsupported overload must block later overloads in both passes so stock runs.
+                exact.add(ci);
+                prim.add(ci);
+            } else if (!ci.hasPrimitiveParam) {
+                exact.add(ci);
+            } else {
+                prim.add(ci);
+            }
         }
-        return fc != UNSUPPORTED;
+        return new MultiEntry(size, ver,
+                exact.toArray(new CompiledInvoker[0]),
+                prim.toArray(new CompiledInvoker[0]));
     }
 
-    private static FastCall compile(LuaJavaInvoker invoker) {
+    private static CompiledInvoker compile(LuaJavaInvoker invoker, int ver) {
         try {
             Object caller = CALLER_FIELD.get(invoker);
             KahluaConverterManager manager = (KahluaConverterManager) MANAGER_FIELD.get(invoker);
             if (manager == null) {
-                return UNSUPPORTED;
+                return unsupported(ver);
             }
             if (caller instanceof MethodCaller mc) {
                 if (mc.needsMultipleReturnValues()) {
-                    return UNSUPPORTED;
+                    return unsupported(ver);
                 }
                 Method method = (Method) MC_METHOD_FIELD.get(mc);
                 if (method.isVarArgs()) {
-                    return UNSUPPORTED;
+                    return unsupported(ver);
                 }
                 Class<?> declCls = method.getDeclaringClass();
                 if (!Modifier.isPublic(declCls.getModifiers()) || !Modifier.isPublic(method.getModifiers())) {
-                    return UNSUPPORTED;
+                    return unsupported(ver);
                 }
                 Class<?>[] params = method.getParameterTypes();
                 Class<?> ret = method.getReturnType();
@@ -230,35 +406,54 @@ public final class FastInvoker {
                 boolean isStatic = Modifier.isStatic(method.getModifiers());
                 Object boundOwner = (!hasSelf && !isStatic) ? MC_OWNER_FIELD.get(mc) : null;
                 if (!hasSelf && !isStatic && !declCls.isInstance(boundOwner)) {
-                    return UNSUPPORTED;
+                    return unsupported(ver);
                 }
                 if (!canGenerate(declCls, params, ret, hasSelf, manager)) {
-                    return UNSUPPORTED;
+                    return unsupported(ver);
                 }
-                return generateHiddenInvoker(declCls, method.getName(), params, ret,
+                FastCall fc = generateHiddenInvoker(declCls, method.getName(), params, ret,
                         hasSelf, isStatic, false, manager, boundOwner);
+                int expected = (hasSelf ? 1 : 0) + params.length;
+                return new CompiledInvoker(fc, expected, !hasSelf && params.length == 0,
+                        hasAnyPrimitiveOrBoxedNumeric(params), ver);
             }
             if (caller instanceof ConstructorCaller cc) {
                 Constructor<?> ctor = (Constructor<?>) CC_CTOR_FIELD.get(cc);
                 if (ctor.isVarArgs()) {
-                    return UNSUPPORTED;
+                    return unsupported(ver);
                 }
                 Class<?> declCls = ctor.getDeclaringClass();
                 if (!Modifier.isPublic(declCls.getModifiers()) || !Modifier.isPublic(ctor.getModifiers())
                         || Modifier.isAbstract(declCls.getModifiers())) {
-                    return UNSUPPORTED;
+                    return unsupported(ver);
                 }
                 Class<?>[] params = ctor.getParameterTypes();
                 if (!canGenerate(declCls, params, declCls, false, manager)) {
-                    return UNSUPPORTED;
+                    return unsupported(ver);
                 }
-                return generateHiddenInvoker(declCls, "<init>", params, declCls,
+                FastCall fc = generateHiddenInvoker(declCls, "<init>", params, declCls,
                         false, false, true, manager, null);
+                return new CompiledInvoker(fc, params.length, params.length == 0,
+                        hasAnyPrimitiveOrBoxedNumeric(params), ver);
             }
-            return UNSUPPORTED;
+            return unsupported(ver);
         } catch (Throwable ignored) {
-            return UNSUPPORTED;
+            return unsupported(ver);
         }
+    }
+
+    private static CompiledInvoker unsupported(int ver) {
+        return new CompiledInvoker(UNSUPPORTED, -1, false, false, ver);
+    }
+
+    /** True if any parameter requires Pass-2 primitive/narrowed numeric matching rather than Pass-1 exact isInstance. */
+    private static boolean hasAnyPrimitiveOrBoxedNumeric(Class<?>[] params) {
+        for (Class<?> p : params) {
+            if (p.isPrimitive() || isNonDoubleNumeric(p)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean canGenerate(Class<?> declCls, Class<?>[] params, Class<?> ret,
@@ -267,16 +462,16 @@ public final class FastInvoker {
         if (totalArgs > LuaJit.PZ_MAX_INLINE_ARGS) {
             return false;
         }
-        if (!isVisibleClass(declCls) || !isVisibleClass(ret)) {
+        if (ret == char.class || ret == Character.class) {
             return false;
         }
-        if (ret == char.class || ret == Character.class) {
+        if (!isVisibleClass(declCls) || !isVisibleClass(ret)) {
             return false;
         }
         boolean needsNumConv = isNonDoubleNumeric(ret);
         for (Class<?> p : params) {
             if (p == char.class || p == Character.class) {
-                return false; // Kahlua char conversion is rare; defer to stock.
+                return false;
             }
             if (!isVisibleClass(p)) {
                 return false;
@@ -286,7 +481,6 @@ public final class FastInvoker {
             }
         }
         if (needsNumConv && !(manager.fromLuaToJava(1.0d, int.class) instanceof Integer)) {
-            // Standalone unit test without KahluaNumberConverter installed.
             return false;
         }
         return true;
@@ -342,7 +536,6 @@ public final class FastInvoker {
             clb.withField("manager", CD_MANAGER, ACC_PRIVATE | ACC_FINAL);
             clb.withField("owner", ConstantDescs.CD_Object, ACC_PRIVATE | ACC_FINAL);
 
-            // Constructor: (KahluaConverterManager, Object) -> void
             clb.withMethodBody(ConstantDescs.INIT_NAME, MTD_CTOR, ACC_PUBLIC, cb -> {
                 cb.aload(0);
                 cb.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void);
@@ -355,10 +548,8 @@ public final class FastInvoker {
                 cb.return_();
             });
 
-            // public int call(LuaCallFrame frame, int nargs)
-            clb.withMethodBody("call", MTD_CALL, ACC_PUBLIC, cb -> {
-                emitCallBody(cb, declCls, declDesc, memberName, targetMtd, params, ret, hasSelf, isStatic, isCtor);
-            });
+            clb.withMethodBody("call", MTD_CALL, ACC_PUBLIC, cb ->
+                    emitCallBody(cb, declCls, declDesc, memberName, targetMtd, params, ret, hasSelf, isStatic, isCtor));
         });
 
         MethodHandles.Lookup hidden = LOOKUP.defineHiddenClass(bytes, true, MethodHandles.Lookup.ClassOption.NESTMATE);
@@ -379,10 +570,7 @@ public final class FastInvoker {
             boolean isStatic,
             boolean isCtor) {
         int nextSlot = 3; // 0=this, 1=frame, 2=nargs
-        int selfSlot = -1;
-        if (hasSelf) {
-            selfSlot = nextSlot++;
-        }
+        int selfSlot = hasSelf ? nextSlot++ : -1;
         int[] argSlots = new int[params.length];
         for (int i = 0; i < params.length; i++) {
             argSlots[i] = nextSlot;
@@ -390,11 +578,9 @@ public final class FastInvoker {
         }
         int retSlot = (ret != void.class) ? nextSlot : -1;
 
-        // 1. Arity check
         int expectedNargs = (hasSelf ? 1 : 0) + params.length;
         Label arityOk = cb.newLabel();
         if (!hasSelf && params.length == 0) {
-            // Vanilla Kahlua tolerates 0 or 1 arg on 0-arg non-self calls.
             cb.iload(2);
             cb.ifeq(arityOk);
             cb.iload(2);
@@ -411,7 +597,6 @@ public final class FastInvoker {
         }
         cb.labelBinding(arityOk);
 
-        // 2. Receiver check (hasSelf)
         if (hasSelf) {
             Label selfOk = cb.newLabel();
             cb.aload(1);
@@ -428,13 +613,11 @@ public final class FastInvoker {
             cb.astore(selfSlot);
         }
 
-        // 3. Decode arguments
         int argOffset = hasSelf ? 1 : 0;
         for (int i = 0; i < params.length; i++) {
             emitDecodeArg(cb, params[i], argOffset + i, argSlots[i]);
         }
 
-        // 4. Invoke target inside try/catch matching MethodCaller (swallow) or ConstructorCaller (rethrow)
         int finalSelfSlot = selfSlot;
         int finalRetSlot = retSlot;
         cb.trying(tryB -> {
@@ -474,7 +657,6 @@ public final class FastInvoker {
             }
         }));
 
-        // 5. Push return value onto LuaCallFrame
         emitPushReturn(cb, ret, retSlot);
     }
 
@@ -492,26 +674,8 @@ public final class FastInvoker {
             cb.aload(1);
             emitIntConst(cb, luaIdx);
             cb.invokevirtual(CD_FRAME, "getArgDouble", MTD_FRAME_DOUBLE);
-            if (p == double.class) {
-                cb.dstore(slot);
-            } else if (p == float.class) {
-                cb.d2f();
-                cb.fstore(slot);
-            } else if (p == int.class) {
-                cb.d2i();
-                cb.istore(slot);
-            } else if (p == long.class) {
-                cb.d2l();
-                cb.lstore(slot);
-            } else if (p == short.class) {
-                cb.d2i();
-                cb.i2s();
-                cb.istore(slot);
-            } else {
-                cb.d2i();
-                cb.i2b();
-                cb.istore(slot);
-            }
+            emitNarrowFromDouble(cb, p);
+            emitStoreLocal(cb, p, slot);
             return;
         }
         if (p == boolean.class) {
@@ -530,7 +694,8 @@ public final class FastInvoker {
             cb.istore(slot);
             return;
         }
-        if (p == Double.class || p == Float.class || p == Integer.class || p == Long.class || p == Short.class || p == Byte.class) {
+        Class<?> unboxed = unboxedNumericOf(p);
+        if (unboxed != null) {
             Label notNil = cb.newLabel();
             Label isNum = cb.newLabel();
             Label done = cb.newLabel();
@@ -538,7 +703,7 @@ public final class FastInvoker {
             emitIntConst(cb, luaIdx);
             cb.invokevirtual(CD_FRAME, "getArgTag", MTD_FRAME_TAG);
             cb.dup();
-            cb.ifne(notNil); // PZ_TAG_NIL == 0
+            cb.ifne(notNil);
             cb.pop();
             cb.aconst_null();
             cb.goto_(done);
@@ -551,27 +716,9 @@ public final class FastInvoker {
             cb.aload(1);
             emitIntConst(cb, luaIdx);
             cb.invokevirtual(CD_FRAME, "getArgDouble", MTD_FRAME_DOUBLE);
+            emitNarrowFromDouble(cb, unboxed);
             ClassDesc boxDesc = descOf(p);
-            if (p == Double.class) {
-                cb.invokestatic(boxDesc, "valueOf", MethodTypeDesc.of(boxDesc, ConstantDescs.CD_double));
-            } else if (p == Float.class) {
-                cb.d2f();
-                cb.invokestatic(boxDesc, "valueOf", MethodTypeDesc.of(boxDesc, ConstantDescs.CD_float));
-            } else if (p == Integer.class) {
-                cb.d2i();
-                cb.invokestatic(boxDesc, "valueOf", MethodTypeDesc.of(boxDesc, ConstantDescs.CD_int));
-            } else if (p == Long.class) {
-                cb.d2l();
-                cb.invokestatic(boxDesc, "valueOf", MethodTypeDesc.of(boxDesc, ConstantDescs.CD_long));
-            } else if (p == Short.class) {
-                cb.d2i();
-                cb.i2s();
-                cb.invokestatic(boxDesc, "valueOf", MethodTypeDesc.of(boxDesc, ConstantDescs.CD_short));
-            } else {
-                cb.d2i();
-                cb.i2b();
-                cb.invokestatic(boxDesc, "valueOf", MethodTypeDesc.of(boxDesc, ConstantDescs.CD_byte));
-            }
+            cb.invokestatic(boxDesc, "valueOf", MethodTypeDesc.of(boxDesc, descOf(unboxed)));
             cb.labelBinding(done);
             cb.astore(slot);
             return;
@@ -602,7 +749,6 @@ public final class FastInvoker {
             cb.astore(slot);
             return;
         }
-        // Arbitrary reference type (String, KahluaTable, Object, PZ game classes, interfaces, arrays)
         cb.aload(1);
         emitIntConst(cb, luaIdx);
         cb.invokevirtual(CD_FRAME, "get", MTD_FRAME_GET);
@@ -623,39 +769,37 @@ public final class FastInvoker {
         cb.astore(slot);
     }
 
+    private static Class<?> unboxedNumericOf(Class<?> p) {
+        if (p == Double.class) return double.class;
+        if (p == Float.class) return float.class;
+        if (p == Integer.class) return int.class;
+        if (p == Long.class) return long.class;
+        if (p == Short.class) return short.class;
+        if (p == Byte.class) return byte.class;
+        return null;
+    }
+
+    private static void emitNarrowFromDouble(CodeBuilder cb, Class<?> prim) {
+        if (prim == float.class) cb.d2f();
+        else if (prim == int.class) cb.d2i();
+        else if (prim == long.class) cb.d2l();
+        else if (prim == short.class) { cb.d2i(); cb.i2s(); }
+        else if (prim == byte.class) { cb.d2i(); cb.i2b(); }
+    }
+
     private static void emitPushReturn(CodeBuilder cb, Class<?> ret, int retSlot) {
         if (ret == void.class) {
             cb.iconst_0();
             cb.ireturn();
             return;
         }
-        if (ret == double.class) {
+        if (ret == double.class || ret == float.class || ret == int.class
+                || ret == short.class || ret == byte.class || ret == long.class) {
             cb.aload(1);
-            cb.dload(retSlot);
-            cb.invokevirtual(CD_FRAME, "pushDouble", MTD_PUSH_DOUBLE);
-            cb.ireturn();
-            return;
-        }
-        if (ret == float.class) {
-            cb.aload(1);
-            cb.fload(retSlot);
-            cb.f2d();
-            cb.invokevirtual(CD_FRAME, "pushDouble", MTD_PUSH_DOUBLE);
-            cb.ireturn();
-            return;
-        }
-        if (ret == int.class || ret == short.class || ret == byte.class) {
-            cb.aload(1);
-            cb.iload(retSlot);
-            cb.i2d();
-            cb.invokevirtual(CD_FRAME, "pushDouble", MTD_PUSH_DOUBLE);
-            cb.ireturn();
-            return;
-        }
-        if (ret == long.class) {
-            cb.aload(1);
-            cb.lload(retSlot);
-            cb.l2d();
+            emitLoadLocal(cb, ret, retSlot);
+            if (ret == float.class) cb.f2d();
+            else if (ret == long.class) cb.l2d();
+            else if (ret != double.class) cb.i2d();
             cb.invokevirtual(CD_FRAME, "pushDouble", MTD_PUSH_DOUBLE);
             cb.ireturn();
             return;
@@ -667,8 +811,7 @@ public final class FastInvoker {
             cb.ireturn();
             return;
         }
-        if (ret == Double.class || ret == Float.class || ret == Integer.class
-                || ret == Long.class || ret == Short.class || ret == Byte.class) {
+        if (unboxedNumericOf(ret) != null) {
             cb.aload(1);
             cb.aload(retSlot);
             cb.invokestatic(CD_FAST_INVOKER, "pushBoxedNumber", MTD_PUSH_BOXED_NUM);
@@ -737,14 +880,10 @@ public final class FastInvoker {
         if (v == null) {
             return frame.pushNil();
         }
-        if (v instanceof Double d) {
-            return frame.pushDouble(d);
-        }
-        if (v instanceof Boolean b) {
-            return frame.pushBoolean(b);
-        }
-        if (v instanceof String || v instanceof KahluaTable) {
-            return frame.push(v);
+        if (!customBaseJavaConverters) {
+            if (v instanceof Double d) return frame.pushDouble(d);
+            if (v instanceof Boolean b) return frame.pushBoolean(b);
+            if (v instanceof String || v instanceof KahluaTable) return frame.push(v);
         }
         return frame.push(manager.fromJavaToLua(v));
     }

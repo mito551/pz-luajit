@@ -11,9 +11,7 @@ import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
@@ -38,8 +36,11 @@ final class CrossHeapRegistry {
 
     private final LuaState state;
 
-    // Java -> Lua handles (primitive arrays for zero Integer boxing on generation/freelist)
-    private final Map<Object, Integer> objectToId = new IdentityHashMap<>();
+    // Java -> Lua handles: open-addressed identity hash table (zero Integer boxing)
+    private static final int INITIAL_MAP_CAP = 256;
+    private Object[] idKeys = new Object[INITIAL_MAP_CAP];
+    private int[] idVals = new int[INITIAL_MAP_CAP];
+    private int liveHandles;
     private final List<Object> idToObject = new ArrayList<>();
     private int[] handleGenerations = new int[256];
     private int[] handleFreeIds = new int[64];
@@ -72,8 +73,8 @@ final class CrossHeapRegistry {
     // ---- Java -> Lua handles (caller holds state.lock) ----
 
     int putHandle(Object o) {
-        Integer existing = objectToId.get(o);
-        if (existing != null) {
+        int existing = findHandleId(o);
+        if (existing >= 0) {
             return existing;
         }
         int id;
@@ -89,8 +90,98 @@ final class CrossHeapRegistry {
             }
             handleGenerations[id] = 1;
         }
-        objectToId.put(o, id);
+        insertHandleId(o, id);
         return id;
+    }
+
+    private int findHandleId(Object o) {
+        Object[] keys = idKeys;
+        int mask = keys.length - 1;
+        int idx = identitySlot(o, mask);
+        while (true) {
+            Object k = keys[idx];
+            if (k == o) {
+                return idVals[idx];
+            }
+            if (k == null) {
+                return -1;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    private void insertHandleId(Object o, int id) {
+        if ((liveHandles + 1) * 2 >= idKeys.length) {
+            rehashHandles();
+        }
+        Object[] keys = idKeys;
+        int mask = keys.length - 1;
+        int idx = identitySlot(o, mask);
+        while (keys[idx] != null) {
+            idx = (idx + 1) & mask;
+        }
+        keys[idx] = o;
+        idVals[idx] = id;
+        liveHandles++;
+    }
+
+    private void removeHandleId(Object o, int expectedId) {
+        Object[] keys = idKeys;
+        int[] vals = idVals;
+        int mask = keys.length - 1;
+        int idx = identitySlot(o, mask);
+        while (true) {
+            Object k = keys[idx];
+            if (k == null) {
+                return;
+            }
+            if (k == o) {
+                if (vals[idx] != expectedId) {
+                    return;
+                }
+                liveHandles--;
+                // Backward-shift deletion preserves linear-probing invariants with zero tombstones.
+                int hole = idx;
+                for (int next = (hole + 1) & mask; keys[next] != null; next = (next + 1) & mask) {
+                    int natural = identitySlot(keys[next], mask);
+                    if (((next - natural) & mask) >= ((next - hole) & mask)) {
+                        keys[hole] = keys[next];
+                        vals[hole] = vals[next];
+                        hole = next;
+                    }
+                }
+                keys[hole] = null;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    private void rehashHandles() {
+        Object[] oldKeys = idKeys;
+        int[] oldVals = idVals;
+        int newCap = oldKeys.length << 1;
+        Object[] newKeys = new Object[newCap];
+        int[] newVals = new int[newCap];
+        int mask = newCap - 1;
+        for (int i = 0; i < oldKeys.length; i++) {
+            Object k = oldKeys[i];
+            if (k != null) {
+                int idx = identitySlot(k, mask);
+                while (newKeys[idx] != null) {
+                    idx = (idx + 1) & mask;
+                }
+                newKeys[idx] = k;
+                newVals[idx] = oldVals[i];
+            }
+        }
+        idKeys = newKeys;
+        idVals = newVals;
+    }
+
+    private static int identitySlot(Object o, int mask) {
+        int h = System.identityHashCode(o);
+        return (h ^ (h >>> 16)) & mask;
     }
 
     /** Advances and returns a {@link UserdataHandle} for allocating a new Lua userdata for {@code id}. */
@@ -114,7 +205,7 @@ final class CrossHeapRegistry {
     }
 
     int liveHandleCount() {
-        return objectToId.size();
+        return liveHandles;
     }
 
     private void releaseHandle(UserdataHandle handle) {
@@ -128,10 +219,7 @@ final class CrossHeapRegistry {
             return;
         }
         handleGenerations[id] = gen + 1;
-        Integer current = objectToId.get(o);
-        if (current != null && current == id) {
-            objectToId.remove(o);
-        }
+        removeHandleId(o, id);
         idToObject.set(id, null);
         if (handleFreeTop == handleFreeIds.length) {
             handleFreeIds = Arrays.copyOf(handleFreeIds, handleFreeIds.length * 2);

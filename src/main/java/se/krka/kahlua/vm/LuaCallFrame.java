@@ -165,10 +165,6 @@ public class LuaCallFrame {
         return cf.get(ValueLayout.JAVA_LONG, LuaJit.PZ_CF_ARGS_OFF + (long) index * LuaJit.PZ_VAL_SIZE + LuaJit.PZ_VAL_DATA_OFF) != 0L;
     }
 
-    public int getArgHandleId(int index) {
-        return (int) cf.get(ValueLayout.JAVA_LONG, LuaJit.PZ_CF_ARGS_OFF + (long) index * LuaJit.PZ_VAL_SIZE + LuaJit.PZ_VAL_DATA_OFF);
-    }
-
     public int pushDouble(double d) {
         if (!directStack && stagedCount < 2) {
             long off = LuaJit.PZ_CF_RET_OFF + (long) stagedCount * LuaJit.PZ_VAL_SIZE;

@@ -76,6 +76,9 @@ typedef double  (*PzLeaf1dFn)(int32_t leaf_id, int32_t self_id, double a0);
 typedef double  (*PzLeaf2dFn)(int32_t leaf_id, int32_t self_id, double a0, double a1);
 typedef double  (*PzLeaf4dFn)(int32_t leaf_id, int32_t self_id, double a0, double a1, double a2, double a3);
 typedef int32_t (*PzLeaf0bFn)(int32_t leaf_id, int32_t self_id);
+typedef double  (*PzLeafS1dFn)(int32_t leaf_id, double a0);
+typedef double  (*PzLeafS2dFn)(int32_t leaf_id, double a0, double a1);
+typedef double  (*PzLeafS3dFn)(int32_t leaf_id, double a0, double a1, double a2);
 
 /* Internal GC & lifecycle hooks called from lj_gc.c, lj_state.c, lj_func.c, lj_udata.c. */
 LJ_FUNC void lj_gc_marktv_ext(global_State *g, TValue *tv);

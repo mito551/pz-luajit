@@ -202,15 +202,15 @@ public final class LuaJit {
     private static final MethodHandle PZ_PUSH_JAVAFUNC = down("pz_push_javafunc",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_SET_LEAF_STUBS = down("pz_set_leaf_stubs",
-            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_PUSH_LEAF_PTRS = down("pz_push_leaf_ptrs",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
     private static final MethodHandle PZ_CACHE_JAVAFUNC_AT = down("pz_cache_javafunc_at",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_PUSH_RAW_CDISPATCH = down("pz_push_raw_cdispatch",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
-    private static final MethodHandle PZ_UDATA_IS_CACHED = downCrit("pz_udata_is_cached",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_PUSH_CACHED_USERDATA = down("pz_push_cached_userdata",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_NEW_USERDATA_CACHED = down("pz_new_userdata_cached",
@@ -256,9 +256,15 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_PCALL_VOID_1_REF = down("pz_pcall_void_1_ref",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_PCALL_VOID_ARGS = down("pz_pcall_void_args",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_PCALL_BOOL_ARGS = down("pz_pcall_bool_args",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_TRIGGER_BATCH = down("pz_trigger_batch",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_CALL_METHOD_VOID = down("pz_call_method_void",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_CALL_RAW_METHOD_VOID = down("pz_call_raw_method_void",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_TABLE_SAVE_BB = down("pz_table_save_bb",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
@@ -266,6 +272,8 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_REGISTER_INTERNAL_CFN = downCrit("pz_register_internal_cfn",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_FIRST_LUA_SOURCE = down("pz_first_lua_source",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_FRAME_COUNT = down("pz_frame_count",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
     private static final MethodHandle PZ_SNAPSHOT_FRAMES = down("pz_snapshot_frames",
@@ -294,6 +302,8 @@ public final class LuaJit {
         public final MemorySegment buf = arena.allocate(SCRATCH_CAP, 8);
         public final MemorySegment buf2 = arena.allocate(SCRATCH_CAP, 8);
         public final MemorySegment pzVal = arena.allocate(PZ_VAL_SIZE, 8);
+        public final MemorySegment callArgs = arena.allocate(8L * PZ_VAL_SIZE, 8);
+        public final MemorySegment batchFns = arena.allocate(256L * 4L, 8);
         public final MemorySegment frameBuf = arena.allocate((long) PZ_FRAME_BUF_CAP * PZ_FRAME_SIZE, 8);
         public final MemorySegment wireBuf = arena.allocate(PZ_WIRE_SCRATCH_CAP, 8);
         final byte[] strBuf = new byte[SCRATCH_CAP];
@@ -714,9 +724,10 @@ public final class LuaJit {
     }
 
     public static void pzSetLeafStubs(MemorySegment s0d, MemorySegment s1d, MemorySegment s2d,
-                                      MemorySegment s4d, MemorySegment s0b) {
+                                      MemorySegment s4d, MemorySegment s0b,
+                                      MemorySegment ss1d, MemorySegment ss2d, MemorySegment ss3d) {
         try {
-            PZ_SET_LEAF_STUBS.invokeExact(s0d, s1d, s2d, s4d, s0b);
+            PZ_SET_LEAF_STUBS.invokeExact(s0d, s1d, s2d, s4d, s0b, ss1d, ss2d, ss3d);
         } catch (Throwable t) {
             throw wrap(t);
         }
@@ -741,14 +752,6 @@ public final class LuaJit {
     public static void pzPushRawCDispatch(MemorySegment l, int handleId) {
         try {
             PZ_PUSH_RAW_CDISPATCH.invokeExact(l, handleId);
-        } catch (Throwable t) {
-            throw wrap(t);
-        }
-    }
-
-    public static boolean pzUdataIsCached(MemorySegment l, int handleId) {
-        try {
-            return (int) PZ_UDATA_IS_CACHED.invokeExact(l, handleId) != 0;
         } catch (Throwable t) {
             throw wrap(t);
         }
@@ -1066,10 +1069,27 @@ public final class LuaJit {
         }
     }
 
-    public static int pzTriggerBatch(MemorySegment l, MemorySegment fnRefs, int count,
-                                     MemorySegment argRefs, int nargs) {
+    public static int pzPcallVoidArgs(MemorySegment l, int fnRef, MemorySegment args, int nargs) {
         try {
-            return (int) PZ_TRIGGER_BATCH.invokeExact(l, fnRefs, count, argRefs, nargs);
+            return (int) PZ_PCALL_VOID_ARGS.invokeExact(l, fnRef, args, nargs);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzPcallBoolArgs(MemorySegment l, int fnRef, MemorySegment args, int nargs) {
+        try {
+            return (int) PZ_PCALL_BOOL_ARGS.invokeExact(l, fnRef, args, nargs);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzTriggerBatch(MemorySegment l, MemorySegment fnRefs, int count,
+                                     MemorySegment args, int nargs,
+                                     MemorySegment genPtr, int startGen) {
+        try {
+            return (int) PZ_TRIGGER_BATCH.invokeExact(l, fnRefs, count, args, nargs, genPtr, startGen);
         } catch (Throwable t) {
             throw wrap(t);
         }
@@ -1078,6 +1098,22 @@ public final class LuaJit {
     public static int pzCallMethodVoid(MemorySegment l, int tableRef, int keyRef, int selfRef) {
         try {
             return (int) PZ_CALL_METHOD_VOID.invokeExact(l, tableRef, keyRef, selfRef);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzCallRawMethodVoid(MemorySegment l, int tableRef, int keyRef, int selfRef) {
+        try {
+            return (int) PZ_CALL_RAW_METHOD_VOID.invokeExact(l, tableRef, keyRef, selfRef);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzFirstLuaSource(MemorySegment l, int coRef, MemorySegment outFrame) {
+        try {
+            return (int) PZ_FIRST_LUA_SOURCE.invokeExact(l, coRef, outFrame);
         } catch (Throwable t) {
             throw wrap(t);
         }

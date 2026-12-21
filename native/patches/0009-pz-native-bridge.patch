@@ -243,3 +243,27 @@ diff -ru p8/src/Makefile p9/src/Makefile
  	  lj_lex.o lj_parse.o lj_bcread.o lj_bcwrite.o lj_load.o \
  	  lj_ir.o lj_opt_mem.o lj_opt_fold.o lj_opt_narrow.o \
  	  lj_opt_dce.o lj_opt_loop.o lj_opt_split.o lj_opt_sink.o \
+diff -ru p8/src/lj_meta.c p9/src/lj_meta.c
+--- p8/src/lj_meta.c	2026-12-21 11:43:31.785000000 +0100
++++ p9/src/lj_meta.c	2026-12-21 13:50:00.000000000 +0100
+@@ -419,7 +419,7 @@
+ TValue * LJ_FASTCALL lj_meta_len(lua_State *L, cTValue *o)
+ {
+   cTValue *mo = lj_meta_lookup(L, o, MM_len);
+-  if (!LJ_52 && tvistab(o) && !lj_meta_pzforeign(L, tabref(tabV(o)->metatable)))
++  if (!LJ_52 && tvistab(o) && tabV(o)->pz_proxy >= 0 && !lj_meta_pzforeign(L, tabref(tabV(o)->metatable)))
+     mo = niltv(L);
+   if (tvisnil(mo)) {
+     if (tvistab(o))
+diff -ru p8/src/lj_record.c p9/src/lj_record.c
+--- p8/src/lj_record.c	2026-12-21 11:43:31.785000000 +0100
++++ p9/src/lj_record.c	2026-12-21 13:50:00.000000000 +0100
+@@ -1223,7 +1223,7 @@
+   RecordIndex ix;
+   ix.tab = tr;
+   copyTV(J->L, &ix.tabv, tv);
+-  if (!LJ_52 && tvistab(tv) && tabref(tabV(tv)->metatable) &&
++  if (!LJ_52 && tvistab(tv) && tabV(tv)->pz_proxy >= 0 && tabref(tabV(tv)->metatable) &&
+       !lj_meta_pzforeign(J->L, tabref(tabV(tv)->metatable)))  /* pz-luajit D13 */
+     tabref(tabV(tv)->metatable)->nomm |= (uint8_t)(1u<<MM_len);  /* As lj_meta_len would: guard the bit. */
+   if (lj_record_mm_lookup(J, &ix, MM_len)) {

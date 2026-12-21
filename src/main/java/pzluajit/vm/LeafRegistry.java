@@ -11,8 +11,12 @@ import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeModel;
 import java.lang.classfile.MethodModel;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.ArrayStoreInstruction;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.MonitorInstruction;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -27,25 +31,37 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
- * Priority 5: Provably-leaf Java method analyzer ({@code java.lang.classfile}) and
- * static FFI-traceable Panama upcall dispatch table.
+ * Priority 5: Provably-leaf, read-only Java method analyzer ({@code java.lang.classfile})
+ * and static FFI-traceable Panama upcall dispatch table.
  *
- * <p>Methods certified here contain zero calls that can re-enter {@code lua_State* L}
- * (no invokes except pure math / primitive-boxing helpers), allowing LuaJIT to
- * JIT-compile surrounding Lua loops directly across Java calls without aborting traces.
+ * <p>Methods certified here are strictly read-only (no {@code PUTFIELD}, {@code PUTSTATIC},
+ * array stores, or monitors) and contain zero invocations outside concrete pure math /
+ * primitive-boxing helpers, guaranteeing:
+ * <ol>
+ *   <li>They can never re-enter {@code lua_State* L} or allocate on Lua's GC.</li>
+ *   <li>Deopting to {@code fb(...)} on {@code NaN}, boxed {@code null}, or exception can
+ *       never double-execute a side effect.</li>
+ * </ol>
  * Non-final classes and methods (e.g. {@code IsoObject}, {@code IsoMovingObject},
- * {@code IsoGameCharacter}, {@code UIElement}) are supported soundly via a 1-entry
- * monomorphic receiver-class cache backed by per-subclass override verification.
+ * {@code IsoGameCharacter}, {@code UIElement}) are supported soundly via a volatile
+ * 1-entry monomorphic receiver-class cache backed by per-subclass override verification.
+ * Static pure math methods (e.g. {@code PZMath.clamp}, {@code PZMath.lerp}) are also
+ * certified for 1/2/3 numeric parameters.
  */
 final class LeafRegistry {
-    static final int KIND_0D = 0; // (self) -> numeric / boxed Number
-    static final int KIND_1D = 1; // (self, num) -> numeric / boxed Number
-    static final int KIND_2D = 2; // (self, num, num) -> numeric / boxed Number
-    static final int KIND_4D = 4; // (self, num, num, num, num) -> numeric / boxed Number
-    static final int KIND_0B = 5; // (self) -> boolean / boxed Boolean
+    static final int KIND_0D = 0;  // (self) -> numeric / boxed Number
+    static final int KIND_1D = 1;  // (self, num) -> numeric / boxed Number
+    static final int KIND_2D = 2;  // (self, num, num) -> numeric / boxed Number
+    static final int KIND_4D = 4;  // (self, num, num, num, num) -> numeric / boxed Number
+    static final int KIND_0B = 5;  // (self) -> boolean / boxed Boolean
+    static final int KIND_S1D = 6; // static (num) -> numeric
+    static final int KIND_S2D = 7; // static (num, num) -> numeric
+    static final int KIND_S3D = 8; // static (num, num, num) -> numeric
 
+    /** Strictly final/concrete pure math and primitive-box owners (no abstract overridable classes). */
     private static final Set<String> PURE_OWNERS = Set.of(
             "java/lang/Math",
             "java/lang/StrictMath",
@@ -57,11 +73,10 @@ final class LeafRegistry {
             "java/lang/Long",
             "java/lang/Short",
             "java/lang/Byte",
-            "java/lang/Boolean",
-            "java/lang/Number");
+            "java/lang/Boolean");
 
     private static final int MAX_LEAVES = 65536;
-    private static final LeafEntry[] ENTRIES = new LeafEntry[MAX_LEAVES];
+    private static final AtomicReferenceArray<LeafEntry> ENTRIES = new AtomicReferenceArray<>(MAX_LEAVES);
     private static int nextId = 1;
     private static int[] freeIds = new int[64];
     private static int freeTop;
@@ -166,7 +181,7 @@ final class LeafRegistry {
         final Class<?> selfCls;
         final MethodHandle mh;
         final boolean isFinal;
-        Class<?> cachedClass;
+        volatile Class<?> cachedClass;
 
         LeafEntry(CrossHeapRegistry registry, LeafSpec spec) {
             this.registry = registry;
@@ -233,7 +248,20 @@ final class LeafRegistry {
                         lk.findStatic(LeafRegistry.class, "upcall0b",
                                 MethodType.methodType(int.class, int.class, int.class)),
                         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-                LuaJit.pzSetLeafStubs(s0d, s1d, s2d, s4d, s0b);
+                MemorySegment ss1d = LuaJit.createUpcallStub(
+                        lk.findStatic(LeafRegistry.class, "upcallS1d",
+                                MethodType.methodType(double.class, int.class, double.class)),
+                        FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_INT, ValueLayout.JAVA_DOUBLE));
+                MemorySegment ss2d = LuaJit.createUpcallStub(
+                        lk.findStatic(LeafRegistry.class, "upcallS2d",
+                                MethodType.methodType(double.class, int.class, double.class, double.class)),
+                        FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_INT, ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE));
+                MemorySegment ss3d = LuaJit.createUpcallStub(
+                        lk.findStatic(LeafRegistry.class, "upcallS3d",
+                                MethodType.methodType(double.class, int.class, double.class, double.class, double.class)),
+                        FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE));
+                LuaJit.pzSetLeafStubs(s0d, s1d, s2d, s4d, s0b, ss1d, ss2d, ss3d);
                 stubsInstalled = true;
             } catch (ReflectiveOperationException e) {
                 throw new ExceptionInInitializerError(e);
@@ -246,14 +274,23 @@ final class LeafRegistry {
         if (CALLER_FIELD == null || !(fn instanceof LuaJavaInvoker invoker)) {
             return null;
         }
+        RegisteredLeaf existing = state.cachedLeaf(fn);
+        if (existing != null) {
+            return existing;
+        }
         try {
             Object caller = CALLER_FIELD.get(invoker);
-            if (!(caller instanceof MethodCaller mc) || !MC_HAS_SELF_FIELD.getBoolean(mc)) {
+            if (!(caller instanceof MethodCaller mc)) {
                 return null;
             }
             Method m = (Method) MC_METHOD_FIELD.get(mc);
-            if (m.isVarArgs() || mc.needsMultipleReturnValues() || Modifier.isStatic(m.getModifiers())) {
+            if (m.isVarArgs() || mc.needsMultipleReturnValues()) {
                 return null;
+            }
+            boolean hasSelf = MC_HAS_SELF_FIELD.getBoolean(mc);
+            boolean isStatic = Modifier.isStatic(m.getModifiers());
+            if (hasSelf == isStatic) {
+                return null; // Skip bound-owner instance methods (!hasSelf && !isStatic)
             }
             LeafSpec spec = METHOD_CACHE.computeIfAbsent(m, LeafRegistry::analyzeMethod);
             if (spec == NOT_LEAF) {
@@ -263,8 +300,9 @@ final class LeafRegistry {
             if (leafId < 0) {
                 return null;
             }
-            state.trackLeafId(leafId);
-            return new RegisteredLeaf(spec.kind, leafId);
+            RegisteredLeaf reg = new RegisteredLeaf(spec.kind, leafId);
+            state.trackLeaf(fn, reg);
+            return reg;
         } catch (Throwable ignored) {
             return null;
         }
@@ -278,7 +316,7 @@ final class LeafRegistry {
             for (int i = 0; i < ids.size(); i++) {
                 int id = ids.get(i);
                 if (id > 0 && id < MAX_LEAVES) {
-                    ENTRIES[id] = null;
+                    ENTRIES.set(id, null);
                     if (freeTop == freeIds.length) {
                         freeIds = Arrays.copyOf(freeIds, freeIds.length * 2);
                     }
@@ -299,7 +337,7 @@ final class LeafRegistry {
             } else {
                 return -1;
             }
-            ENTRIES[id] = entry;
+            ENTRIES.set(id, entry);
             return id;
         }
     }
@@ -312,22 +350,36 @@ final class LeafRegistry {
     private static LeafSpec analyzeMethod(Method m) {
         Class<?> ret = m.getReturnType();
         Class<?>[] p = m.getParameterTypes();
+        boolean isStatic = Modifier.isStatic(m.getModifiers());
         int kind;
-        if (p.length == 0 && isNumRet(ret)) {
-            kind = KIND_0D;
-        } else if (p.length == 0 && isBoolRet(ret)) {
-            kind = KIND_0B;
-        } else if (p.length == 1 && isNumParam(p[0]) && isNumRet(ret)) {
-            kind = KIND_1D;
-        } else if (p.length == 2 && isNumParam(p[0]) && isNumParam(p[1]) && isNumRet(ret)) {
-            kind = KIND_2D;
-        } else if (p.length == 4 && isNumParam(p[0]) && isNumParam(p[1]) && isNumParam(p[2]) && isNumParam(p[3]) && isNumRet(ret)) {
-            kind = KIND_4D;
+        if (isStatic) {
+            if (!isNumRet(ret)) return NOT_LEAF;
+            if (p.length == 1 && isNumParam(p[0])) {
+                kind = KIND_S1D;
+            } else if (p.length == 2 && isNumParam(p[0]) && isNumParam(p[1])) {
+                kind = KIND_S2D;
+            } else if (p.length == 3 && isNumParam(p[0]) && isNumParam(p[1]) && isNumParam(p[2])) {
+                kind = KIND_S3D;
+            } else {
+                return NOT_LEAF;
+            }
         } else {
-            return NOT_LEAF;
+            if (p.length == 0 && isNumRet(ret)) {
+                kind = KIND_0D;
+            } else if (p.length == 0 && isBoolRet(ret)) {
+                kind = KIND_0B;
+            } else if (p.length == 1 && isNumParam(p[0]) && isNumRet(ret)) {
+                kind = KIND_1D;
+            } else if (p.length == 2 && isNumParam(p[0]) && isNumParam(p[1]) && isNumRet(ret)) {
+                kind = KIND_2D;
+            } else if (p.length == 4 && isNumParam(p[0]) && isNumParam(p[1]) && isNumParam(p[2]) && isNumParam(p[3]) && isNumRet(ret)) {
+                kind = KIND_4D;
+            } else {
+                return NOT_LEAF;
+            }
         }
 
-        // Strict bytecode proof via java.lang.classfile: no calls that can ever re-enter Lua!
+        // Strict bytecode proof via java.lang.classfile: read-only + pure invokes only!
         if (!isProvablyLeafBytecode(m)) {
             return NOT_LEAF;
         }
@@ -342,39 +394,42 @@ final class LeafRegistry {
                 adapted = MethodHandles.filterReturnValue(raw, retFilter)
                         .asType(MethodType.methodType(int.class, Object.class));
             } else {
-                adapted = adaptNumCall(raw, p, ret);
+                adapted = adaptNumCall(raw, p, ret, isStatic);
             }
             Class<?> cls = m.getDeclaringClass();
-            boolean isFinal = Modifier.isFinal(cls.getModifiers()) || Modifier.isFinal(m.getModifiers());
+            boolean isFinal = isStatic || Modifier.isFinal(cls.getModifiers()) || Modifier.isFinal(m.getModifiers());
             return new LeafSpec(kind, m, cls, adapted, isFinal);
         } catch (Throwable ignored) {
             return NOT_LEAF;
         }
     }
 
-    /** Adapts (Self, primNum...) -> primNum|boxedNum to (Object, double...) -> double. */
-    private static MethodHandle adaptNumCall(MethodHandle raw, Class<?>[] params, Class<?> ret) {
+    /** Adapts (Self?, primNum...) -> primNum|boxedNum to (Object?, double...) -> double. */
+    private static MethodHandle adaptNumCall(MethodHandle raw, Class<?>[] params, Class<?> ret, boolean isStatic) {
         MethodHandle mh = raw;
+        int offset = isStatic ? 0 : 1;
         for (int i = 0; i < params.length; i++) {
             Class<?> pc = params[i];
             if (pc == int.class) {
-                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2I);
+                mh = MethodHandles.filterArguments(mh, i + offset, MH_D2I);
             } else if (pc == float.class) {
-                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2F);
+                mh = MethodHandles.filterArguments(mh, i + offset, MH_D2F);
             } else if (pc == long.class) {
-                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2L);
+                mh = MethodHandles.filterArguments(mh, i + offset, MH_D2L);
             } else if (pc == short.class) {
-                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2S);
+                mh = MethodHandles.filterArguments(mh, i + offset, MH_D2S);
             } else if (pc == byte.class) {
-                mh = MethodHandles.filterArguments(mh, i + 1, MH_D2B);
+                mh = MethodHandles.filterArguments(mh, i + offset, MH_D2B);
             }
         }
         if (!ret.isPrimitive()) {
             mh = MethodHandles.filterReturnValue(mh, MH_UNBOX_NUM.asType(MethodType.methodType(double.class, ret)));
         }
-        Class<?>[] targetParams = new Class<?>[params.length + 1];
-        targetParams[0] = Object.class;
-        Arrays.fill(targetParams, 1, params.length + 1, double.class);
+        Class<?>[] targetParams = new Class<?>[params.length + offset];
+        if (!isStatic) {
+            targetParams[0] = Object.class;
+        }
+        Arrays.fill(targetParams, offset, targetParams.length, double.class);
         return mh.asType(MethodType.methodType(double.class, targetParams));
     }
 
@@ -419,9 +474,9 @@ final class LeafRegistry {
     }
 
     /**
-     * Proves via JDK 25 {@link ClassFile} that {@code m}'s bytecode contains no invocations
-     * outside {@link #PURE_OWNERS}, guaranteeing it can never re-enter {@code lua_State* L}
-     * or allocate on Lua's GC.
+     * Proves via JDK 25 {@link ClassFile} that {@code m}'s bytecode is strictly read-only
+     * (no field writes, array writes, or monitors) and contains no invocations outside
+     * {@link #PURE_OWNERS}. This guarantees zero Lua re-entrancy and safe idempotent deopt.
      */
     private static boolean isProvablyLeafBytecode(Method m) {
         Class<?> cls = m.getDeclaringClass();
@@ -443,7 +498,13 @@ final class LeafRegistry {
                         return false;
                     }
                     for (CodeElement el : code) {
-                        if (el instanceof InvokeDynamicInstruction) {
+                        if (el instanceof InvokeDynamicInstruction
+                                || el instanceof ArrayStoreInstruction
+                                || el instanceof MonitorInstruction) {
+                            return false;
+                        }
+                        if (el instanceof FieldInstruction fi
+                                && (fi.opcode() == Opcode.PUTFIELD || fi.opcode() == Opcode.PUTSTATIC)) {
                             return false;
                         }
                         if (el instanceof InvokeInstruction inv) {
@@ -464,7 +525,7 @@ final class LeafRegistry {
     // ---- Static Panama upcalls (NEVER touch lua_State* L) ----
 
     private static double upcall0d(int leafId, int selfId) {
-        LeafEntry e = ENTRIES[leafId];
+        LeafEntry e = ENTRIES.get(leafId);
         if (e == null) return Double.NaN;
         Object self = e.registry.getHandle(selfId);
         if (!e.isLeafReceiver(self)) return Double.NaN;
@@ -476,7 +537,7 @@ final class LeafRegistry {
     }
 
     private static double upcall1d(int leafId, int selfId, double a0) {
-        LeafEntry e = ENTRIES[leafId];
+        LeafEntry e = ENTRIES.get(leafId);
         if (e == null) return Double.NaN;
         Object self = e.registry.getHandle(selfId);
         if (!e.isLeafReceiver(self)) return Double.NaN;
@@ -488,7 +549,7 @@ final class LeafRegistry {
     }
 
     private static double upcall2d(int leafId, int selfId, double a0, double a1) {
-        LeafEntry e = ENTRIES[leafId];
+        LeafEntry e = ENTRIES.get(leafId);
         if (e == null) return Double.NaN;
         Object self = e.registry.getHandle(selfId);
         if (!e.isLeafReceiver(self)) return Double.NaN;
@@ -500,7 +561,7 @@ final class LeafRegistry {
     }
 
     private static double upcall4d(int leafId, int selfId, double a0, double a1, double a2, double a3) {
-        LeafEntry e = ENTRIES[leafId];
+        LeafEntry e = ENTRIES.get(leafId);
         if (e == null) return Double.NaN;
         Object self = e.registry.getHandle(selfId);
         if (!e.isLeafReceiver(self)) return Double.NaN;
@@ -512,7 +573,7 @@ final class LeafRegistry {
     }
 
     private static int upcall0b(int leafId, int selfId) {
-        LeafEntry e = ENTRIES[leafId];
+        LeafEntry e = ENTRIES.get(leafId);
         if (e == null) return -1;
         Object self = e.registry.getHandle(selfId);
         if (!e.isLeafReceiver(self)) return -1;
@@ -520,6 +581,36 @@ final class LeafRegistry {
             return (int) e.mh.invokeExact(self);
         } catch (Throwable ignored) {
             return -1;
+        }
+    }
+
+    private static double upcallS1d(int leafId, double a0) {
+        LeafEntry e = ENTRIES.get(leafId);
+        if (e == null) return Double.NaN;
+        try {
+            return (double) e.mh.invokeExact(a0);
+        } catch (Throwable ignored) {
+            return Double.NaN;
+        }
+    }
+
+    private static double upcallS2d(int leafId, double a0, double a1) {
+        LeafEntry e = ENTRIES.get(leafId);
+        if (e == null) return Double.NaN;
+        try {
+            return (double) e.mh.invokeExact(a0, a1);
+        } catch (Throwable ignored) {
+            return Double.NaN;
+        }
+    }
+
+    private static double upcallS3d(int leafId, double a0, double a1, double a2) {
+        LeafEntry e = ENTRIES.get(leafId);
+        if (e == null) return Double.NaN;
+        try {
+            return (double) e.mh.invokeExact(a0, a1, a2);
+        } catch (Throwable ignored) {
+            return Double.NaN;
         }
     }
 }

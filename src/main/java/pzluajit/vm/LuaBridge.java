@@ -227,6 +227,18 @@ final class LuaBridge {
         LuaJit.pzPushJavaFunc(l, id);
     }
 
+    /** Ensures {@code v} has a live cached userdata in Lua's weak C cache and returns its handle id. Caller holds lock. */
+    int ensureUserdataHandleId(MemorySegment l, Object v) {
+        int id = state.registry.putHandle(v);
+        if (LuaJit.pzPushCachedUserdata(l, id)) {
+            LuaJit.pop(l, 1);
+            return id;
+        }
+        pushUserdata(l, v);
+        LuaJit.pop(l, 1);
+        return id;
+    }
+
     void pushUserdata(MemorySegment l, Object v) {
         int id = state.registry.putHandle(v);
         if (LuaJit.pzPushCachedUserdata(l, id)) {

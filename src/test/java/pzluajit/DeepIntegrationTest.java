@@ -79,6 +79,14 @@ public class DeepIntegrationTest {
         public double boom() {
             throw new IllegalStateException("expected P2 swallowed exception");
         }
+
+        public String tier(float v) {
+            return "float:" + v;
+        }
+
+        public String tier(Double v) {
+            return "Double:" + v;
+        }
     }
 
     // ---- P5 test fixtures ----
@@ -86,12 +94,23 @@ public class DeepIntegrationTest {
     public static final class P5Final {
         public double x = 10.5;
         public boolean alive = true;
+        public int sideEffects = 0;
 
         public double getX() { return x; }
         public double add1(double a) { return x + a; }
         public double add2(int a, float b) { return x + a + b; }
         public double sum4(double a, double b, double c, double d) { return a + b + c + d; }
         public boolean isAlive() { return alive; }
+
+        /** Mutating method returning NaN: MUST NOT be leaf-certified (would double-execute on deopt). */
+        public double mutateAndNan() {
+            sideEffects++;
+            return Double.NaN;
+        }
+
+        public static double staticClamp(double v, double lo, double hi) {
+            return v < lo ? lo : (v > hi ? hi : v);
+        }
     }
 
     public static class P5Base {
@@ -375,5 +394,85 @@ public class DeepIntegrationTest {
         assertNotNull(observedStack[0]);
         assertEquals(observedTop[0], observedStack[0].length);
         assertEquals(probe, observedStack[0][observedTop[0] - 1].javaFunction);
+    }
+
+    @Test
+    void reviewRegressionsReentrancyPurityOverloadD7AndRawMethod() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        LuaState st = LuaState.current();
+        exposerFor(platform, env, P2Target.class, P5Final.class);
+
+        // 1. P2 3-tier overload priority: Double (Pass 1) beats float (Pass 2)
+        P2Target p2 = new P2Target();
+        env.rawset("p2", p2);
+        Object[] ovRes = thread.pcall(LuaCompiler.loadstring("return p2:tier(1.5)", "tier.lua", env));
+        assertEquals(Boolean.TRUE, ovRes[0]);
+        assertEquals("Double:1.5", ovRes[1]);
+
+        // 2. P5 mutating PUTFIELD method returning NaN executes ONCE (not double-executed) + static leaf + explicit nil arity error
+        P5Final fin = new P5Final();
+        env.rawset("fin", fin);
+        Object[] p5Res = thread.pcall(LuaCompiler.loadstring(
+                "local nanv = fin:mutateAndNan()\n"
+                + "local sc = 0\n"
+                + "for i = 1, 300 do sc = sc + P5Final.staticClamp(i, 10, 20) end\n"
+                + "local explicitNilOk = pcall(function() return fin:getX(nil) end)\n"
+                + "return nanv ~= nanv, sc, explicitNilOk",
+                "p5reg.lua", env));
+        assertEquals(Boolean.TRUE, p5Res[0], "Lua error: " + (p5Res.length > 1 ? p5Res[1] : ""));
+        assertEquals(1, fin.sideEffects, "mutating method must never double-execute on NaN");
+        assertEquals(Boolean.TRUE, p5Res[1]);
+        assertEquals(9.0 * 10.0 + 165.0 + 280.0 * 20.0, (Double) p5Res[2], 1e-6);
+        assertEquals(Boolean.FALSE, p5Res[3], "explicit nil extra arg must still fail Kahlua arity check");
+
+        // 3. P4 re-entrant triggerBatch with primitive Double + Java userdata args (must not corrupt ThreadLocal scratch!)
+        Object[] evtSetup = thread.pcall(LuaCompiler.loadstring(
+                "local out = {}\n"
+                + "local inner = function(x) out[#out+1] = 'in:' .. tostring(x) end\n"
+                + "local c1 = function(num, ud) out[#out+1] = 'c1:' .. num .. ':' .. ud:getX(); triggerInner() end\n"
+                + "local c2 = function(num, ud) out[#out+1] = 'c2:' .. num .. ':' .. ud:getX() end\n"
+                + "return out, c1, c2, inner",
+                "p4reent.lua", env));
+        assertEquals(Boolean.TRUE, evtSetup[0]);
+        KahluaTable outTbl = (KahluaTable) evtSetup[1];
+        LuaClosure c1 = (LuaClosure) evtSetup[2];
+        LuaClosure c2 = (LuaClosure) evtSetup[3];
+        LuaClosure inner = (LuaClosure) evtSetup[4];
+        env.rawset("triggerInner", (JavaFunction) (f, n) -> {
+            st.triggerBatch(List.of(inner), new Object[]{99.0});
+            return 0;
+        });
+        assertTrue(st.triggerBatch(List.of(c1, c2), new Object[]{7.0, fin}));
+        assertEquals("c1:7:10.5", outTbl.rawget(1));
+        assertEquals("in:99", outTbl.rawget(2));
+        assertEquals("c2:7:10.5", outTbl.rawget(3));
+
+        // 4. P6 LuaBackendClass rawget metatable walk (WITHOUT __index!)
+        Object[] rawSetup = thread.pcall(LuaCompiler.loadstring(
+                "local mt = { rawOnly = function(self) self.hit = (self.hit or 0) + 1 end }\n"
+                + "local typeTbl = setmetatable({}, mt)\n"
+                + "local selfTbl = { hit = 0 }\n"
+                + "return typeTbl, selfTbl",
+                "p6raw.lua", env));
+        assertEquals(Boolean.TRUE, rawSetup[0]);
+        KahluaTable typeTbl = (KahluaTable) rawSetup[1];
+        KahluaTable selfTbl = (KahluaTable) rawSetup[2];
+        assertTrue(UiFastPath.tryCallBackendVoid(typeTbl, "rawOnly", selfTbl));
+        assertEquals(1.0, selfTbl.rawget("hit"));
+
+        // 5. P7 D7 short_src formatting on long chunk names (matches LuaJIT ar.short_src truncation)
+        String[] capturedTrace = {null};
+        env.rawset("grabTrace", (JavaFunction) (f, n) -> {
+            capturedTrace[0] = thread.getCurrentCoroutine().getCurrentStackTrace(0, 10, 0);
+            return 0;
+        });
+        String longChunk = "very_long_prefix_dir/".repeat(4) + "leaf.lua";
+        Object[] d7 = thread.pcall(LuaCompiler.loadstring("grabTrace()", longChunk, env));
+        assertEquals(Boolean.TRUE, d7[0], "Lua error: " + (d7.length > 1 ? d7[1] : ""));
+        assertNotNull(capturedTrace[0]);
+        assertTrue(capturedTrace[0].contains("...") && capturedTrace[0].contains("leaf.lua:1"),
+                "D7 short_src must truncate >59-char paths with '...': " + capturedTrace[0]);
     }
 }
