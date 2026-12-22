@@ -54,6 +54,9 @@ public final class TableDelegate extends AbstractMap<Object, Object> {
 
     @Override
     public boolean containsKey(Object key) {
+        if (key instanceof String s && t.getRewriteTable() == null) {
+            return t.state.tables.rawHas(t, s);
+        }
         return get(key) != null;
     }
 

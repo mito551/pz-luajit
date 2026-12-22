@@ -155,6 +155,15 @@ public final class LuaState implements AutoCloseable {
 
     /** Zero-allocation fast state entry for C helpers that do not touch the Lua stack. */
     LuaState enterFast(ThreadState ts) {
+        return enterFast(ts, true);
+    }
+
+    /** {@link #enterFast} for pure reads: pending releases wait for the next write or call. */
+    LuaState enterRead(ThreadState ts) {
+        return enterFast(ts, false);
+    }
+
+    private LuaState enterFast(ThreadState ts, boolean drain) {
         if (THREADCHECK) {
             checkThreadAccess();
         }
@@ -165,7 +174,7 @@ public final class LuaState implements AutoCloseable {
             if (closed.get()) {
                 throw new IllegalStateException("pz-luajit: state closed");
             }
-            if (lock.getHoldCount() == 1 && !draining && registry.hasPendingReleases()) {
+            if (drain && lock.getHoldCount() == 1 && !draining && registry.hasPendingReleases()) {
                 draining = true;
                 try {
                     registry.drainReleases(L, AUTO_DRAIN_PROXY_BUDGET);

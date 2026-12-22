@@ -239,6 +239,8 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_INTERN_STR_REF = down("pz_intern_str_ref",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_RAWGET_STRREF = downCrit("pz_rawget_strref",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_RAWGET_STRREF_MT = downCrit("pz_rawget_strref_mt",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_TABLE_GET_STRREF = downCrit("pz_table_get_strref",
@@ -852,6 +854,14 @@ public final class LuaJit {
     public static int pzRawgetStrRefMt(MemorySegment l, int tableRef, int keyRef, MemorySegment outVal) {
         try {
             return (int) PZ_RAWGET_STRREF_MT.invokeExact(l, tableRef, keyRef, outVal);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzRawgetStrRef(MemorySegment l, int tableRef, int keyRef, MemorySegment outVal) {
+        try {
+            return (int) PZ_RAWGET_STRREF.invokeExact(l, tableRef, keyRef, outVal);
         } catch (Throwable t) {
             throw wrap(t);
         }

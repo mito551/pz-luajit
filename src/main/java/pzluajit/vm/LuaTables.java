@@ -232,11 +232,10 @@ public final class LuaTables {
     public Object rawGet(KahluaTableImpl table, Object key) {
         if (key instanceof String s) {
             LuaState.ThreadState ts = LuaState.threadState();
-            LuaState prevEntered = state.enterFast(ts);
+            LuaState prevEntered = state.enterRead(ts);
             try {
-                MemorySegment l = state.activeOrMainL();
                 MemorySegment out = ts.scratch.pzVal;
-                LuaJit.pzRawgetStrDirect(l, table.ref, s, out);
+                probeRaw(table, s, out);
                 Object decoded = Marshal.decodePzVal(state, out, 0L);
                 if (decoded != Marshal.NEEDS_SLOW_POP) {
                     return decoded;
@@ -250,6 +249,34 @@ public final class LuaTables {
             s.push(key);
             LuaJit.rawGet(s.l, -2);
             return s.pop(-1);
+        }
+    }
+
+    /** {@code rawGet(table, key) != null} without decoding the value. */
+    boolean rawHas(KahluaTableImpl table, String key) {
+        LuaState.ThreadState ts = LuaState.threadState();
+        LuaState prevEntered = state.enterRead(ts);
+        try {
+            MemorySegment out = ts.scratch.pzVal;
+            probeRaw(table, key, out);
+            return (out.get(ValueLayout.JAVA_BYTE, LuaJit.PZ_VAL_TAG_OFF) & 0xFF) != LuaJit.PZ_TAG_NIL;
+        } finally {
+            state.exitFast(ts, prevEntered);
+        }
+    }
+
+    /** Raw string-key read into {@code out} through the pinned-key cache; only present keys are pinned. Caller holds lock. */
+    private void probeRaw(KahluaTableImpl table, String s, MemorySegment out) {
+        MemorySegment l = state.activeOrMainL();
+        int slot = System.identityHashCode(s) & KEY_CACHE_MASK;
+        if (keyCacheStr[slot] == s) {
+            LuaJit.pzRawgetStrRef(l, table.ref, keyCacheRef[slot], out);
+            return;
+        }
+        LuaJit.pzRawgetStrDirect(l, table.ref, s, out);
+        int tag = out.get(ValueLayout.JAVA_BYTE, LuaJit.PZ_VAL_TAG_OFF) & 0xFF;
+        if (tag != LuaJit.PZ_TAG_NIL && s.length() <= MAX_PINNED_KEY_LEN) {
+            pinKey(l, slot, s);
         }
     }
 

@@ -918,6 +918,21 @@ LUA_API int32_t pz_rawget_str_direct(lua_State *L, int32_t table_ref,
   return 0;
 }
 
+/* Critical-safe: pz_rawget_str_direct for a pinned string ref. */
+LUA_API int32_t pz_rawget_strref(lua_State *L, int32_t table_ref, int32_t key_ref, PzVal *out)
+{
+  PzState *ps = pz_of(L);
+  GCtab *t = pz_ref_tab(ps, table_ref);
+  GCstr *ks = pz_ref_str(ps, key_ref);
+  cTValue *v = t && ks ? lj_tab_getstr(t, ks) : NULL;
+  if (v && !tvisnil(v)) {
+    pz_pack_tv(v, out);
+  } else {
+    out->tag = PZ_TAG_NIL;
+  }
+  return 0;
+}
+
 /*
 ** Critical-safe: KahluaTableImpl.rawget(String) with metatable-chain fallback.
 ** Returns 0 when *out holds the value (or *_NEW), or 1 when a Foreign Table metatable

@@ -26,6 +26,25 @@ class TableTest {
     }
 
     @Test
+    void delegateReadsStayRawWithAPinnedKey() throws Exception {
+        Object[] r = run("raw.lua", "local own = {Type = 'a', f = false, sub = {}}"
+                + "; return own, setmetatable({}, {__index = {Type = 'b'}, Type = 'c'})");
+        KahluaTableImpl own = (KahluaTableImpl) r[0], child = (KahluaTableImpl) r[1];
+        for (int i = 0; i < 2; i++) {   // second pass reads through the pinned ref
+            assertEquals("a", own.delegate.get("Type"));
+            assertTrue(own.delegate.containsKey("Type"));
+            assertTrue(own.delegate.containsKey("f"), "false is a present value");
+            assertTrue(own.delegate.containsKey("sub"));
+            assertNull(child.delegate.get("Type"), "delegate is raw: no metatable walk");
+            assertFalse(child.delegate.containsKey("Type"));
+            assertFalse(own.delegate.containsKey("never interned \u00e9"));
+        }
+        own.rawset("Type", null);
+        assertNull(own.delegate.get("Type"));
+        assertFalse(own.delegate.containsKey("Type"));
+    }
+
+    @Test
     void rawgetFallbackStopsAtOneLevelOnMetatableCycles() throws Exception {
         Object[] r = run("cyc.lua", "local C = {}; C.__index = C; setmetatable(C, C)"
                 + "; local A, B = {}, {x = 1}; setmetatable(A, B); setmetatable(B, A); return C, A");
