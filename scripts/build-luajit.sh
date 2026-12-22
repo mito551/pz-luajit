@@ -22,7 +22,12 @@ case "$TARGET" in
     rm -rf "$DIR"; mkdir -p "$DIR"
     git -C "$ROOT/LuaJIT" archive HEAD | tar -x -C "$DIR"
     apply_patches "$DIR"
-    make -C "$DIR" BUILDMODE=dynamic
+    # Built against an old glibc: dedicated servers (Debian/Ubuntu containers) cannot load a host build.
+    ENGINE="$(command -v podman || command -v docker)" || { echo "pz-luajit: podman or docker required" >&2; exit 1; }
+    "$ENGINE" run --rm -v "$DIR":/src:Z -w /src docker.io/library/gcc:11-bullseye make BUILDMODE=dynamic
+    NEWEST="$(objdump -T "$DIR/src/libluajit.so" | grep -oE 'GLIBC_[0-9.]+' | cut -d_ -f2 | sort -V | tail -1)"
+    [ "$(printf '%s\n2.31\n' "$NEWEST" | sort -V | tail -1)" = 2.31 ] || {
+      echo "pz-luajit: libluajit.so needs glibc $NEWEST, max is 2.31" >&2; exit 1; }
     mkdir -p "$ROOT/native/linux-x86_64"
     cp "$DIR/src/libluajit.so" "$ROOT/native/linux-x86_64/libluajit.so"
     ;;
