@@ -129,6 +129,12 @@ if [ ! -f "$TARGET_JAR" ] || ! cmp -s "$JAR" "$TARGET_JAR"; then
   cp "$JAR" "$TARGET_JAR"
   echo "pz-luajit: copied jar to $TARGET_JAR"
 fi
+# A launcher that preloads the mod's jar puts it ahead of the agent's on the classpath: both must be one build.
+MOD_JAR="$ZDIR/mods/PZLuaJIT/42/media/java/pz-luajit.jar"
+if [ -f "$MOD_JAR" ] && ! cmp -s "$JAR" "$MOD_JAR"; then
+  cp "$JAR" "$MOD_JAR"
+  echo "pz-luajit: updated the mod copy $MOD_JAR"
+fi
 
 # The Proton game wants Windows paths (Z: is the Linux root); native and server want plain ones.
 if [ "$TARGET" = proton ]; then

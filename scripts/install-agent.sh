@@ -40,8 +40,16 @@ if [ -f "$GAME_DIR/jre64/bin/instrument.dll" ]; then
   # -agentpath:Z:<dir>/pz-luajit-agent.dll=Z:<dir>/pz-luajit.jar
   cp "$JAR" "$GAME_DIR/pz-luajit.jar"
   AGENT_JAR="Z:${GAME_DIR}/pz-luajit.jar"
+  ZDIR="$GAME_DIR/../../compatdata/108600/pfx/drive_c/users/steamuser/Zomboid"
 else
   AGENT_JAR="$JAR"
+  ZDIR="$HOME/Zomboid"
+fi
+
+# A launcher that preloads the mod's jar puts it ahead of the agent's on the classpath: both must be one build.
+MOD_JAR="$ZDIR/mods/PZLuaJIT/42/media/java/pz-luajit.jar"
+if [ -f "$MOD_JAR" ]; then
+  cp "$JAR" "$MOD_JAR"
 fi
 
 exec "${JAVA:-java}" -cp "$JAR" pzluajit.agent.LauncherJson install "$JSON" "$AGENT_JAR"

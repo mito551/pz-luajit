@@ -122,8 +122,11 @@ class LauncherJsonTest {
         Files.writeString(json, SAMPLE, StandardCharsets.UTF_8);
         Path jar = tmp.resolve("pz-luajit.jar");
         Files.writeString(jar, "not-really-a-jar");
+        Path modJar = Files.createDirectories(tmp.resolve("Zomboid/mods/PZLuaJIT/42/media/java")).resolve("pz-luajit.jar");
+        Files.writeString(modJar, "older-build");
 
         String out = sh(script, tmp, json, "--jar", jar.toString());
+        assertEquals("not-really-a-jar", Files.readString(modJar), "stale mod copy updated");
         String after = Files.readString(json);
         String agent = "-javaagent:" + game.resolve("pz-luajit.jar");
         assertTrue(after.matches("(?s)\\{.*\"vmArgs\": \\[\\s*\"" + java.util.regex.Pattern.quote(agent) + "\",\\s*\"-agentlib:zbNative\".*"),
@@ -193,6 +196,7 @@ class LauncherJsonTest {
         var cmd = new java.util.ArrayList<>(java.util.List.of("bash", script.toString()));
         cmd.addAll(java.util.List.of(args));
         ProcessBuilder pb = new ProcessBuilder(cmd).directory(cwd.toFile()).redirectErrorStream(true);
+        pb.environment().put("HOME", cwd.toString());
         pb.environment().put("PZ_JSON", json.toString());
         pb.environment().put("PZ_TARGET", target);
         pb.environment().put("PZ_LUAJIT_ALLOW_RUNNING", "1");
@@ -215,6 +219,7 @@ class LauncherJsonTest {
         cmd.add(script.toString());
         cmd.addAll(java.util.List.of(args));
         ProcessBuilder pb = new ProcessBuilder(cmd).directory(cwd.toFile()).redirectErrorStream(true);
+        pb.environment().put("HOME", cwd.toString());
         pb.environment().put("PZ_JSON", json.toString());
         pb.environment().put("PZ_TARGET", style);
         pb.environment().put("PZ_LUAJIT_ALLOW_RUNNING", "1");

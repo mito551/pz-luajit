@@ -81,6 +81,15 @@ if /i not "%SRCJAR%"=="%TARGETJAR%" (
     exit /b 1
   )
 )
+rem A launcher that preloads the mod's jar puts it ahead of the agent's on the classpath: both must be one build.
+set "MODJAR=%UserProfile%\Zomboid\mods\PZLuaJIT\42\media\java\pz-luajit.jar"
+if exist "%MODJAR%" if /i not "%SRCJAR%"=="%MODJAR%" (
+  copy /y "%SRCJAR%" "%MODJAR%" >nul
+  if errorlevel 1 (
+    echo pz-luajit: could not update the mod copy %MODJAR%
+    exit /b 1
+  )
+)
 "%JAVA%" -cp "%TARGETJAR%" pzluajit.agent.LauncherJson install "%JSON%" "%TARGETJAR%"
 if errorlevel 1 exit /b 1
 echo pz-luajit: done. Start the game; %%UserProfile%%\Zomboid\pz-luajit.log shows "active: 9 classes, LuaJIT ...".
