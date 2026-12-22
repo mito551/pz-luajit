@@ -4,6 +4,7 @@ import pzluajit.agent.AgentConfig;
 import pzluajit.agent.AgentLog;
 import pzluajit.agent.LauncherJson;
 
+import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,6 +32,7 @@ public final class Main {
             String marker = System.getProperty("pzluajit.active");
             if ("1".equals(marker) || isSwapActive()) {
                 logBoth("[pz-luajit] ACTIVE: LuaJIT 2.1 runs the game's Lua (9 Kahlua classes swapped by the -javaagent)");
+                refreshInstalledJar();
                 return;
             }
             if ("0".equals(marker)) {
@@ -70,6 +72,42 @@ public final class Main {
         } catch (Throwable t) {
             logBoth("[pz-luajit] ZombieBuddy bootstrap failed: " + t);
         }
+    }
+
+    /** A mod update replaces the mod's jar, not the installed copy: bring that one up to date for the next launch. */
+    private static void refreshInstalledJar() {
+        Path gameJar = Path.of("pz-luajit.jar").toAbsolutePath();
+        try {
+            // Reflection: not this jar's code source, which is the installed jar once the agent is on the classpath.
+            Class<?> fs = Class.forName("zombie.ZomboidFileSystem");
+            Object dir = fs.getMethod("getModDir", String.class).invoke(fs.getField("instance").get(null), "PZLuaJIT");
+            if (dir == null) {
+                return;
+            }
+            Path modJar = Path.of((String) dir, "42", "media", "java", "pz-luajit.jar");
+            if (Files.isRegularFile(modJar) && refresh(modJar, gameJar)) {
+                logBoth("[pz-luajit] updated " + gameJar + " from the mod; restart the game to run the new version");
+            }
+        } catch (ClassNotFoundException e) {
+            // not in the game
+        } catch (Exception e) {
+            logBoth("[pz-luajit] could not update " + gameJar + " (" + e + "); close the game and run install-pz-luajit again");
+        }
+    }
+
+    /** Replaces an existing, different {@code gameJar} by rename: the running JVM keeps reading the old file. */
+    public static boolean refresh(Path modJar, Path gameJar) throws IOException {
+        if (!Files.isRegularFile(gameJar) || Files.mismatch(modJar, gameJar) < 0) {
+            return false;
+        }
+        Path tmp = gameJar.resolveSibling(gameJar.getFileName() + ".tmp");
+        try {
+            Files.copy(modJar, tmp, StandardCopyOption.REPLACE_EXISTING);
+            Files.move(tmp, gameJar, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+        return true;
     }
 
     private static boolean sameFile(Path a, Path b) {

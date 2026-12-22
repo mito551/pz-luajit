@@ -54,15 +54,14 @@ jar cfm "$ROOT/build/${PZ_OUT:-pz-luajit.jar}" "$STAGE/manifest.txt" -C "$STAGE"
 
 # Distributable (default client jar only): a ZombieBuddy-optional mod plus the standalone installers.
 #   build/dist/pz-luajit/mods/PZLuaJIT/   -> copy into ~/Zomboid/mods/ (or upload as a Workshop item)
-#   build/dist/pz-luajit/install-pz-luajit.{bat,sh} + pz-luajit.jar -> for players who skip ZombieBuddy
+#   build/dist/pz-luajit/mods/PZLuaJIT/install-pz-luajit.{bat,sh}   -> for players who skip ZombieBuddy
 if [ -z "${PZ_OUT:-}" ]; then
   DIST="$ROOT/build/dist/pz-luajit"
   rm -rf "$DIST"
   mkdir -p "$DIST/mods/PZLuaJIT/42/media/java"
   cp "$ROOT/build/pz-luajit.jar" "$DIST/mods/PZLuaJIT/42/media/java/pz-luajit.jar"
-  cp "$ROOT/build/pz-luajit.jar" "$DIST/pz-luajit.jar"
   cp "$ROOT/packaging/mod.info" "$DIST/mods/PZLuaJIT/42/mod.info"
-  cp "$ROOT/scripts/install-pz-luajit.sh" "$ROOT/scripts/install-pz-luajit.bat" "$DIST/"
-  cp "$ROOT/packaging/INSTALL.txt" "$DIST/INSTALL.txt"
-  chmod +x "$DIST/install-pz-luajit.sh"
+  # Inside the mod folder: the Workshop uploads nothing else.
+  cp "$ROOT/scripts/install-pz-luajit.sh" "$ROOT/scripts/install-pz-luajit.bat" "$ROOT/packaging/INSTALL.txt" "$DIST/mods/PZLuaJIT/"
+  chmod +x "$DIST/mods/PZLuaJIT/install-pz-luajit.sh"
 fi

@@ -1,0 +1,31 @@
+[h1]Your mod list: heavy. Your game: light.[/h1]
+
+You trimmed your mod list and it still runs slow. Light as Lightning runs your mods' scripts on a much faster engine, so you can keep the mods.
+
+[h2]What to expect[/h2]
+[list]
+[*] Mod scripts take less time each frame. How much depends on your mods.
+[*] This is not a promise of a higher frame rate. If drawing the world is what slows your game, you will see little change.
+[/list]
+
+[h2]Install (Build 42.23)[/h2]
+[list]
+[*] With ZombieBuddy 2.3.0 or newer: enable the mod, approve its jar, start the game, then restart it once.
+[*] Without ZombieBuddy: close the game and run install-pz-luajit.bat (Windows) or install-pz-luajit.sh (Linux, Proton, macOS) from the mod's folder.
+[*] Dedicated server: see INSTALL.txt. Players joining the server do not need it.
+[/list]
+
+[h2]Read this before installing[/h2]
+This is not an ordinary Lua mod. It runs a Java agent and native code with the same access to your computer as the game, and it adds one line to ProjectZomboid64.json (the original is backed up). Source code: https://github.com/mito551/pz-luajit
+
+[h2]Known differences[/h2]
+A few script behaviours differ from the standard game, such as the order in which tables are walked. A mod that depends on one may misbehave.
+
+[h2]Switch off or remove[/h2]
+[list]
+[*] Off: put enabled=false in Zomboid/pz-luajit.properties and restart.
+[*] Remove: close the game and run the installer with /remove (Windows) or --remove. Unsubscribing alone does not remove the line from ProjectZomboid64.json.
+[/list]
+
+[h2]Release candidate 1.0-rc1[/h2]
+Please report problems with your mod list and the file Zomboid/pz-luajit.log.

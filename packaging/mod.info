@@ -1,7 +1,7 @@
-name=pz-luajit (LuaJIT instead of Kahlua)
+name=Light as Lightning
 id=PZLuaJIT
-description=Runs all game and mod Lua on LuaJIT 2.1 instead of Kahlua. With ZombieBuddy installed, enabling this mod wires the -javaagent into ProjectZomboid64.json on first launch; restart the game once to activate it. Without ZombieBuddy use install-pz-luajit.bat / install-pz-luajit.sh instead. Put enabled=false in Zomboid/pz-luajit.properties to switch it off.
-modversion=1.0.0
+description=Your mod list: heavy. Your game: light. Runs your mods' scripts faster. With ZombieBuddy: enable, approve, restart once. Without it: run the installer in this mod's folder. Off switch: enabled=false in Zomboid/pz-luajit.properties.
+modversion=1.0-rc1
 versionMin=42.23
 loadModAfter=\ZombieBuddy
 javaJarFile=media/java/pz-luajit.jar
