@@ -38,7 +38,7 @@ public final class Prototype {
         this.prototypes = new Prototype[0];
     }
 
-    /** D8: Kahlua bytecode is not supported on LuaJIT (docs/lib-diff.md). */
+    /** D8: Kahlua bytecode is not supported on LuaJIT. */
     public static LuaClosure loadByteCode(java.io.InputStream stream, KahluaTable env) {
         throw new UnsupportedOperationException("pz-luajit: Prototype.loadByteCode: bytecode not supported");
     }

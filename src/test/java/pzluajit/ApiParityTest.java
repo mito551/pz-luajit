@@ -14,16 +14,16 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Every member in docs/consumed-kahlua-api.md must exist on the shadow class
+/** Every member in src/test/resources/consumed-kahlua-api.md must exist on the shadow class
  *  with the same descriptor and at least the stock access level. */
 class ApiParityTest {
 
     record Row(String kind, String owner, String name, String desc, String source, String status) {}
 
     private static List<Row> rows() throws Exception {
-        Path doc = Paths.get(System.getProperty("user.dir")).resolve("docs/consumed-kahlua-api.md");
+        Path doc = Paths.get(System.getProperty("user.dir")).resolve("src/test/resources/consumed-kahlua-api.md");
         if (!Files.exists(doc)) {
-            doc = TestPaths.repoRoot().resolve("docs/consumed-kahlua-api.md");
+            doc = TestPaths.repoRoot().resolve("src/test/resources/consumed-kahlua-api.md");
         }
         List<Row> out = new ArrayList<>();
         for (String line : Files.readAllLines(doc)) {

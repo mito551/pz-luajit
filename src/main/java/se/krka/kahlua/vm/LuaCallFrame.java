@@ -293,7 +293,7 @@ public class LuaCallFrame {
         return environment;
     }
 
-    // Debugger-mod surface (docs/consumed-kahlua-api.md)
+    // Debugger-mod surface (src/test/resources/consumed-kahlua-api.md)
     public int getLocalVarCount() {
         return localNames == null ? 0 : localNames.length;
     }

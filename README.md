@@ -5,7 +5,7 @@ Kahlua, with no edit to any game file: a small `-javaagent` jar swaps the nine
 Kahlua VM-core classes at load time and drives one native LuaJIT `lua_State`
 per Kahlua environment through Panama FFM.
 
-Ported to Build 42.23 (Kahlua now carries a `ChunkOrigin` per chunk; see `docs/consumed-kahlua-api.md`). Last full in-game verification: Build 42.21, single-player and dedicated server, Windows client
+Ported to Build 42.23 (Kahlua now carries a `ChunkOrigin` per chunk; see `src/test/resources/consumed-kahlua-api.md`). Last full in-game verification: Build 42.21, single-player and dedicated server, Windows client
 under Proton and Linux dedicated server.
 
 ## Install (client)
@@ -43,7 +43,7 @@ Two ways to install it:
 
 ### Option B — Without ZombieBuddy (standalone installer)
 
-Close the game, then run the script from `build/dist/pz-luajit/` (or `scripts/`):
+Close the game, then run the script from the mod folder, `build/dist/pz-luajit/mods/PZLuaJIT/` (or `scripts/`):
 
 - **Windows**: `install-pz-luajit.bat [game-dir]` (uses the game's bundled
   `jre64\bin\java.exe` — no extra runtime needed).
@@ -72,9 +72,9 @@ Add two lines to the server's start script (or its `vmArgs`), **pz-luajit first*
 `java/:java/projectzomboid.jar`, natives `linux64/`, both agent jars copied
 next to the game jar. Clients do not need any mod.
 
-Hosted co-op (the host's `ProcessBuilder`-spawned server child): verified in
-Task 14; whether `-javaagent` is forwarded to that child depends on the game's
-argument capture, see `docs/boot-log-notes.md`.
+Hosted co-op (the host's `ProcessBuilder`-spawned server child): verified;
+whether `-javaagent` is forwarded to that child depends on the game's argument
+capture.
 
 ### Windows
 
@@ -108,8 +108,8 @@ remove the `-javaagent` line from `ProjectZomboid64.json`.
 ## Known differences from Kahlua
 
 Most VM-level differences (D1–D6, D11, D13–D18) are caught or approximated by the
-LuaJIT patch series (`native/patches/0001–0008`) and `bridge.lua` shims; see
-`docs/lib-diff.md` for the exact table and test corpus. The remaining visible
+LuaJIT patch series (`native/patches/0001–0008`) and `bridge.lua` shims (test
+corpus: `src/test/lua/diff/`). The remaining visible
 differences or approximation limits are:
 
 - `pairs` order on non-array keys (D1, caught with limits): the patched VM

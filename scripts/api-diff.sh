@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes docs/consumed-kahlua-api.md: every field/method of a shadow-set class
+# Writes src/test/resources/consumed-kahlua-api.md: every field/method of a shadow-set class
 # referenced from outside the shadow set. Sources: game classes, stock Kahlua
 # (integration/converter need VM-core members), ZombieBuddy, mod jars.
 set -euo pipefail
@@ -8,7 +8,7 @@ cd "$ROOT"
 # shellcheck source=scripts/pz-env.sh
 source "$ROOT/scripts/pz-env.sh"
 GAME_CLASSES=build/game-classes
-OUT=docs/consumed-kahlua-api.md
+OUT=src/test/resources/consumed-kahlua-api.md
 WORK=build/api-diff
 rm -rf "$WORK"; mkdir -p "$WORK"
 

@@ -6,7 +6,7 @@ import se.krka.kahlua.vm.KahluaTable;
 import java.util.IdentityHashMap;
 import se.krka.kahlua.vm.KahluaTableIterator;
 
-/** Walks a fresh game environment and prints one row per name/member for docs/lib-diff.md. */
+/** Walks a fresh game environment and prints one row per name/member. */
 public final class LibRows {
     public static void main(String[] args) {
         J2SEPlatform p = new J2SEPlatform();

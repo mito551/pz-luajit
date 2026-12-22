@@ -13,7 +13,7 @@ import se.krka.kahlua.j2se.KahluaTableImpl;
 /**
  * LuaJIT-backed shadow class for the Kahlua VM thread. The real interpreter lives
  * in LuaJIT; this class keeps the Kahlua API surface game code and stock classes
- * consume. Members not listed in docs/consumed-kahlua-api.md throw UOE.
+ * consume. Members not listed in src/test/resources/consumed-kahlua-api.md throw UOE.
  */
 public class KahluaThread {
 
