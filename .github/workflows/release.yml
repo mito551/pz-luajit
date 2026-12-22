@@ -1,0 +1,63 @@
+# Builds pz-luajit against the public dedicated server. A v* tag publishes a release; a manual run only uploads the zip.
+# The game server is downloaded on every run: never cache or upload anything under $RUNNER_TEMP/pz.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Toolchain
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - name: LuaJIT source at the pinned commit
+        run: |
+          git clone -q https://github.com/LuaJIT/LuaJIT.git LuaJIT
+          git -C LuaJIT checkout -q "$(cat native/LUAJIT_COMMIT)"
+      - name: Dedicated server (game jar)
+        run: |
+          mkdir -p "$RUNNER_TEMP/pz" && chmod 777 "$RUNNER_TEMP/pz"
+          # steamcmd's first run can fail with "Missing configuration": try again.
+          for try in 1 2 3; do
+            docker run --rm -v "$RUNNER_TEMP/pz":/pz steamcmd/steamcmd:latest \
+              +force_install_dir /pz +login anonymous +app_update 380870 validate +quit && break
+          done
+          test -f "$RUNNER_TEMP/pz/java/projectzomboid.jar"
+      - name: Native libraries
+        run: |
+          scripts/build-luajit.sh linux
+          scripts/build-luajit.sh windows
+      - name: Build and test
+        run: |
+          export PZ_GAME="$RUNNER_TEMP/pz/java" JAVA="$JAVA_HOME/bin/java"
+          scripts/build.sh
+          scripts/test.sh
+          AGENT=1 scripts/test.sh
+      - name: Zip
+        run: |
+          {
+            echo "commit=$GITHUB_SHA"
+            sudo sed -n 's/^\s*"buildid"\s*"\([0-9]*\)"/server_build=\1/p' "$RUNNER_TEMP/pz/steamapps/appmanifest_380870.acf"
+          } > build/dist/pz-luajit/BUILD.txt
+          (cd build/dist/pz-luajit && zip -qr "$GITHUB_WORKSPACE/pz-luajit-${GITHUB_REF_NAME//\//-}.zip" .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pz-luajit
+          path: pz-luajit-*.zip
+      - name: Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""; case "$GITHUB_REF_NAME" in *-rc*) pre=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" pz-luajit-*.zip --verify-tag --generate-notes $pre
