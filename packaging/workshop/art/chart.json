@@ -1,0 +1,17 @@
+{
+  "placeholder": false,
+  "title": ["SAME SCRIPTS.", "FASTER ENGINE."],
+  "subtitle": "Time for one operation, lower is better",
+  "series": ["Game alone", "With this mod"],
+  "delta": "times",
+  "footnote": "Lab tests of single operations. This is not a frame rate increase.",
+  "rows": [
+    {"label": "Walking a list", "unit": "ns", "values": [1064, 51]},
+    {"label": "Turning values into text", "unit": "ns", "values": [1170, 136]},
+    {"label": "Reading four values", "metric": "from a game object", "unit": "ns", "values": [240, 36]},
+    {"label": "Reading one value", "metric": "from a game object", "unit": "ns", "values": [164, 32]},
+    {"label": "Saving mod data", "unit": "ns", "values": [3054, 735]},
+    {"label": "Loading mod data", "unit": "ns", "values": [4117, 1572]},
+    {"label": "Calling a game function", "metric": "that has several forms", "unit": "ns", "values": [254, 165]}
+  ]
+}
