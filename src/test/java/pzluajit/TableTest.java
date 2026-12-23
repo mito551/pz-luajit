@@ -305,6 +305,17 @@ class TableTest {
         assertEquals(3, c.prototype.lines[0]);
     }
 
+    /** The game names the arguments of a multiplayer action by them (NetTimedAction.set, BuildAction.write). */
+    @Test
+    void closurePrototypeNamesItsParameters() throws Exception {
+        Object[] r = run("local T = {}\nfunction T:new(character, item, time) local x = 1 end\n"
+            + "return T.new, function(a, ...) end, function() local z end");
+        assertArrayEquals(new String[]{"self", "character", "item", "time"}, ((LuaClosure) r[0]).prototype.locvars);
+        assertEquals(4, ((LuaClosure) r[0]).prototype.numParams);
+        assertArrayEquals(new String[]{"a"}, ((LuaClosure) r[1]).prototype.locvars);
+        assertEquals(0, ((LuaClosure) r[2]).prototype.locvars.length);
+    }
+
     @Test
     void otherStateTableCrossesLiveAndFunctionsAreRejected() throws Exception {
         LuaState s2 = LuaState.create();

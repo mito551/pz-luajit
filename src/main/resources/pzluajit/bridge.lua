@@ -126,7 +126,12 @@ local nonascii = nat.pznonascii
 
 local function protofn(f)
 	local i = nat.debug.getinfo(f, "Su")
-	return i.source, i.linedefined, i.nparams
+	-- Parameter names, comma separated: the game sends an action's arguments to the server by them.
+	local names = ""
+	for k = 1, i.nparams do
+		names = names .. (k > 1 and "," or "") .. (nat.debug.getlocal(f, k) or "?")
+	end
+	return i.source, i.linedefined, i.nparams, names
 end
 
 local function tableget(t, k) return t[k] end

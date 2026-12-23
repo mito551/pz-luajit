@@ -250,15 +250,16 @@ final class LuaTraces {
         try {
             state.bridge.pushProtofn(l);
             LuaJit.pushRegistryRef(l, closureRef);
-            int status = LuaJit.pcall(l, 1, 3, 0);
+            int status = LuaJit.pcall(l, 1, 4, 0);
             if (status != LUA_OK) {
                 String msg = LuaJit.toUtf8String(l, -1);
                 throw new IllegalStateException("pz-luajit: protofn failed: " + (msg != null ? msg : "?"));
             }
-            String srcStr = LuaJit.toUtf8String(l, -3);
+            String srcStr = LuaJit.toUtf8String(l, -4);
             String filename = stripAt(srcStr != null ? srcStr : "");
-            int linedefined = (int) LuaJit.toNumber(l, -2);
-            int numParams = (int) LuaJit.toNumber(l, -1);
+            int linedefined = (int) LuaJit.toNumber(l, -3);
+            int numParams = (int) LuaJit.toNumber(l, -2);
+            String paramNames = LuaJit.toUtf8String(l, -1);
             ChunkOrigin origin = state.originOf(filename);
             if (origin == null) {
                 String file = filename;
@@ -268,7 +269,12 @@ final class LuaTraces {
                 }
                 origin = new ChunkOrigin(file, filename, null);
             }
-            return new Prototype(filename, origin, new int[]{linedefined}, numParams);
+            Prototype p = new Prototype(filename, origin, new int[]{linedefined}, numParams);
+            if (numParams > 0) {
+                // NetTimedAction.set and BuildAction.write read locvars[1..numParams) in multiplayer
+                p.locvars = paramNames.split(",");
+            }
+            return p;
         } finally {
             LuaJit.setTop(l, base);
         }
