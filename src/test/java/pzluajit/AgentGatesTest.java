@@ -108,11 +108,12 @@ class AgentGatesTest {
         assertFalse(cfg.enabled());
         assertTrue(cfg.statsEnabled());
 
-        Files.writeString(props, "enabled=true\nstats=false\nbytecodeCache=false\n");
+        Files.writeString(props, "enabled=true\nstats=false\nbytecodeCache=false\nprofile=true\n");
         AgentConfig cfg2 = AgentConfig.load(props);
         assertTrue(cfg2.enabled());
         assertFalse(cfg2.statsEnabled());
         assertFalse(cfg2.bytecodeCache());
+        assertTrue(cfg2.profile());
     }
 
     @Test

@@ -127,6 +127,25 @@ after ZombieBuddy, AOT cache arguments) also logs its reason and leaves the game
 stock. Run `install-pz-luajit.bat /remove` or `install-pz-luajit.sh --remove` to
 remove the `-javaagent` line from `ProjectZomboid64.json`.
 
+## Profiling Lua (Linux)
+
+Put `profile=true` in `~/Zomboid/pz-luajit.properties` (or start with
+`-Dpzluajit.profile=true`) and restart. While Lua runs, LuaJIT's own profiler
+takes a sample every 5 ms; every 10 s two files in `~/Zomboid/pz-luajit/` are
+updated:
+
+- `profile.txt`: how much of the time a Lua call was running, and the 40 Lua lines
+  with the most samples, split into compiled, interpreted, Java functions called
+  from that line, Lua garbage collection and JIT compiling. Totals since the Lua
+  state was made, so loading is included.
+- `profile.collapsed`: every call path, for flame graph tools. The root frame is
+  the time (epoch ms) the 10 s window ended, the leaf the state: `[N]` compiled,
+  `[I]` interpreted, `[C]` Java or C function, `[G]` garbage collection, `[J]` JIT.
+
+Turning it on recompiles all traces with a check per line, so compare its shares,
+not its frame times. It uses SIGPROF: don't combine it with another profiler that
+does, such as async-profiler or JFR's CPU-time sampling.
+
 ## Known differences from Kahlua
 
 Most VM-level differences (D1–D6, D11, D13–D18) are caught or approximated by the

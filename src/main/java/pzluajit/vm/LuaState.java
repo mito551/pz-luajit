@@ -47,6 +47,8 @@ public final class LuaState implements AutoCloseable {
         LuaState current;
         LuaState entered;
         int lockDepth;
+        /** Kernel thread id, only looked up while profiling. */
+        int osTid;
         final LuaJit.Scratch scratch = LuaJit.scratch();
     }
 
@@ -61,6 +63,10 @@ public final class LuaState implements AutoCloseable {
     int mutationGen;
     /** True while executing a Lua call on the main lua_State with activeL/activeCoroutine/ts.current pre-bound. */
     boolean inMainCall;
+    /** While profiling: kernel id of the thread inside the main call, 0 outside. */
+    volatile int profTid;
+    /** While profiling: LuaProfiler's start, stop and report functions. */
+    Object[] profile;
     private LuaState prevMainCur;
     private MemorySegment prevMainL;
     private Coroutine prevMainCo;
@@ -198,11 +204,17 @@ public final class LuaState implements AutoCloseable {
         activeL = L;
         activeCoroutine = mainCo;
         inMainCall = true;
+        if (LuaProfiler.on) {
+            profTid = LuaProfiler.tid(ts);
+        }
         return true;
     }
 
     void endMainCall(ThreadState ts) {
         inMainCall = false;
+        if (LuaProfiler.on) {
+            profTid = 0;
+        }
         activeCoroutine = prevMainCo;
         activeL = prevMainL;
         ts.current = prevMainCur;
@@ -428,6 +440,7 @@ public final class LuaState implements AutoCloseable {
     /** Marks the state of the most recent newEnvironment() as the one threads without their own use. */
     public static void setPrimary(LuaState s) {
         PRIMARY = s;
+        LuaProfiler.attach(s);
     }
 
     public static LuaState create() {
@@ -449,6 +462,7 @@ public final class LuaState implements AutoCloseable {
         s.cleanable = CLEANER.register(s, new StateFinalizer(s.lock, s.L, s.closed, s.leafIds, s.stateId));
         Stats.maybeStart();
         s.bridge.install();
+        s.profile = LuaProfiler.load(s);
         if (bindToThread) {
             TLS.get().current = s;
         }
