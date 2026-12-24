@@ -35,6 +35,17 @@ public final class KahluaTableImpl implements KahluaTable {
     /** proxy id in the state's proxy tables; -1 until assigned. */
     public int id;
 
+    // Generation-validated 1-entry read caches (checked/updated only while holding state.lock).
+    // Separate slots keep raw vs metatable-inherited vs getMetatable lookups completely isolated.
+    public int mtCacheGen = -1;
+    public KahluaTable mtCache;
+    public int rawMtCacheGen = -1;
+    public String rawMtCacheKey;
+    public Object rawMtCacheVal;
+    public int rawDirectCacheGen = -1;
+    public String rawDirectCacheKey;
+    public Object rawDirectCacheVal;
+
     public final Map<Object, Object> delegate = new TableDelegate(this);
 
     private KahluaTable reloadReplace;

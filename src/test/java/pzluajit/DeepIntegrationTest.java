@@ -1,6 +1,7 @@
 package pzluajit;
 
 import org.junit.jupiter.api.Test;
+import pzluajit.ffi.LuaJit;
 import pzluajit.vm.EventFastPath;
 import pzluajit.vm.LuaState;
 import pzluajit.vm.UiFastPath;
@@ -17,6 +18,7 @@ import se.krka.kahlua.vm.LuaCallFrame;
 import se.krka.kahlua.vm.LuaClosure;
 import zombie.Lua.KahluaNumberConverter;
 
+import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
@@ -582,5 +584,214 @@ public class DeepIntegrationTest {
         assertEquals(len, bb.position());
         assertEquals("value_0", dst.rawget("key_0"));
         assertEquals("value_5999", dst.rawget("key_5999"));
+    }
+
+    @Test
+    void upcallDispatchZeroAllocAndDirectFastInvoker() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        zombie.ui.UIManager.defaultthread = thread;
+        exposerFor(platform, env, P2Target.class);
+
+        P2Target t = new P2Target();
+        env.rawset("t", t);
+        LuaClosure loop = LuaCompiler.loadstring(
+                "local n = ...; local o = t; for i = 1, n do o:setPos(1, 2, 3) end",
+                "upcall_alloc.lua", env);
+        assertEquals(Boolean.TRUE, thread.pcall(loop, new Object[]{20_000.0})[0]);
+
+        var tmx = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        int iters = 50_000;
+        long before = tmx.getCurrentThreadAllocatedBytes();
+        Object[] res = thread.pcall(loop, new Object[]{(double) iters});
+        long bytes = tmx.getCurrentThreadAllocatedBytes() - before;
+        assertEquals(Boolean.TRUE, res[0]);
+        assertEquals(1.0f, t.x);
+        assertEquals(2.0f, t.y);
+        assertEquals(3.0f, t.z);
+        double bytesPerCall = (double) bytes / iters;
+        assertTrue(bytesPerCall < 16.0,
+                "Expected near-zero allocation per exposed Lua->Java upcall (direct FastInvoker + zero-alloc frame/stub), got "
+                        + bytesPerCall + " B/call");
+    }
+
+    @Test
+    void reentrantUpcallsWithPooledFramesPreserveOuterArgsAndReturns() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        LuaClosure innerLua = LuaCompiler.loadstring(
+                "local x, y, z, w = ...; return innerJava(x + 1, y + 2, z + 3, w + 4)",
+                "reent_inner.lua", env);
+        env.rawset("innerJava", (JavaFunction) (frame, n) -> {
+            double a = (Double) frame.get(0);
+            double b = (Double) frame.get(1);
+            double c = (Double) frame.get(2);
+            double d = (Double) frame.get(3);
+            frame.push(a + b + c + d);
+            return 1;
+        });
+        env.rawset("outerJava", (JavaFunction) (frame, n) -> {
+            double a = (Double) frame.get(0);
+            double b = (Double) frame.get(1);
+            double c = (Double) frame.get(2);
+            double d = (Double) frame.get(3);
+            Object[] r = thread.pcall(innerLua, new Object[]{a * 10, b * 10, c * 10, d * 10});
+            assertEquals(Boolean.TRUE, r[0]);
+            // Outer frame's cached args must remain intact after re-entrant inner upcall
+            assertEquals(a, (Double) frame.get(0));
+            assertEquals(b, (Double) frame.get(1));
+            assertEquals(c, (Double) frame.get(2));
+            assertEquals(d, (Double) frame.get(3));
+            frame.push((Double) r[1] + a + b + c + d);
+            return 1;
+        });
+        Object[] res = thread.pcall(LuaCompiler.loadstring(
+                "local s = 0; for i = 1, 50 do s = s + outerJava(1, 2, 3, 4) end; return s",
+                "reent_driver.lua", env));
+        assertEquals(Boolean.TRUE, res[0]);
+        // inner = (10+1)+(20+2)+(30+3)+(40+4) = 110; outer = 110 + (1+2+3+4) = 120; 50 * 120 = 6000
+        assertEquals(6000.0, (Double) res[1], 1e-9);
+    }
+
+    @Test
+    void lazyWeakCacheSurvivesGcAndReleasesDeadUserdata() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        exposerFor(platform, env, P2Target.class);
+
+        P2Target keeper = new P2Target();
+        env.rawset("keeper", keeper);
+        env.rawset("makeTemp", (JavaFunction) (f, n) -> {
+            f.push(new P2Target());
+            return 1;
+        });
+        env.rawset("getKeeper", (JavaFunction) (f, n) -> {
+            f.push(keeper);
+            return 1;
+        });
+        Object[] res = thread.pcall(LuaCompiler.loadstring(
+                "for i = 1, 2000 do local tmp = makeTemp() end\n"
+                + "collectgarbage('collect')\n"
+                + "collectgarbage('collect')\n"
+                + "local same = (keeper == getKeeper())\n"
+                + "local fresh = makeTemp()\n"
+                + "fresh:setPos(7, 8, 9)\n"
+                + "return same, fresh:fmt('ok', true, 7.0)",
+                "weak_gc.lua", env));
+        assertEquals(Boolean.TRUE, res[0], "Lua error: " + (res.length > 1 ? res[1] : ""));
+        assertEquals(Boolean.TRUE, res[1], "surviving userdata must keep 1:1 identity across GC");
+        assertEquals("ok:true:7", res[2]);
+    }
+
+    @Test
+    void uiFastPathSkipsEmptyUpdateAndRunsNonEmpty() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        Object[] res = thread.pcall(LuaCompiler.loadstring(
+                "local hits = { n = 0 }\n"
+                + "local Base = { update = function(self) end }; Base.__index = Base\n"
+                + "local Empty = setmetatable({}, Base)\n"
+                + "local Active = setmetatable({ update = function(self) hits.n = hits.n + 1 end }, Base)\n"
+                + "return Empty, Active, hits, Base.update, function() hits.n = hits.n + 1 end",
+                "ui_empty.lua", env));
+        assertEquals(Boolean.TRUE, res[0]);
+        KahluaTable empty = (KahluaTable) res[1];
+        KahluaTable active = (KahluaTable) res[2];
+        KahluaTable hits = (KahluaTable) res[3];
+        for (int i = 0; i < 100; i++) {
+            assertTrue(UiFastPath.tryCallUiMethod(empty, "update"));
+            assertTrue(UiFastPath.tryCallUiMethod(active, "update"));
+        }
+        assertEquals(100.0, (Double) hits.rawget("n"), 1e-9);
+
+        // Running an empty method has no effect either, so only the native status proves the skip.
+        LuaState st = LuaState.current();
+        int emptyRef = ((KahluaTableImpl) empty).ref;
+        int activeRef = ((KahluaTableImpl) active).ref;
+        st.lock.lock();
+        try {
+            MemorySegment l = st.L();
+            int key = LuaJit.pzInternStrRef(l, "update");
+            assertEquals(LuaJit.PZ_CALL_SKIPPED, LuaJit.pzCallMethodVoid(l, emptyRef, key, emptyRef));
+            assertEquals(LuaJit.PZ_CALL_OK, LuaJit.pzCallMethodVoid(l, activeRef, key, activeRef));
+        } finally {
+            st.lock.unlock();
+        }
+
+        // A skipped callback must not end the batch or drop its neighbours (101 calls so far + 2 ticks).
+        LuaClosure noop = (LuaClosure) res[4];
+        LuaClosure tick = (LuaClosure) res[5];
+        assertEquals(0, st.triggerBatch(List.of(noop, tick, noop, tick, noop), new Object[0], null));
+        assertEquals(103.0, (Double) hits.rawget("n"), 1e-9);
+    }
+
+    public static class LeafSetterBase {
+        public float x, y, z;
+        public boolean visible;
+        public int divCount;
+
+        public void setX(float v) { this.x = v; }
+        public void setXY(double a, double b) { this.x = (float) a; this.y = (float) b; }
+        public void setPos(float a, float b, float c) { this.x = a; this.y = b; this.z = c; }
+        public void setVisible(boolean v) { this.visible = v; }
+        public void divZero(int d) {
+            this.divCount++;
+            this.x = (float) (100 / d);
+        }
+    }
+
+    public static class LeafSetterOverride extends LeafSetterBase {
+        public static int staticHits;
+        public int overrideCalls;
+
+        @Override
+        public void setX(float v) {
+            staticHits++; // PUTSTATIC makes this override non-leaf -> must deopt before executing!
+            this.overrideCalls++;
+            this.x = v * 2.0f;
+        }
+    }
+
+    @Test
+    void leafVoidSettersHandleJitLoopsOverridesAndExceptions() throws Exception {
+        J2SEPlatform platform = new J2SEPlatform();
+        KahluaTable env = platform.newEnvironment();
+        KahluaThread thread = new KahluaThread(platform, env);
+        exposerFor(platform, env, LeafSetterBase.class, LeafSetterOverride.class);
+
+        LeafSetterBase base = new LeafSetterBase();
+        LeafSetterOverride sub = new LeafSetterOverride();
+        LeafSetterOverride.staticHits = 0;
+        env.rawset("base", base);
+        env.rawset("sub", sub);
+
+        Object[] res = thread.pcall(LuaCompiler.loadstring(
+                "for i = 1, 5000 do\n"
+                + "  base:setX(i)\n"
+                + "  base:setXY(i, i + 1)\n"
+                + "  base:setPos(i, i + 1, i + 2)\n"
+                + "  base:setVisible((i % 2) == 0)\n"
+                + "end\n"
+                + "for i = 1, 100 do\n"
+                + "  sub:setX(21)\n"
+                + "end\n"
+                + "for i = 1, 5 do\n"
+                + "  base:divZero(0)\n"
+                + "end\n"
+                + "return true",
+                "leaf_void_setters.lua", env));
+        assertEquals(Boolean.TRUE, res[0], "Lua error: " + (res.length > 1 ? res[1] : ""));
+        assertEquals(5000.0f, base.x, 1e-3f);
+        assertEquals(5001.0f, base.y, 1e-3f);
+        assertEquals(5002.0f, base.z, 1e-3f);
+        assertTrue(base.visible);
+        assertEquals(42.0f, sub.x, 1e-3f);
+        assertEquals(100, sub.overrideCalls, "non-leaf subclass override must execute exactly once per call (zero double-exec)");
+        assertEquals(100, LeafSetterOverride.staticHits);
+        assertEquals(5, base.divCount, "throwing void leaf setter must execute exactly once (no fallback re-execution)");
     }
 }

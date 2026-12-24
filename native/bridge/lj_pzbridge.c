@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "lj_obj.h"
+#include "lj_bc.h"
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_str.h"
@@ -27,6 +28,7 @@
 
 typedef struct PzState {
   PzDispatchFn dispatch_fn;
+  int32_t      state_id;
 
   /* Strong reference slots indexed by 1-based ref id (marked by pz_gc_mark). */
   TValue  *refs;
@@ -52,6 +54,9 @@ typedef struct PzState {
   /* Internal bridge C closures skipped by pz_snapshot_frames / pz_frame_count. */
   GCfunc  *internal_cfns[16];
   int32_t  internal_cfn_count;
+
+  /* Monotonic counter bumped in pz_gc_clearweak before string sweep (invalidates Java GCstr* cache). */
+  int32_t     gc_gen;
 
   /* Pre-allocated re-entrant call-frame staging stack for Lua -> Java upcalls. */
   int32_t     depth;
@@ -211,6 +216,36 @@ static LJ_AINLINE void pz_setnum(TValue *dst, double val)
     setnanV(dst);
 }
 
+/* Lazy O(1) liveness check for weak handle->GCudata cache (avoids O(N) scan in atomic GC). */
+static LJ_AINLINE GCudata *pz_live_udata(global_State *g, PzState *ps, int32_t id)
+{
+  if (LJ_LIKELY(id >= 0 && id < ps->udata_cap)) {
+    GCudata *ud = ps->udata_by_id[id];
+    if (LJ_LIKELY(ud != NULL)) {
+      if (LJ_LIKELY(!isdead(g, obj2gco(ud)) && !(ud->marked & LJ_GC_FINALIZED))) {
+        return ud;
+      }
+      ps->udata_by_id[id] = NULL;
+    }
+  }
+  return NULL;
+}
+
+/* Lazy O(1) liveness check for weak handle->GCfunc cache (avoids O(N) scan in atomic GC). */
+static LJ_AINLINE GCfunc *pz_live_cfunc(global_State *g, PzState *ps, int32_t id)
+{
+  if (LJ_LIKELY(id >= 0 && id < ps->cfunc_cap)) {
+    GCfunc *fn = ps->cfunc_by_id[id];
+    if (LJ_LIKELY(fn != NULL)) {
+      if (LJ_LIKELY(!isdead(g, obj2gco(fn)))) {
+        return fn;
+      }
+      ps->cfunc_by_id[id] = NULL;
+    }
+  }
+  return NULL;
+}
+
 /* Push a staged outbound PzVal onto L->top. Caller ensured stack space. */
 static LJ_AINLINE void pz_push_val(lua_State *L, PzState *ps, const PzVal *v)
 {
@@ -237,9 +272,9 @@ static LJ_AINLINE void pz_push_val(lua_State *L, PzState *ps, const PzVal *v)
     break;
   }
   case PZ_TAG_USERDATA: {
-    int32_t id = (int32_t)v->data;
-    if (LJ_LIKELY(id >= 0 && id < ps->udata_cap && ps->udata_by_id[id] != NULL)) {
-      setudataV(L, L->top++, ps->udata_by_id[id]);
+    GCudata *ud = pz_live_udata(G(L), ps, (int32_t)v->data);
+    if (LJ_LIKELY(ud != NULL)) {
+      setudataV(L, L->top++, ud);
     } else {
       setnilV(L->top++);
     }
@@ -253,7 +288,7 @@ static LJ_AINLINE void pz_push_val(lua_State *L, PzState *ps, const PzVal *v)
 
 static int pz_c_dispatch(lua_State *L);
 
-/* Records fn as the canonical C-cache entry for JavaFunction handle_id (weak, see pz_gc_clearweak). */
+/* Records fn as the canonical C-cache entry for JavaFunction handle_id (weak, checked lazily + pz_on_func_free). */
 static void pz_cache_jfunc(PzState *ps, GCfunc *fn, int32_t handle_id)
 {
   fn->c.pz_proxy = pz_px_from_handle(handle_id);
@@ -268,8 +303,9 @@ static void pz_cache_jfunc(PzState *ps, GCfunc *fn, int32_t handle_id)
 /* Returns the cached pz_c_dispatch closure for handle_id, creating and caching it if needed. */
 static GCfunc *pz_jfunc(lua_State *L, PzState *ps, int32_t handle_id)
 {
-  if (LJ_LIKELY(handle_id >= 0 && handle_id < ps->cfunc_cap && ps->cfunc_by_id[handle_id] != NULL)) {
-    return ps->cfunc_by_id[handle_id];
+  GCfunc *cached = pz_live_cfunc(G(L), ps, handle_id);
+  if (LJ_LIKELY(cached != NULL)) {
+    return cached;
   }
   lj_gc_check(L);
   GCfunc *fn = lj_func_newC(L, 0, tabref(L->env));
@@ -304,21 +340,43 @@ static cTValue *pz_raw_chain_get(lua_State *L, GCtab *cur, cTValue *key, int32_t
   return NULL;
 }
 
-/* Packs a pz_raw_chain_get result: 0 with *out = value/NIL, or 1 with *out = PZ_TAG_FOREIGN_TAB. */
-static int32_t pz_pack_raw_result(cTValue *v, int32_t foreign_px, PzVal *out)
+/* String-key specialization of pz_raw_chain_get: avoids generic lj_tab_get tag dispatch. */
+static cTValue *pz_raw_chain_getstr(GCtab *cur, GCstr *ks, int32_t *foreign_px)
+{
+  *foreign_px = 0;
+  if (ks) {
+    cTValue *v = lj_tab_getstr(cur, ks);
+    if (v && !tvisnil(v)) return v;
+  }
+  GCtab *mt = tabref(cur->metatable);
+  for (int hops = 0; mt && hops < PZ_MAX_METATABLE_HOPS; hops++, mt = tabref(mt->metatable)) {
+    if (LJ_UNLIKELY(pz_px_is_handle(mt->pz_proxy))) {
+      *foreign_px = mt->pz_proxy;
+      return NULL;
+    }
+    if (ks) {
+      cTValue *v = lj_tab_getstr(mt, ks);
+      if (v && !tvisnil(v)) return v;
+    }
+  }
+  return NULL;
+}
+
+/* Packs a pz_raw_chain_get* result: returns out->tag (>= 0), or -1 with *out = PZ_TAG_FOREIGN_TAB. */
+static LJ_AINLINE int32_t pz_pack_raw_result(cTValue *v, int32_t foreign_px, PzVal *out)
 {
   if (v) {
     pz_pack_tv(v, out);
-    return 0;
+    return (int32_t)out->tag;
   }
   if (foreign_px) {
     out->tag = PZ_TAG_FOREIGN_TAB;
     out->aux = 0;
     out->data = (uint64_t)(uint32_t)pz_px_handle_id(foreign_px);
-    return 1;
+    return -1;
   }
   out->tag = PZ_TAG_NIL;
-  return 0;
+  return PZ_TAG_NIL;
 }
 
 /*
@@ -412,24 +470,10 @@ void pz_gc_clearweak(global_State *g)
 {
   PzState *ps = (PzState *)g->pz_state;
   if (!ps) return;
-
-  int32_t umax = ps->udata_max_id;
-  GCudata **uarr = ps->udata_by_id;
-  for (int32_t i = 0; i <= umax; i++) {
-    GCudata *ud = uarr[i];
-    if (ud && (iswhite(obj2gco(ud)) || (ud->marked & LJ_GC_FINALIZED))) {
-      uarr[i] = NULL;
-    }
-  }
-
-  int32_t cmax = ps->cfunc_max_id;
-  GCfunc **carr = ps->cfunc_by_id;
-  for (int32_t i = 0; i <= cmax; i++) {
-    GCfunc *fn = carr[i];
-    if (fn && iswhite(obj2gco(fn))) {
-      carr[i] = NULL;
-    }
-  }
+  /* Advance generation before gc_sweepstr so Java's GCstr* decode cache never sees reused addresses. */
+  ps->gc_gen++;
+  /* Weak udata_by_id and cfunc_by_id are checked lazily via isdead()/LJ_GC_FINALIZED on lookup
+  ** and cleared on free in pz_on_udata_free()/pz_on_func_free(), avoiding O(udata_max_id) atomic stalls. */
 }
 
 void pz_on_udata_free(global_State *g, GCudata *ud)
@@ -475,20 +519,31 @@ static int pz_c_dispatch(lua_State *L)
   int32_t handle_id = pz_px_handle_id(fn->c.pz_proxy);
   int32_t nargs = (int32_t)(L->top - L->base);
   PzCallFrame *cf = NULL;
+  int32_t cf_depth = -1;
 
   if (LJ_LIKELY(ps->depth < PZ_MAX_CALL_DEPTH)) {
-    cf = &ps->frames[ps->depth++];
+    cf_depth = ps->depth++;
+    cf = &ps->frames[cf_depth];
     cf->nargs = nargs;
     cf->ret_count = 0;
     cf->ret_aux = 0;
-    int32_t npack = nargs < PZ_MAX_INLINE_ARGS ? nargs : PZ_MAX_INLINE_ARGS;
     cTValue *base = L->base;
-    for (int32_t i = 0; i < npack; i++) {
-      pz_pack_tv(base + i, &cf->args[i]);
+    if (nargs == 1) {
+      pz_pack_tv(base, &cf->args[0]);
+    } else if (nargs == 2) {
+      pz_pack_tv(base, &cf->args[0]);
+      pz_pack_tv(base + 1, &cf->args[1]);
+    } else if (nargs > 2) {
+      int32_t npack = nargs < PZ_MAX_INLINE_ARGS ? nargs : PZ_MAX_INLINE_ARGS;
+      for (int32_t i = 0; i < npack; i++) {
+        pz_pack_tv(base + i, &cf->args[i]);
+      }
     }
   }
 
-  int32_t status = ps->dispatch_fn(L, handle_id, nargs, cf);
+  int32_t state_and_depth = (ps->state_id << 8) | ((cf_depth + 1) & 0xFF);
+  int64_t child_l = (L == mainthread(G(L))) ? 0 : (int64_t)(uintptr_t)L;
+  int32_t status = ps->dispatch_fn(state_and_depth, handle_id, nargs, child_l);
 
   if (LJ_LIKELY(cf != NULL)) {
     ps->depth--;
@@ -503,6 +558,10 @@ static int pz_c_dispatch(lua_State *L)
     int32_t rc = cf->ret_count;
     if (rc == 0) {
       return 0;
+    } else if (rc == 1) {
+      lj_state_checkstack(L, 1);
+      pz_push_val(L, ps, &cf->ret[0]);
+      return 1;
     } else if (rc > 0) {
       lj_state_checkstack(L, (MSize)rc);
       for (int32_t i = 0; i < rc; i++) {
@@ -541,6 +600,10 @@ static PzLeaf0bFn g_leaf_0b = NULL;
 static PzLeafS1dFn g_leaf_s1d = NULL;
 static PzLeafS2dFn g_leaf_s2d = NULL;
 static PzLeafS3dFn g_leaf_s3d = NULL;
+static PzLeafV1dFn g_leaf_v1d = NULL;
+static PzLeafV2dFn g_leaf_v2d = NULL;
+static PzLeafV3dFn g_leaf_v3d = NULL;
+static PzLeafV1bFn g_leaf_v1b = NULL;
 
 LUA_API void pz_set_leaf_stubs(PzLeaf0dFn f0d, PzLeaf1dFn f1d, PzLeaf2dFn f2d,
                                PzLeaf4dFn f4d, PzLeaf0bFn f0b,
@@ -554,6 +617,15 @@ LUA_API void pz_set_leaf_stubs(PzLeaf0dFn f0d, PzLeaf1dFn f1d, PzLeaf2dFn f2d,
   g_leaf_s1d = fs1d;
   g_leaf_s2d = fs2d;
   g_leaf_s3d = fs3d;
+}
+
+LUA_API void pz_set_leaf_void_stubs(PzLeafV1dFn fv1d, PzLeafV2dFn fv2d,
+                                    PzLeafV3dFn fv3d, PzLeafV1bFn fv1b)
+{
+  g_leaf_v1d = fv1d;
+  g_leaf_v2d = fv2d;
+  g_leaf_v3d = fv3d;
+  g_leaf_v1b = fv1b;
 }
 
 /* Called directly from JIT-compiled LuaJIT FFI traces; ud points to GCudata payload {id, gen}. */
@@ -617,11 +689,35 @@ LUA_API double pz_leaf_call_s3d(int32_t leaf_id, double a0, double a1, double a2
   return g_leaf_s3d(leaf_id, a0, a1, a2);
 }
 
-/* Pushes an 8-element table of lightuserdata pointers to pz_leaf_call_* for bridge.lua ffi.cast. */
+LUA_API int32_t pz_leaf_call_v1d(int32_t leaf_id, const int32_t *ud, double a0)
+{
+  if (LJ_UNLIKELY(!pz_is_java_udata(ud))) return -1;
+  return g_leaf_v1d(leaf_id, ud[0], a0);
+}
+
+LUA_API int32_t pz_leaf_call_v2d(int32_t leaf_id, const int32_t *ud, double a0, double a1)
+{
+  if (LJ_UNLIKELY(!pz_is_java_udata(ud))) return -1;
+  return g_leaf_v2d(leaf_id, ud[0], a0, a1);
+}
+
+LUA_API int32_t pz_leaf_call_v3d(int32_t leaf_id, const int32_t *ud, double a0, double a1, double a2)
+{
+  if (LJ_UNLIKELY(!pz_is_java_udata(ud))) return -1;
+  return g_leaf_v3d(leaf_id, ud[0], a0, a1, a2);
+}
+
+LUA_API int32_t pz_leaf_call_v1b(int32_t leaf_id, const int32_t *ud, int32_t a0)
+{
+  if (LJ_UNLIKELY(!pz_is_java_udata(ud))) return -1;
+  return g_leaf_v1b(leaf_id, ud[0], a0);
+}
+
+/* Pushes a 12-element table of lightuserdata pointers to pz_leaf_call_* for bridge.lua ffi.cast. */
 LUA_API void pz_push_leaf_ptrs(lua_State *L)
 {
   lj_state_checkstack(L, 3);
-  lua_createtable(L, 8, 0);
+  lua_createtable(L, 12, 0);
   lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_0d);  lua_rawseti(L, -2, 1);
   lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_1d);  lua_rawseti(L, -2, 2);
   lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_2d);  lua_rawseti(L, -2, 3);
@@ -630,6 +726,10 @@ LUA_API void pz_push_leaf_ptrs(lua_State *L)
   lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_s1d); lua_rawseti(L, -2, 6);
   lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_s2d); lua_rawseti(L, -2, 7);
   lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_s3d); lua_rawseti(L, -2, 8);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_v1d); lua_rawseti(L, -2, 9);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_v2d); lua_rawseti(L, -2, 10);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_v3d); lua_rawseti(L, -2, 11);
+  lua_pushlightuserdata(L, (void *)(uintptr_t)pz_leaf_call_v1b); lua_rawseti(L, -2, 12);
 }
 
 /* Marks the Lua/C closure at stack idx as the canonical 1:1 Lua function for JavaFunction handle_id. */
@@ -654,7 +754,7 @@ LUA_API void pz_push_raw_cdispatch(lua_State *L, int32_t handle_id)
 
 /* ---- Exported LUA_API surface ------------------------------------------ */
 
-LUA_API void *pz_init(lua_State *L, PzDispatchFn dispatch_fn)
+LUA_API void *pz_init(lua_State *L, PzDispatchFn dispatch_fn, int32_t state_id)
 {
   global_State *g = G(L);
   PzState *ps = (PzState *)g->pz_state;
@@ -676,7 +776,20 @@ LUA_API void *pz_init(lua_State *L, PzDispatchFn dispatch_fn)
     g->pz_state = ps;
   }
   ps->dispatch_fn = dispatch_fn;
+  ps->state_id = state_id;
   return ps;
+}
+
+LUA_API void *pz_frames_base(lua_State *L)
+{
+  PzState *ps = pz_of(L);
+  return ps ? (void *)&ps->frames[0] : NULL;
+}
+
+LUA_API void *pz_gc_gen_ptr(lua_State *L)
+{
+  PzState *ps = pz_of(L);
+  return ps ? (void *)&ps->gc_gen : NULL;
 }
 
 LUA_API void pz_push_jfid_helper(lua_State *L)
@@ -827,10 +940,10 @@ LUA_API int32_t pz_new_table_proxy(lua_State *L, int32_t new_proxy_id)
 
 LUA_API int32_t pz_push_cached_javafunc(lua_State *L, int32_t handle_id)
 {
-  PzState *ps = pz_of(L);
-  if (LJ_LIKELY(handle_id >= 0 && handle_id < ps->cfunc_cap && ps->cfunc_by_id[handle_id] != NULL)) {
+  GCfunc *fn = pz_live_cfunc(G(L), pz_of(L), handle_id);
+  if (LJ_LIKELY(fn != NULL)) {
     lj_state_checkstack(L, 1);
-    setfuncV(L, L->top++, ps->cfunc_by_id[handle_id]);
+    setfuncV(L, L->top++, fn);
     return 1;
   }
   return 0;
@@ -845,10 +958,10 @@ LUA_API void pz_push_javafunc(lua_State *L, int32_t handle_id)
 
 LUA_API int32_t pz_push_cached_userdata(lua_State *L, int32_t handle_id)
 {
-  PzState *ps = pz_of(L);
-  if (LJ_LIKELY(handle_id >= 0 && handle_id < ps->udata_cap && ps->udata_by_id[handle_id] != NULL)) {
+  GCudata *ud = pz_live_udata(G(L), pz_of(L), handle_id);
+  if (LJ_LIKELY(ud != NULL)) {
     lj_state_checkstack(L, 1);
-    setudataV(L, L->top++, ps->udata_by_id[handle_id]);
+    setudataV(L, L->top++, ud);
     return 1;
   }
   return 0;
@@ -893,32 +1006,59 @@ LUA_API void pz_new_userdata_cached(lua_State *L, int32_t handle_id, int32_t gen
   setudataV(L, L->top++, ud);
 }
 
+/* Critical-safe: returns table_ref's direct metatable into *out and returns out->tag. */
+LUA_API int32_t pz_get_metatable(lua_State *L, int32_t table_ref, PzVal *out)
+{
+  PzState *ps = pz_of(L);
+  GCtab *t = pz_ref_tab(ps, table_ref);
+  GCtab *mt = t ? tabref(t->metatable) : NULL;
+  if (!mt) {
+    out->tag = PZ_TAG_NIL;
+    out->aux = 0;
+    out->data = 0;
+    return PZ_TAG_NIL;
+  }
+  int32_t px = mt->pz_proxy;
+  out->aux = 0;
+  if (pz_px_is_proxy(px)) {
+    out->tag = PZ_TAG_TABLE_PROXY;
+    out->data = (uint64_t)(uint32_t)pz_px_proxy_id(px);
+  } else if (pz_px_is_handle(px)) {
+    out->tag = PZ_TAG_FOREIGN_TAB;
+    out->data = (uint64_t)(uint32_t)pz_px_handle_id(px);
+  } else {
+    out->tag = PZ_TAG_TABLE_NEW;
+    out->data = 0;
+  }
+  return (int32_t)out->tag;
+}
+
 /* ---- Priority 3: Critical-Safe Table Read Helpers ---------------------- */
 
-/* Critical-safe: rawget(table, key) without metatable walk (for TableDelegate.get). */
+/* Critical-safe: rawget(table, key) without metatable walk (for TableDelegate.get). Returns out->tag. */
 LUA_API int32_t pz_rawget_str_direct(lua_State *L, int32_t table_ref,
                                      const char *key, int32_t key_len, PzVal *out)
 {
   PzState *ps = pz_of(L);
   if (LJ_UNLIKELY(table_ref <= 0 || table_ref > ps->refs_used || !tvistab(&ps->refs[table_ref]))) {
     out->tag = PZ_TAG_NIL;
-    return 0;
+    return PZ_TAG_NIL;
   }
   GCstr *ks = lj_str_find_interned(G(L), key, (size_t)key_len);
   if (!ks) {
     out->tag = PZ_TAG_NIL;
-    return 0;
+    return PZ_TAG_NIL;
   }
   cTValue *v = lj_tab_getstr(tabV(&ps->refs[table_ref]), ks);
   if (v && !tvisnil(v)) {
     pz_pack_tv(v, out);
-  } else {
-    out->tag = PZ_TAG_NIL;
+    return (int32_t)out->tag;
   }
-  return 0;
+  out->tag = PZ_TAG_NIL;
+  return PZ_TAG_NIL;
 }
 
-/* Critical-safe: pz_rawget_str_direct for a pinned string ref. */
+/* Critical-safe: pz_rawget_str_direct for a pinned string ref. Returns out->tag. */
 LUA_API int32_t pz_rawget_strref(lua_State *L, int32_t table_ref, int32_t key_ref, PzVal *out)
 {
   PzState *ps = pz_of(L);
@@ -927,16 +1067,16 @@ LUA_API int32_t pz_rawget_strref(lua_State *L, int32_t table_ref, int32_t key_re
   cTValue *v = t && ks ? lj_tab_getstr(t, ks) : NULL;
   if (v && !tvisnil(v)) {
     pz_pack_tv(v, out);
-  } else {
-    out->tag = PZ_TAG_NIL;
+    return (int32_t)out->tag;
   }
-  return 0;
+  out->tag = PZ_TAG_NIL;
+  return PZ_TAG_NIL;
 }
 
 /*
 ** Critical-safe: KahluaTableImpl.rawget(String) with metatable-chain fallback.
-** Returns 0 when *out holds the value (or *_NEW), or 1 when a Foreign Table metatable
-** was encountered (out->tag = PZ_TAG_FOREIGN_TAB, out->data = foreignHandleId).
+** Returns out->tag (>= 0) when *out holds the value (or *_NEW), or -1 when a Foreign Table
+** metatable was encountered (out->tag = PZ_TAG_FOREIGN_TAB, out->data = foreignHandleId).
 */
 LUA_API int32_t pz_rawget_str_mt(lua_State *L, int32_t table_ref,
                                  const char *key, int32_t key_len, PzVal *out)
@@ -944,14 +1084,12 @@ LUA_API int32_t pz_rawget_str_mt(lua_State *L, int32_t table_ref,
   GCtab *cur = pz_ref_tab(pz_of(L), table_ref);
   if (LJ_UNLIKELY(!cur)) {
     out->tag = PZ_TAG_NIL;
-    return 0;
+    return PZ_TAG_NIL;
   }
   /* A key not interned in Lua cannot be in any Lua table: only a Foreign Table mt could hold it. */
   GCstr *ks = lj_str_find_interned(G(L), key, (size_t)key_len);
-  TValue k;
-  if (ks) setstrV(L, &k, ks);
   int32_t foreign_px;
-  cTValue *v = pz_raw_chain_get(L, cur, ks ? &k : NULL, &foreign_px);
+  cTValue *v = pz_raw_chain_getstr(cur, ks, &foreign_px);
   return pz_pack_raw_result(v, foreign_px, out);
 }
 
@@ -961,7 +1099,7 @@ LUA_API int32_t pz_rawget_int_mt(lua_State *L, int32_t table_ref, int32_t key, P
   GCtab *cur = pz_ref_tab(pz_of(L), table_ref);
   if (LJ_UNLIKELY(!cur)) {
     out->tag = PZ_TAG_NIL;
-    return 0;
+    return PZ_TAG_NIL;
   }
   TValue k;
   setnumV(&k, (lua_Number)key);
@@ -973,7 +1111,7 @@ LUA_API int32_t pz_rawget_int_mt(lua_State *L, int32_t table_ref, int32_t key, P
 /*
 ** Critical-safe: Lua t[key] lookup (for KahluaThread.tableget / UIManager.tableget).
 ** Walks table-valued __index chains (honouring D16 metatable-chain inheritance).
-** Sets out->tag = PZ_TAG_SLOW only if __index is a function or a Foreign Table is hit.
+** Returns out->tag (PZ_TAG_SLOW if __index is a function or a Foreign Table is hit).
 */
 LUA_API int32_t pz_table_get_str(lua_State *L, int32_t table_ref,
                                  const char *key, int32_t key_len, PzVal *out)
@@ -981,18 +1119,19 @@ LUA_API int32_t pz_table_get_str(lua_State *L, int32_t table_ref,
   GCtab *cur = pz_ref_tab(pz_of(L), table_ref);
   if (LJ_UNLIKELY(!cur)) {
     out->tag = PZ_TAG_SLOW;
-    return 0;
+    return PZ_TAG_SLOW;
   }
   int slow;
   cTValue *v = pz_index_chain_getstr(G(L), cur, lj_str_find_interned(G(L), key, (size_t)key_len), &slow);
   if (slow) {
     out->tag = PZ_TAG_SLOW;
+    return PZ_TAG_SLOW;
   } else if (v) {
     pz_pack_tv(v, out);
-  } else {
-    out->tag = PZ_TAG_NIL;
+    return (int32_t)out->tag;
   }
-  return 0;
+  out->tag = PZ_TAG_NIL;
+  return PZ_TAG_NIL;
 }
 
 /* Critical-safe: rawget(table, pinnedStrRef) with metatable-chain fallback (same results as pz_rawget_str_mt). */
@@ -1000,12 +1139,13 @@ LUA_API int32_t pz_rawget_strref_mt(lua_State *L, int32_t table_ref, int32_t key
 {
   PzState *ps = pz_of(L);
   GCtab *cur = pz_ref_tab(ps, table_ref);
-  if (LJ_UNLIKELY(!cur || !pz_ref_str(ps, key_ref))) {
+  GCstr *ks = pz_ref_str(ps, key_ref);
+  if (LJ_UNLIKELY(!cur || !ks)) {
     out->tag = PZ_TAG_NIL;
-    return 0;
+    return PZ_TAG_NIL;
   }
   int32_t foreign_px;
-  cTValue *v = pz_raw_chain_get(L, cur, &ps->refs[key_ref], &foreign_px);
+  cTValue *v = pz_raw_chain_getstr(cur, ks, &foreign_px);
   return pz_pack_raw_result(v, foreign_px, out);
 }
 
@@ -1017,18 +1157,19 @@ LUA_API int32_t pz_table_get_strref(lua_State *L, int32_t table_ref, int32_t key
   GCstr *ks = pz_ref_str(ps, key_ref);
   if (LJ_UNLIKELY(!cur || !ks)) {
     out->tag = PZ_TAG_SLOW;
-    return 0;
+    return PZ_TAG_SLOW;
   }
   int slow;
   cTValue *v = pz_index_chain_getstr(G(L), cur, ks, &slow);
   if (slow) {
     out->tag = PZ_TAG_SLOW;
+    return PZ_TAG_SLOW;
   } else if (v) {
     pz_pack_tv(v, out);
-  } else {
-    out->tag = PZ_TAG_NIL;
+    return (int32_t)out->tag;
   }
-  return 0;
+  out->tag = PZ_TAG_NIL;
+  return PZ_TAG_NIL;
 }
 
 /* Critical-safe: O(1) empty check without touching Lua stack. */
@@ -1163,23 +1304,7 @@ LUA_API void pz_rawset_str_jfunc(lua_State *L, int32_t table_ref,
   PzState *ps = pz_of(L);
   GCtab *t = pz_ref_tab(ps, table_ref);
   if (LJ_UNLIKELY(!t)) return;
-  GCfunc *fn = NULL;
-  if (LJ_LIKELY(handle_id >= 0 && handle_id < ps->cfunc_cap)) {
-    fn = ps->cfunc_by_id[handle_id];
-  }
-  if (!fn) {
-    lj_gc_check(L);
-    fn = lj_func_newC(L, 0, tabref(L->env));
-    fn->c.f = pz_c_dispatch;
-    fn->c.pz_proxy = ~handle_id;
-    if (handle_id >= 0) {
-      pz_ensure_cfunc_cap(ps, handle_id);
-      if (handle_id < ps->cfunc_cap) {
-        ps->cfunc_by_id[handle_id] = fn;
-        if (handle_id > ps->cfunc_max_id) ps->cfunc_max_id = handle_id;
-      }
-    }
-  }
+  GCfunc *fn = pz_jfunc(L, ps, handle_id);
   /* Anchor fn on stack across lj_str_new. */
   lj_state_checkstack(L, 1);
   setfuncV(L, L->top++, fn);
@@ -1269,6 +1394,13 @@ LUA_API int32_t pz_pcall_bool_args(lua_State *L, int32_t fn_ref, const PzVal *ar
   return out;
 }
 
+/* True if fn is a Lua function with an empty body. proto_bc()[0] is the FUNCF/FUNCV header, [1] the first instruction. */
+static LJ_AINLINE int pz_is_empty_lua(global_State *g, cTValue *fn)
+{
+  if (!tvisfunc(fn) || !isluafunc(funcV(fn)) || g->hookmask != 0) return 0;
+  return bc_op(proto_bc(funcproto(funcV(fn)))[1]) == BC_RET0;
+}
+
 /*
 ** Priority 4: Execute a batch of Event callbacks in a single FFM crossing.
 ** Copies fn_refs and PzVal args onto the C stack BEFORE the first lua_pcall so re-entrant
@@ -1300,8 +1432,10 @@ LUA_API int32_t pz_trigger_batch(lua_State *L, const int32_t *fn_refs, int32_t c
     if (LJ_UNLIKELY(fref <= 0 || fref > ps->refs_used)) {
       continue;
     }
+    cTValue *ftv = &ps->refs[fref];
+    if (pz_is_empty_lua(G(L), ftv)) continue;
     lj_state_checkstack(L, (MSize)(nargs + 2));
-    copyTV(L, L->top++, &ps->refs[fref]);
+    copyTV(L, L->top++, ftv);
     for (int32_t j = 0; j < nargs; j++) {
       pz_push_val(L, ps, &local_args[j]);
     }
@@ -1323,6 +1457,7 @@ static int32_t pz_call_self(lua_State *L, PzState *ps, cTValue *fn, int32_t self
 {
   if (!fn) return PZ_CALL_ABSENT;
   if (!tvisfunc(fn)) return PZ_FALLBACK;
+  if (pz_is_empty_lua(G(L), fn)) return PZ_CALL_SKIPPED;
   PzVal self;
   self.tag = PZ_TAG_REF;
   self.data = (uint64_t)(uint32_t)self_ref;
@@ -1330,21 +1465,22 @@ static int32_t pz_call_self(lua_State *L, PzState *ps, cTValue *fn, int32_t self
 }
 
 /*
-** Priority 6 (LuaBackendClass): Fused rawget(table_ref, key_ref) over metatable chain + void(self) call.
+** Priority 6 (LuaBackendClass): Fused rawget(typeTable, key) over metatable chain + void(self) call.
 ** Matches KahluaTableImpl.rawget semantics (walking direct metatables, NOT __index).
-** Returns PZ_CALL_ABSENT / PZ_CALL_OK / PZ_CALL_ERROR (errObj on stack) / PZ_FALLBACK.
+** Returns PZ_CALL_ABSENT / PZ_CALL_OK / PZ_CALL_SKIPPED / PZ_CALL_ERROR (errObj on stack) / PZ_FALLBACK.
 */
 LUA_API int32_t pz_call_raw_method_void(lua_State *L, int32_t table_ref,
                                         int32_t key_ref, int32_t self_ref)
 {
   PzState *ps = pz_of(L);
   GCtab *cur = pz_ref_tab(ps, table_ref);
-  if (LJ_UNLIKELY(!cur || !pz_ref_str(ps, key_ref) || !pz_valid_ref(ps, self_ref)
+  GCstr *ks = pz_ref_str(ps, key_ref);
+  if (LJ_UNLIKELY(!cur || !ks || !pz_valid_ref(ps, self_ref)
                   || pz_px_is_handle(cur->pz_proxy))) {
     return PZ_FALLBACK;
   }
   int32_t foreign_px;
-  cTValue *fn = pz_raw_chain_get(L, cur, &ps->refs[key_ref], &foreign_px);
+  cTValue *fn = pz_raw_chain_getstr(cur, ks, &foreign_px);
   if (foreign_px) return PZ_FALLBACK;
   return pz_call_self(L, ps, fn, self_ref);
 }

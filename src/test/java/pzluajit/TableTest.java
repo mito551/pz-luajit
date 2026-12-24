@@ -490,4 +490,183 @@ class TableTest {
         assertEquals(3600.0, r[0]);
         assertEquals(3600.0, r[1]);
     }
+
+    @Test
+    void getMetatableAndCachedStringReadsDoNotAllocate() throws Exception {
+        Object[] r = run("mt_alloc.lua",
+                "local Base = { Type = 'ISLabel' }; local arr = {}; "
+                + "for i = 1, 64 do arr[i] = setmetatable({ x = i }, Base) end; return arr, Base");
+        KahluaTableImpl arr = (KahluaTableImpl) r[0];
+        KahluaTableImpl base = (KahluaTableImpl) r[1];
+        KahluaTableImpl[] tables = new KahluaTableImpl[64];
+        for (int i = 0; i < 64; i++) {
+            tables[i] = (KahluaTableImpl) arr.rawget(i + 1);
+        }
+        // Warm up metatable proxies and string decode cache
+        for (int i = 0; i < 20_000; i++) {
+            KahluaTableImpl t = tables[i & 63];
+            assertSame(base, t.getMetatable());
+            assertEquals("ISLabel", t.getMetatable().rawget("Type"));
+        }
+        var tmx = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        int iters = 50_000;
+        long b0 = tmx.getCurrentThreadAllocatedBytes();
+        Object sink = null;
+        for (int i = 0; i < iters; i++) {
+            KahluaTableImpl mt = (KahluaTableImpl) tables[i & 63].getMetatable();
+            sink = mt.delegate.get("Type");
+        }
+        long bytes = tmx.getCurrentThreadAllocatedBytes() - b0;
+        assertEquals("ISLabel", sink);
+        double bytesPerOp = (double) bytes / iters;
+        assertTrue(bytesPerOp < 4.0,
+                "Expected zero allocation for cached getMetatable + delegate.get(String), got " + bytesPerOp + " B/op");
+    }
+
+    @Test
+    void cachedLuaStringReadsStaySoundAcrossGcAddressReuse() throws Exception {
+        KahluaTableImpl box = table("{}");
+        // Populate string cache with transient strings, collect them, allocate new same-length strings
+        for (int round = 0; round < 5; round++) {
+            String expected = String.format("temp_key_%04d_payload", round);
+            run("str_gc1.lua", "local b, s = ...; b.v = s .. '_x'", box, expected);
+            assertEquals(expected + "_x", box.delegate.get("v"));
+            assertEquals(expected + "_x", box.rawget("v"));
+            box.rawset("v", null);
+            run("str_gc2.lua", "collectgarbage('collect'); collectgarbage('collect')");
+        }
+    }
+
+    @Test
+    void mutationGenReadCachesInvalidateAcrossAllMutationPaths() throws Exception {
+        KahluaTableImpl t = s.newTable();
+        KahluaTableImpl mt1 = s.newTable();
+        KahluaTableImpl mt2 = s.newTable();
+        t.rawset("a", "v1");
+        mt1.rawset("inherited", "m1");
+        mt2.rawset("inherited", "m2");
+
+        // Prime all 3 caches: rawMtCache, rawDirectCache, mtCache (including null mt)
+        assertNull(t.getMetatable());
+        assertNull(t.getMetatable()); // cache hit
+        assertEquals("v1", t.rawget("a"));
+        assertEquals("v1", t.rawget("a")); // cache hit
+        assertEquals("v1", t.delegate.get("a"));
+        assertEquals("v1", t.delegate.get("a")); // cache hit
+
+        // 1. Java rawset invalidates rawMt + rawDirect
+        t.rawset("a", "v2");
+        assertEquals("v2", t.rawget("a"));
+        assertEquals("v2", t.delegate.get("a"));
+
+        // 2. Java setMetatable invalidates mtCache + inherited rawget
+        t.setMetatable(mt1);
+        assertSame(mt1, t.getMetatable());
+        assertEquals("m1", t.rawget("inherited"));
+        assertNull(t.delegate.get("inherited")); // delegate.get does NOT walk metatable!
+        mt1.rawset("inherited", "m1_updated");
+        assertEquals("m1_updated", t.rawget("inherited"));
+        t.setMetatable(mt2);
+        assertSame(mt2, t.getMetatable());
+        assertEquals("m2", t.rawget("inherited"));
+
+        // 3. Lua mutation via pcall invalidates caches
+        run("mut_pcall.lua", "local t = ...; t.a = 'from_lua'; setmetatable(t, nil)", t);
+        assertNull(t.getMetatable());
+        assertEquals("from_lua", t.rawget("a"));
+        assertEquals("from_lua", t.delegate.get("a"));
+        assertNull(t.rawget("inherited"));
+
+        // 4. Lua mutation BETWEEN two upcalls inside the SAME pcall invalidates caches
+        String[] observed = new String[2];
+        int[] callIdx = new int[1];
+        s.setGlobal("readInUpcall", (se.krka.kahlua.vm.JavaFunction) (f, n) -> {
+            observed[callIdx[0]++] = (String) t.rawget("a");
+            return 0;
+        });
+        run("mut_mid_pcall.lua",
+                "local t = ...\n"
+                + "readInUpcall()\n"
+                + "t.a = 'mutated_mid_pcall'\n"
+                + "readInUpcall()\n"
+                + "t.a = 'mutated_after_upcall'", t);
+        assertEquals("from_lua", observed[0]);
+        assertEquals("mutated_mid_pcall", observed[1]);
+        assertEquals("mutated_after_upcall", t.rawget("a"));
+
+        // 5. wipe() invalidates caches
+        t.wipe();
+        assertNull(t.rawget("a"));
+        assertNull(t.delegate.get("a"));
+
+        // 6. Native ByteBuffer load() invalidates caches
+        KahluaTableImpl src = s.newTable();
+        src.rawset("a", "loaded_wire");
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocate(256);
+        src.save(bb);
+        bb.flip();
+        assertNull(t.rawget("a")); // prime null cache
+        t.load(bb, 200);
+        assertEquals("loaded_wire", t.rawget("a"));
+        assertEquals("loaded_wire", t.delegate.get("a"));
+
+        // 7. Foreign Table metatable mutated externally in Java is NEVER stale-cached
+        java.util.HashMap<Object, Object> backing = new java.util.HashMap<>();
+        backing.put("live", "first");
+        se.krka.kahlua.vm.KahluaTable foreignMt = new ForeignMapTable(backing);
+        KahluaTableImpl child = s.newTable();
+        child.setMetatable(foreignMt);
+        assertEquals("first", child.rawget("live"));
+        backing.put("live", "second"); // external Java mutation: does NOT bump LuaState.mutationGen!
+        assertEquals("second", child.rawget("live"));
+    }
+
+    private static final class ForeignMapTable implements se.krka.kahlua.vm.KahluaTable {
+        private final java.util.Map<Object, Object> map;
+        ForeignMapTable(java.util.Map<Object, Object> map) { this.map = map; }
+        @Override public void setMetatable(se.krka.kahlua.vm.KahluaTable metatable) {}
+        @Override public se.krka.kahlua.vm.KahluaTable getMetatable() { return null; }
+        @Override public void rawset(Object key, Object value) { if (value == null) map.remove(key); else map.put(key, value); }
+        @Override public Object rawget(Object key) { return map.get(key); }
+        @Override public void rawset(int key, Object value) { rawset((double) key, value); }
+        @Override public Object rawget(int key) { return rawget((double) key); }
+        @Override public int len() { return map.size(); }
+        @Override public se.krka.kahlua.vm.KahluaTableIterator iterator() { return null; }
+        @Override public boolean isEmpty() { return map.isEmpty(); }
+        @Override public void wipe() { map.clear(); }
+        @Override public int size() { return map.size(); }
+        @Override public void save(java.nio.ByteBuffer output) {}
+        @Override public void load(java.nio.ByteBuffer input, int WorldVersion) {}
+        @Override public void save(java.io.DataOutputStream output) {}
+        @Override public void load(java.io.DataInputStream input, int WorldVersion) {}
+        @Override public String getString(String string) { return (String) map.get(string); }
+    }
+
+    @Test
+    void boxDoublePreservesEdgeValues() {
+        Double negZero = pzluajit.vm.Marshal.boxDouble(-0.0);
+        assertEquals(0L, Double.doubleToRawLongBits(negZero), "-0.0 must normalize to +0.0");
+        assertSame(pzluajit.vm.Marshal.boxDouble(0.0), negZero);
+        assertSame(pzluajit.vm.Marshal.boxDouble(1.0), pzluajit.vm.Marshal.boxDouble(1.0));
+        assertSame(pzluajit.vm.Marshal.boxDouble(-1.0), pzluajit.vm.Marshal.boxDouble(-1.0));
+        assertSame(pzluajit.vm.Marshal.boxDouble(10_000.0), pzluajit.vm.Marshal.boxDouble(10_000.0));
+        assertSame(pzluajit.vm.Marshal.boxDouble(-10_000.0), pzluajit.vm.Marshal.boxDouble(-10_000.0));
+        assertSame(pzluajit.vm.Marshal.boxDouble(0.5), pzluajit.vm.Marshal.boxDouble(0.5));
+        assertSame(pzluajit.vm.Marshal.boxDouble(-0.5), pzluajit.vm.Marshal.boxDouble(-0.5));
+        assertSame(pzluajit.vm.Marshal.boxDouble(9999.5), pzluajit.vm.Marshal.boxDouble(9999.5));
+        assertSame(pzluajit.vm.Marshal.boxDouble(-9999.5), pzluajit.vm.Marshal.boxDouble(-9999.5));
+        assertEquals(10_000.5, pzluajit.vm.Marshal.boxDouble(10_000.5));
+        assertEquals(-10_000.5, pzluajit.vm.Marshal.boxDouble(-10_000.5));
+        assertTrue(pzluajit.vm.Marshal.boxDouble(Double.NaN).isNaN());
+        assertEquals(Double.POSITIVE_INFINITY, pzluajit.vm.Marshal.boxDouble(Double.POSITIVE_INFINITY));
+        assertEquals(Double.NEGATIVE_INFINITY, pzluajit.vm.Marshal.boxDouble(Double.NEGATIVE_INFINITY));
+        assertEquals(123456.75, pzluajit.vm.Marshal.boxDouble(123456.75));
+    }
+
+    private Object[] run(String chunkName, String src, Object... args) throws Exception {
+        LuaClosure fn = s.loadAndWrap(src.getBytes(java.nio.charset.StandardCharsets.UTF_8), chunkName, s.globals());
+        Object[] res = s.pcall(fn, args);
+        assertEquals(Boolean.TRUE, res[0], "Lua error: " + (res.length > 1 ? res[1] : ""));
+        return Arrays.copyOfRange(res, 1, res.length);
+    }
 }

@@ -18,38 +18,37 @@ public final class Marshal {
     // Zero-alloc Double cache matching zombie.core.BoxedStaticValues (-10000..10000 ints & .5s)
     // without coupling pzluajit.vm to zombie.* for standalone unit tests.
     private static final int BOX_RANGE = 10_000;
-    private static final Double[] POS_INTS = new Double[BOX_RANGE];
-    private static final Double[] NEG_INTS = new Double[BOX_RANGE];
-    private static final Double[] POS_HALFS = new Double[BOX_RANGE];
-    private static final Double[] NEG_HALFS = new Double[BOX_RANGE];
+    private static final Double[] INTS = new Double[BOX_RANGE * 2 + 1];
+    private static final Double[] HALFS = new Double[BOX_RANGE * 2];
 
     static {
-        for (int i = 0; i < BOX_RANGE; i++) {
-            POS_INTS[i] = (double) i;
-            NEG_INTS[i] = -(double) i;
-            POS_HALFS[i] = i + 0.5;
-            NEG_HALFS[i] = -(i + 0.5);
+        for (int i = -BOX_RANGE; i <= BOX_RANGE; i++) {
+            INTS[i + BOX_RANGE] = (double) i;
         }
-        NEG_INTS[0] = POS_INTS[0]; // normalize -0.0 -> +0.0
+        for (int i = -BOX_RANGE; i < BOX_RANGE; i++) {
+            HALFS[i + BOX_RANGE] = i + 0.5;
+        }
     }
 
     private Marshal() {
     }
 
-    /** Boxes {@code d} using the static cache (normalizing {@code -0.0} to {@code +0.0}). */
+    /** Boxes {@code d} using the static cache (normalizing {@code -0.0} to {@code +0.0}). Kept <35 B for C2 inlining. */
     public static Double boxDouble(double d) {
-        if (d == 0.0) {
-            return POS_INTS[0];
+        int iv = (int) d;
+        int idx = iv + BOX_RANGE;
+        if ((double) iv == d && idx >= 0 && idx < INTS.length) {
+            return INTS[idx];
         }
-        if (d > -BOX_RANGE && d < BOX_RANGE) {
-            double abs = d < 0.0 ? -d : d;
-            int iv = (int) abs;
-            if ((double) iv == abs) {
-                return d < 0.0 ? NEG_INTS[iv] : POS_INTS[iv];
-            }
-            if ((double) iv == abs - 0.5) {
-                return d < 0.0 ? NEG_HALFS[iv] : POS_HALFS[iv];
-            }
+        return boxDoubleSlow(d);
+    }
+
+    private static Double boxDoubleSlow(double d) {
+        double shifted = d - 0.5;
+        int hv = (int) shifted;
+        int hidx = hv + BOX_RANGE;
+        if ((double) hv == shifted && hidx >= 0 && hidx < HALFS.length) {
+            return HALFS[hidx];
         }
         return d;
     }
@@ -61,6 +60,11 @@ public final class Marshal {
      */
     public static Object decodePzVal(LuaState s, MemorySegment seg, long offset) {
         int tag = seg.get(ValueLayout.JAVA_BYTE, offset + LuaJit.PZ_VAL_TAG_OFF) & 0xFF;
+        return decodePzVal(s, tag, seg, offset);
+    }
+
+    /** Overload when {@code tag} was already returned in a register by C (avoids re-reading tag byte). */
+    public static Object decodePzVal(LuaState s, int tag, MemorySegment seg, long offset) {
         switch (tag) {
             case LuaJit.PZ_TAG_NIL:
                 return null;
@@ -72,7 +76,7 @@ public final class Marshal {
             case LuaJit.PZ_TAG_STR: {
                 int len = seg.get(ValueLayout.JAVA_INT, offset + LuaJit.PZ_VAL_AUX_OFF);
                 long addr = seg.get(ValueLayout.JAVA_LONG, offset + LuaJit.PZ_VAL_DATA_OFF);
-                return LuaJit.readUtf8FromPtr(addr, len);
+                return s.decodeLuaString(addr, len);
             }
             case LuaJit.PZ_TAG_USERDATA:
             case LuaJit.PZ_TAG_FUNC_JAVA:

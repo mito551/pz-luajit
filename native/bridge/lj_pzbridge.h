@@ -48,6 +48,7 @@
 #define PZ_CALL_ABSENT   0     /* pz_call_*method_void: no such method */
 #define PZ_CALL_OK       1     /* called, no error */
 #define PZ_CALL_ERROR    2     /* Lua error: errcap + errObj left on the stack */
+#define PZ_CALL_SKIPPED  3     /* empty BC_RET0 Lua method skipped without executing Lua */
 #define PZ_BOOL_FALSE    0     /* pz_pcall_bool_args results */
 #define PZ_BOOL_TRUE     1
 #define PZ_BOOL_OTHER    2     /* returned a non-boolean */
@@ -92,8 +93,8 @@ typedef struct PzFrameInfo {
 #define PZ_WIRE_NESTING  (-2)
 #define PZ_WIRE_OVERFLOW (-3)
 
-/* Java upcall signature invoked by pz_c_dispatch. Returns >=0 on success, <0 to raise lua_error(L). */
-typedef int32_t (*PzDispatchFn)(lua_State *L, int32_t handle_id, int32_t nargs, PzCallFrame *cf);
+/* Java upcall signature invoked by pz_c_dispatch. state_and_depth = (state_id << 8) | (cf_depth + 1); child_l = 0 for mainthread. */
+typedef int32_t (*PzDispatchFn)(int32_t state_and_depth, int32_t handle_id, int32_t nargs, int64_t child_l);
 
 /* Priority 5: FFI-traceable leaf Java upcall signatures (NEVER touch lua_State* L). */
 typedef double  (*PzLeaf0dFn)(int32_t leaf_id, int32_t self_id);
@@ -104,6 +105,10 @@ typedef int32_t (*PzLeaf0bFn)(int32_t leaf_id, int32_t self_id);
 typedef double  (*PzLeafS1dFn)(int32_t leaf_id, double a0);
 typedef double  (*PzLeafS2dFn)(int32_t leaf_id, double a0, double a1);
 typedef double  (*PzLeafS3dFn)(int32_t leaf_id, double a0, double a1, double a2);
+typedef int32_t (*PzLeafV1dFn)(int32_t leaf_id, int32_t self_id, double a0);
+typedef int32_t (*PzLeafV2dFn)(int32_t leaf_id, int32_t self_id, double a0, double a1);
+typedef int32_t (*PzLeafV3dFn)(int32_t leaf_id, int32_t self_id, double a0, double a1, double a2);
+typedef int32_t (*PzLeafV1bFn)(int32_t leaf_id, int32_t self_id, int32_t a0);
 
 /* Internal GC & lifecycle hooks called from lj_gc.c, lj_state.c, lj_func.c, lj_udata.c. */
 LJ_FUNC void lj_gc_marktv_ext(global_State *g, TValue *tv);

@@ -20,6 +20,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -34,6 +35,12 @@ public final class LuaState implements AutoCloseable {
     private static final int AUTO_DRAIN_PROXY_BUDGET = 64;
     private static final Cleaner CLEANER = Cleaner.create();
     private static final Map<Long, WeakReference<LuaState>> STATES = new ConcurrentHashMap<>();
+    private static final int MAX_STATES = 4096;
+    private static final AtomicReferenceArray<WeakReference<LuaState>> BY_ID = new AtomicReferenceArray<>(MAX_STATES);
+    private static final Object STATE_ID_LOCK = new Object();
+    private static int nextStateId = 1;
+    private static int[] freeStateIds = new int[32];
+    private static int freeStateIdTop;
 
     /** Consolidated per-thread VM context: replaces 4 separate ThreadLocal lookups on every hot crossing. */
     static final class ThreadState {
@@ -49,6 +56,14 @@ public final class LuaState implements AutoCloseable {
     private static volatile LuaState PRIMARY;
 
     public final ReentrantLock lock = new ReentrantLock();
+    final int stateId = allocStateId();
+    /** Monotonic generation bumped on every Java table/metatable mutation and Lua execution (invalidates table read caches). */
+    int mutationGen;
+    /** True while executing a Lua call on the main lua_State with activeL/activeCoroutine/ts.current pre-bound. */
+    boolean inMainCall;
+    private LuaState prevMainCur;
+    private MemorySegment prevMainL;
+    private Coroutine prevMainCo;
     public final LuaTables tables = new LuaTables(this);
     public final ClassMetatables classMetatables = new ClassMetatables(this);
     final CrossHeapRegistry registry = new CrossHeapRegistry(this);
@@ -72,6 +87,20 @@ public final class LuaState implements AutoCloseable {
     private final Set<String> loggedThreads = ConcurrentHashMap.newKeySet();
     Throwable lastJavaThrowable;
 
+    // GC-generation-validated direct-mapped cache for interned LuaJIT GCstr* -> Java String (locked by state.lock).
+    private static final int STR_CACHE_SIZE = 512;
+    private static final int STR_CACHE_MASK = STR_CACHE_SIZE - 1;
+    private static final int STR_CACHE_MAX_LEN = 128;
+    private MemorySegment gcGenSeg;
+    private final long[] strCacheAddr = new long[STR_CACHE_SIZE];
+    private final int[] strCacheGen = new int[STR_CACHE_SIZE];
+    private final String[] strCacheVal = new String[STR_CACHE_SIZE];
+
+    // Small re-entrant pool of callback snapshot arrays for triggerBatch (locked by state.lock).
+    private static final int BATCH_POOL_DEPTH = 4;
+    private final LuaClosure[][] batchSnapPool = new LuaClosure[BATCH_POOL_DEPTH][LuaJit.PZ_MAX_BATCH];
+    private int batchDepth;
+
     /** The KahluaThread using this state; stock stdlib resolves the thread via frame.getThread(). */
     public KahluaThread currentKahluaThread;
 
@@ -81,12 +110,15 @@ public final class LuaState implements AutoCloseable {
         private final MemorySegment nativeState;
         private final AtomicBoolean closed;
         private final java.util.List<Integer> leafIds;
+        private final int stateId;
 
-        StateFinalizer(ReentrantLock lock, MemorySegment nativeState, AtomicBoolean closed, java.util.List<Integer> leafIds) {
+        StateFinalizer(ReentrantLock lock, MemorySegment nativeState, AtomicBoolean closed,
+                       java.util.List<Integer> leafIds, int stateId) {
             this.lock = lock;
             this.nativeState = nativeState;
             this.closed = closed;
             this.leafIds = leafIds;
+            this.stateId = stateId;
         }
 
         @Override
@@ -95,6 +127,7 @@ public final class LuaState implements AutoCloseable {
             try {
                 if (closed.compareAndSet(false, true)) {
                     STATES.remove(nativeState.address());
+                    freeStateId(stateId);
                     LeafRegistry.freeAll(leafIds);
                     LuaJit.close(nativeState);
                 }
@@ -102,6 +135,85 @@ public final class LuaState implements AutoCloseable {
                 lock.unlock();
             }
         }
+    }
+
+    private static int allocStateId() {
+        synchronized (STATE_ID_LOCK) {
+            if (freeStateIdTop > 0) {
+                return freeStateIds[--freeStateIdTop];
+            }
+            if (nextStateId < MAX_STATES) {
+                return nextStateId++;
+            }
+            return 0;
+        }
+    }
+
+    private static void freeStateId(int id) {
+        if (id <= 0 || id >= MAX_STATES) {
+            return;
+        }
+        BY_ID.set(id, null);
+        synchronized (STATE_ID_LOCK) {
+            if (freeStateIdTop == freeStateIds.length) {
+                freeStateIds = java.util.Arrays.copyOf(freeStateIds, freeStateIds.length * 2);
+            }
+            freeStateIds[freeStateIdTop++] = id;
+        }
+    }
+
+    static LuaState byId(int id) {
+        if (id > 0 && id < MAX_STATES) {
+            WeakReference<LuaState> wr = BY_ID.get(id);
+            return wr != null ? wr.get() : null;
+        }
+        return null;
+    }
+
+    void bumpMutationGen() {
+        int g = ++mutationGen;
+        if (g == -1) {
+            mutationGen = 0;
+        }
+    }
+
+    boolean beginMainCall(ThreadState ts, MemorySegment l) {
+        if (inMainCall || l != L) {
+            return false;
+        }
+        KahluaThread kt = currentKahluaThread;
+        Coroutine mainCo = (kt != null && kt.currentCoroutine != null) ? kt.currentCoroutine : rootCoroutine;
+        if (mainCo == null) {
+            return false;
+        }
+        prevMainCur = ts.current;
+        prevMainL = activeL;
+        prevMainCo = activeCoroutine;
+        ts.current = this;
+        activeL = L;
+        activeCoroutine = mainCo;
+        inMainCall = true;
+        return true;
+    }
+
+    void endMainCall(ThreadState ts) {
+        inMainCall = false;
+        activeCoroutine = prevMainCo;
+        activeL = prevMainL;
+        ts.current = prevMainCur;
+        prevMainCo = null;
+        prevMainL = null;
+        prevMainCur = null;
+    }
+
+    /** Direct handle lookup by id for {@link LuaCallFrame#get(int)} fast path (caller holds state.lock). */
+    public Object getHandleById(int id) {
+        return registry.getHandle(id);
+    }
+
+    /** Direct proxy lookup by id for {@link LuaCallFrame#get(int)} fast path (caller holds state.lock). */
+    public Object getProxyById(int id) {
+        return registry.getProxy(id);
     }
 
     LeafRegistry.RegisteredLeaf cachedLeaf(se.krka.kahlua.vm.JavaFunction fn) {
@@ -137,14 +249,16 @@ public final class LuaState implements AutoCloseable {
 
         @Override
         public void close() {
-            ts.entered = prevEntered;
             try {
                 if (!closed.get()) {
                     LuaJit.popTo(l, base);
                 }
             } finally {
-                ts.lockDepth--;
-                lock.unlock();
+                if (prevEntered != LuaState.this) {
+                    ts.entered = prevEntered;
+                    ts.lockDepth--;
+                    lock.unlock();
+                }
             }
         }
     }
@@ -167,8 +281,14 @@ public final class LuaState implements AutoCloseable {
         if (THREADCHECK) {
             checkThreadAccess();
         }
-        acquireLock(ts);
         LuaState prevEntered = ts.entered;
+        if (prevEntered == this) {
+            if (closed.get()) {
+                throw new IllegalStateException("pz-luajit: state closed");
+            }
+            return this;
+        }
+        acquireLock(ts);
         ts.entered = this;
         try {
             if (closed.get()) {
@@ -192,6 +312,9 @@ public final class LuaState implements AutoCloseable {
     }
 
     void exitFast(ThreadState ts, LuaState prevEntered) {
+        if (prevEntered == this) {
+            return;
+        }
         ts.entered = prevEntered;
         ts.lockDepth--;
         lock.unlock();
@@ -214,8 +337,13 @@ public final class LuaState implements AutoCloseable {
             checkThreadAccess();
         }
         ThreadState ts = TLS.get();
-        acquireLock(ts);
         LuaState prevEntered = ts.entered;
+        if (prevEntered == this) {
+            checkOpen();
+            MemorySegment cur = activeL != null ? activeL : L;
+            return new LuaScope(cur, LuaJit.getTop(cur), ts, this);
+        }
+        acquireLock(ts);
         ts.entered = this;
         try {
             checkOpen();
@@ -308,8 +436,12 @@ public final class LuaState implements AutoCloseable {
             throw new OutOfMemoryError("pz-luajit: luaL_newstate returned null");
         }
         LuaJit.openLibs(s.L);
-        STATES.put(s.L.address(), new WeakReference<>(s));
-        s.cleanable = CLEANER.register(s, new StateFinalizer(s.lock, s.L, s.closed, s.leafIds));
+        WeakReference<LuaState> wr = new WeakReference<>(s);
+        STATES.put(s.L.address(), wr);
+        if (s.stateId > 0) {
+            BY_ID.set(s.stateId, wr);
+        }
+        s.cleanable = CLEANER.register(s, new StateFinalizer(s.lock, s.L, s.closed, s.leafIds, s.stateId));
         Stats.maybeStart();
         s.bridge.install();
         if (bindToThread) {
@@ -329,6 +461,40 @@ public final class LuaState implements AutoCloseable {
 
     long mainLAddress() {
         return L.address();
+    }
+
+    MemorySegment mainL() {
+        return L;
+    }
+
+    void initGcGen(MemorySegment seg) {
+        this.gcGenSeg = seg;
+        java.util.Arrays.fill(strCacheGen, -1);
+    }
+
+    /**
+     * Decodes a LuaJIT {@code GCstr*} data pointer into a Java {@link String} using a per-state
+     * direct-mapped cache invalidated whenever {@code pz_gc_clearweak} bumps {@code gc_gen}
+     * before {@code gc_sweepstr} can free/reuse any string address. Caller holds {@link #lock}.
+     */
+    String decodeLuaString(long addr, int len) {
+        if (len <= 0) {
+            return "";
+        }
+        MemorySegment genSeg = this.gcGenSeg;
+        if (genSeg != null && len <= STR_CACHE_MAX_LEN) {
+            int gen = genSeg.get(ValueLayout.JAVA_INT, 0L);
+            int slot = ((int) (addr >>> 3) ^ (int) (addr >>> 15)) & STR_CACHE_MASK;
+            if (strCacheAddr[slot] == addr && strCacheGen[slot] == gen) {
+                return strCacheVal[slot];
+            }
+            String s = LuaJit.readUtf8FromPtr(addr, len);
+            strCacheAddr[slot] = addr;
+            strCacheGen[slot] = gen;
+            strCacheVal[slot] = s;
+            return s;
+        }
+        return LuaJit.readUtf8FromPtr(addr, len);
     }
 
     /** New empty Lua table wrapped as its proxy. */
@@ -441,7 +607,14 @@ public final class LuaState implements AutoCloseable {
             for (Object a : args) {
                 s.push(a);
             }
-            int status = LuaJit.pcall(s.l, args.length, LuaJit.LUA_MULTRET, s.base + 1);
+            int status;
+            boolean mainScope = beginMainCall(s.ts, s.l);
+            try {
+                status = LuaJit.pcall(s.l, args.length, LuaJit.LUA_MULTRET, s.base + 1);
+            } finally {
+                bumpMutationGen();
+                if (mainScope) endMainCall(s.ts);
+            }
             if (status != LuaJit.LUA_OK) {
                 Object errObj = s.pop(s.base + 2);
                 LuaFailure failure = traces.captureError(errObj, lastJavaThrowable);
@@ -524,13 +697,21 @@ public final class LuaState implements AutoCloseable {
         try {
             MemorySegment l = activeOrMainL();
             lastJavaThrowable = null;
-            int status = argRef > 0 ? LuaJit.pzPcallVoid1Ref(l, c.ref, argRef) : LuaJit.pzPcallVoid0(l, c.ref);
+            int status;
+            boolean mainScope = beginMainCall(ts, l);
+            try {
+                status = argRef > 0 ? LuaJit.pzPcallVoid1Ref(l, c.ref, argRef) : LuaJit.pzPcallVoid0(l, c.ref);
+            } finally {
+                if (mainScope) endMainCall(ts);
+            }
             if (status == LuaJit.LUA_OK) {
+                bumpMutationGen();
                 return null;
             }
             if (status == LuaJit.PZ_FALLBACK) {
                 return FAST_PCALL_FALLBACK;
             }
+            bumpMutationGen();
             return voidResult(popFastError(l));
         } finally {
             exitFast(ts, prev);
@@ -606,25 +787,26 @@ public final class LuaState implements AutoCloseable {
         if (nargs > LuaJit.PZ_MAX_CALL_ARGS) {
             return -1;
         }
-        LuaClosure[] snap = new LuaClosure[count];
-        for (int i = 0; i < count; i++) {
-            LuaClosure c = callbacks.get(i);
-            if (c == null || c.state != this || c.ref <= 0) {
-                return -1;
-            }
-            snap[i] = c;
-        }
         ThreadState ts = TLS.get();
         LuaState prevEntered = enterFast(ts);
+        LuaClosure[] snap = null;
+        boolean pooledSnap = false;
         try {
+            if (batchDepth < BATCH_POOL_DEPTH) {
+                snap = batchSnapPool[batchDepth++];
+                pooledSnap = true;
+            } else {
+                snap = new LuaClosure[count];
+            }
+            for (int i = 0; i < count; i++) {
+                LuaClosure c = callbacks.get(i);
+                if (c == null || c.state != this || c.ref <= 0) {
+                    return -1;
+                }
+                snap[i] = c;
+            }
             MemorySegment l = activeOrMainL();
             LuaJit.Scratch sc = ts.scratch;
-            // Pack args into local arrays/staging BEFORE writing fnBuf so ensureUserdataHandleId
-            // (which may touch sc.buf during classMetatables) cannot clobber staged data.
-            int[] fnRefs = new int[count];
-            for (int i = 0; i < count; i++) {
-                fnRefs[i] = snap[i].ref;
-            }
             int offset = 0;
             while (offset < count) {
                 MemorySegment argBuf = sc.callArgs;
@@ -636,12 +818,19 @@ public final class LuaState implements AutoCloseable {
                 MemorySegment fnBuf = sc.batchFns;
                 int rem = count - offset;
                 for (int i = 0; i < rem; i++) {
-                    fnBuf.setAtIndex(ValueLayout.JAVA_INT, i, fnRefs[offset + i]);
+                    fnBuf.setAtIndex(ValueLayout.JAVA_INT, i, snap[offset + i].ref);
                 }
                 int startGen = genPtr != null ? genPtr.get(ValueLayout.JAVA_INT, 0L) : 0;
                 lastJavaThrowable = null;
-                int rc = LuaJit.pzTriggerBatch(l, fnBuf, rem, argBuf, nargs,
-                        genPtr != null ? genPtr : MemorySegment.NULL, startGen);
+                int rc;
+                boolean mainScope = beginMainCall(ts, l);
+                try {
+                    rc = LuaJit.pzTriggerBatch(l, fnBuf, rem, argBuf, nargs,
+                            genPtr != null ? genPtr : MemorySegment.NULL, startGen);
+                } finally {
+                    bumpMutationGen();
+                    if (mainScope) endMainCall(ts);
+                }
                 if (rc == 0) {
                     return 0;
                 }
@@ -662,6 +851,10 @@ public final class LuaState implements AutoCloseable {
             }
             return 0;
         } finally {
+            if (pooledSnap) {
+                java.util.Arrays.fill(snap, 0, count, null);
+                batchDepth--;
+            }
             exitFast(ts, prevEntered);
         }
     }
@@ -682,7 +875,14 @@ public final class LuaState implements AutoCloseable {
             MemorySegment l = activeOrMainL();
             int keyRef = tables.pinnedKeyRef(l, key);
             lastJavaThrowable = null;
-            return handledCallResult(l, LuaJit.pzCallRawMethodVoid(l, tt.ref, keyRef, st.ref), false);
+            int rc;
+            boolean mainScope = beginMainCall(ts, l);
+            try {
+                rc = LuaJit.pzCallRawMethodVoid(l, tt.ref, keyRef, st.ref);
+            } finally {
+                if (mainScope) endMainCall(ts);
+            }
+            return handledCallResult(l, rc, false);
         } finally {
             exitFast(ts, prevEntered);
         }
@@ -703,7 +903,14 @@ public final class LuaState implements AutoCloseable {
             MemorySegment l = activeOrMainL();
             int keyRef = tables.pinnedKeyRef(l, key);
             lastJavaThrowable = null;
-            return handledCallResult(l, LuaJit.pzCallMethodVoid(l, t.ref, keyRef, t.ref), true);
+            int rc;
+            boolean mainScope = beginMainCall(ts, l);
+            try {
+                rc = LuaJit.pzCallMethodVoid(l, t.ref, keyRef, t.ref);
+            } finally {
+                if (mainScope) endMainCall(ts);
+            }
+            return handledCallResult(l, rc, true);
         } finally {
             exitFast(ts, prevEntered);
         }
@@ -713,8 +920,12 @@ public final class LuaState implements AutoCloseable {
     private boolean handledCallResult(MemorySegment l, int rc, boolean absentHandled) {
         switch (rc) {
             case LuaJit.PZ_CALL_OK:
+                bumpMutationGen();
+                return true;
+            case LuaJit.PZ_CALL_SKIPPED:
                 return true;
             case LuaJit.PZ_CALL_ERROR:
+                bumpMutationGen();
                 reportFastError(l);
                 return true;
             case LuaJit.PZ_CALL_ABSENT:
@@ -780,13 +991,21 @@ public final class LuaState implements AutoCloseable {
                 return FAST_PCALL_FALLBACK;
             }
             lastJavaThrowable = null;
-            int status = LuaJit.pzPcallVoidArgs(l, c.ref, buf, nargs);
+            int status;
+            boolean mainScope = beginMainCall(ts, l);
+            try {
+                status = LuaJit.pzPcallVoidArgs(l, c.ref, buf, nargs);
+            } finally {
+                if (mainScope) endMainCall(ts);
+            }
             if (status == LuaJit.LUA_OK) {
+                bumpMutationGen();
                 return null;
             }
             if (status == LuaJit.PZ_FALLBACK) {
                 return FAST_PCALL_FALLBACK;
             }
+            bumpMutationGen();
             return voidResult(popFastError(l));
         } finally {
             exitFast(ts, prev);
@@ -807,7 +1026,14 @@ public final class LuaState implements AutoCloseable {
     }
 
     private Object finishPcallVoid(LuaScope s, int nargs) {
-        int status = LuaJit.pcall(s.l, nargs, 0, s.base + 1);
+        int status;
+        boolean mainScope = beginMainCall(s.ts, s.l);
+        try {
+            status = LuaJit.pcall(s.l, nargs, 0, s.base + 1);
+        } finally {
+            bumpMutationGen();
+            if (mainScope) endMainCall(s.ts);
+        }
         if (status == LuaJit.LUA_OK) {
             return null;
         }
@@ -883,14 +1109,25 @@ public final class LuaState implements AutoCloseable {
                 return FAST_PCALL_FALLBACK;
             }
             lastJavaThrowable = null;
-            switch (LuaJit.pzPcallBoolArgs(l, c.ref, buf, nargs)) {
+            int rc;
+            boolean mainScope = beginMainCall(ts, l);
+            try {
+                rc = LuaJit.pzPcallBoolArgs(l, c.ref, buf, nargs);
+            } finally {
+                if (mainScope) endMainCall(ts);
+            }
+            switch (rc) {
                 case LuaJit.PZ_BOOL_TRUE:
+                    bumpMutationGen();
                     return Boolean.TRUE;
                 case LuaJit.PZ_BOOL_FALSE:
+                    bumpMutationGen();
                     return Boolean.FALSE;
                 case LuaJit.PZ_BOOL_OTHER:
+                    bumpMutationGen();
                     return null;
                 case LuaJit.PZ_BOOL_ERROR:
+                    bumpMutationGen();
                     popFastError(l);
                     return PCALL_ERROR_MARKER;
                 default:
@@ -915,7 +1152,14 @@ public final class LuaState implements AutoCloseable {
     }
 
     private Object finishPcallBoolean(LuaScope s, int nargs) {
-        int status = LuaJit.pcall(s.l, nargs, 1, s.base + 1);
+        int status;
+        boolean mainScope = beginMainCall(s.ts, s.l);
+        try {
+            status = LuaJit.pcall(s.l, nargs, 1, s.base + 1);
+        } finally {
+            bumpMutationGen();
+            if (mainScope) endMainCall(s.ts);
+        }
         if (status != LuaJit.LUA_OK) {
             Object errObj = s.pop(s.base + 2);
             traces.captureError(errObj, lastJavaThrowable);
@@ -993,7 +1237,13 @@ public final class LuaState implements AutoCloseable {
         bridge.pushErrcap(s.l);
         int status = LuaJit.loadBuffer(s.l, src, "@" + chunkName);
         if (status == LuaJit.LUA_OK) {
-            status = LuaJit.pcall(s.l, 0, LuaJit.LUA_MULTRET, s.base + 1);
+            boolean mainScope = beginMainCall(s.ts, s.l);
+            try {
+                status = LuaJit.pcall(s.l, 0, LuaJit.LUA_MULTRET, s.base + 1);
+            } finally {
+                bumpMutationGen();
+                if (mainScope) endMainCall(s.ts);
+            }
         }
         if (status != LuaJit.LUA_OK) {
             Object errObj = s.pop(s.base + 2);
@@ -1049,6 +1299,7 @@ public final class LuaState implements AutoCloseable {
         try (LuaScope s = enter()) {
             s.push(v);
             LuaJit.setField(s.l, LuaJit.LUA_GLOBALSINDEX, name);
+            bumpMutationGen();
         }
     }
 
@@ -1072,7 +1323,7 @@ public final class LuaState implements AutoCloseable {
      * ponytail: a fixed wait; a lock holder legitimately busier than that also gets the error.
      */
     private void acquireLock(ThreadState ts) {
-        if (ts.lockDepth == 0 || lock.isHeldByCurrentThread()) {
+        if (ts.lockDepth == 0 || ts.entered == this || lock.isHeldByCurrentThread()) {
             lock.lock();
             ts.lockDepth++;
             return;

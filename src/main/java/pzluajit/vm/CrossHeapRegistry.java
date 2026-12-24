@@ -41,7 +41,8 @@ final class CrossHeapRegistry {
     private Object[] idKeys = new Object[INITIAL_MAP_CAP];
     private int[] idVals = new int[INITIAL_MAP_CAP];
     private int liveHandles;
-    private final List<Object> idToObject = new ArrayList<>();
+    private Object[] idToObject = new Object[256];
+    private int idCount;
     private int[] handleGenerations = new int[256];
     private int[] handleFreeIds = new int[64];
     private int handleFreeTop;
@@ -63,7 +64,8 @@ final class CrossHeapRegistry {
     private int proxyCounter;
     private int[] proxyFreeIds = new int[64];
     private int proxyFreeTop;
-    private final ArrayList<ProxyRef> proxyById = new ArrayList<>();
+    private ProxyRef[] proxyById = new ProxyRef[256];
+    private int proxyByIdSize;
     private final Queue<ReleasedProxy> proxyReleaseQueue = new ConcurrentLinkedQueue<>();
 
     CrossHeapRegistry(LuaState state) {
@@ -80,11 +82,14 @@ final class CrossHeapRegistry {
         int id;
         if (handleFreeTop > 0) {
             id = handleFreeIds[--handleFreeTop];
-            idToObject.set(id, o);
+            idToObject[id] = o;
             handleGenerations[id]++;
         } else {
-            id = idToObject.size();
-            idToObject.add(o);
+            id = idCount++;
+            if (id >= idToObject.length) {
+                idToObject = Arrays.copyOf(idToObject, idToObject.length * 2);
+            }
+            idToObject[id] = o;
             if (id >= handleGenerations.length) {
                 handleGenerations = Arrays.copyOf(handleGenerations, handleGenerations.length * 2);
             }
@@ -191,15 +196,12 @@ final class CrossHeapRegistry {
     }
 
     Object getHandle(int id) {
-        if (id < 0 || id >= idToObject.size()) {
-            return null;
-        }
-        return idToObject.get(id);
+        return (id >= 0 && id < idCount) ? idToObject[id] : null;
     }
 
     void markHandleReleased(UserdataHandle handle) {
         int id = handle.id();
-        if (id < idToObject.size() && handleGenerations[id] == handle.gen()) {
+        if (id < idCount && handleGenerations[id] == handle.gen()) {
             pendingHandleReleases.add(handle);
         }
     }
@@ -211,16 +213,16 @@ final class CrossHeapRegistry {
     private void releaseHandle(UserdataHandle handle) {
         int id = handle.id();
         int gen = handle.gen();
-        if (id >= idToObject.size() || handleGenerations[id] != gen) {
+        if (id >= idCount || handleGenerations[id] != gen) {
             return;
         }
-        Object o = idToObject.get(id);
+        Object o = idToObject[id];
         if (o == null) {
             return;
         }
         handleGenerations[id] = gen + 1;
         removeHandleId(o, id);
-        idToObject.set(id, null);
+        idToObject[id] = null;
         if (handleFreeTop == handleFreeIds.length) {
             handleFreeIds = Arrays.copyOf(handleFreeIds, handleFreeIds.length * 2);
         }
@@ -231,10 +233,10 @@ final class CrossHeapRegistry {
 
     /** O(1) zero-FFM lookup of an already-proxied Lua object by its native {@code pz_proxy - 1} id. */
     Object getProxy(int id) {
-        if (id < 0 || id >= proxyById.size()) {
+        if (id < 0 || id >= proxyByIdSize) {
             return null;
         }
-        ProxyRef wr = proxyById.get(id);
+        ProxyRef wr = proxyById[id];
         return wr != null ? wr.get() : null;
     }
 
@@ -294,8 +296,8 @@ final class CrossHeapRegistry {
 
     int liveProxyCount() {
         int live = 0;
-        for (int i = 0; i < proxyById.size(); i++) {
-            ProxyRef wr = proxyById.get(i);
+        for (int i = 0; i < proxyByIdSize; i++) {
+            ProxyRef wr = proxyById[i];
             if (wr != null && wr.get() != null) {
                 live++;
             }
@@ -331,11 +333,11 @@ final class CrossHeapRegistry {
         while (drainedProxies < maxProxies && (entry = proxyReleaseQueue.poll()) != null) {
             int ref = entry.ref();
             int id = entry.id();
-            ProxyRef current = id < proxyById.size() ? proxyById.get(id) : null;
+            ProxyRef current = id < proxyByIdSize ? proxyById[id] : null;
             if (current != null && current.ref == ref) {
                 // Single critical C call clears obj->pz_proxy (if still matching id+1) and unrefs.
                 LuaJit.pzUnrefProxy(l, ref, id);
-                proxyById.set(id, null);
+                proxyById[id] = null;
                 pushProxyFreeId(id);
             } else {
                 LuaJit.unref(l, LUA_REGISTRYINDEX, ref);
@@ -366,10 +368,17 @@ final class CrossHeapRegistry {
     }
 
     private void proxyByIdSet(int id, ProxyRef wr) {
-        while (proxyById.size() <= id) {
-            proxyById.add(null);
+        if (id >= proxyById.length) {
+            int newCap = proxyById.length * 2;
+            while (newCap <= id) {
+                newCap *= 2;
+            }
+            proxyById = Arrays.copyOf(proxyById, newCap);
         }
-        proxyById.set(id, wr);
+        proxyById[id] = wr;
+        if (id >= proxyByIdSize) {
+            proxyByIdSize = id + 1;
+        }
     }
 
     private Object makeProxy(MemorySegment l, int type, int ref, int id) {

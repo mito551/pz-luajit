@@ -27,6 +27,10 @@ local c_leaf_0b  = ffi.cast("int32_t (*)(int32_t, const int32_t *)", leafPtrs[5]
 local c_leaf_s1d = ffi.cast("double (*)(int32_t, double)", leafPtrs[6])
 local c_leaf_s2d = ffi.cast("double (*)(int32_t, double, double)", leafPtrs[7])
 local c_leaf_s3d = ffi.cast("double (*)(int32_t, double, double, double)", leafPtrs[8])
+local c_leaf_v1d = ffi.cast("int32_t (*)(int32_t, const int32_t *, double)", leafPtrs[9])
+local c_leaf_v2d = ffi.cast("int32_t (*)(int32_t, const int32_t *, double, double)", leafPtrs[10])
+local c_leaf_v3d = ffi.cast("int32_t (*)(int32_t, const int32_t *, double, double, double)", leafPtrs[11])
+local c_leaf_v1b = ffi.cast("int32_t (*)(int32_t, const int32_t *, int32_t)", leafPtrs[12])
 
 -- Leaf wrapper factories: stay 100% inside LuaJIT traces (zero NYI C-call aborts).
 -- Uses select("#", ...) so explicit nil args (e.g. obj:getX(nil)) and >2 extra args
@@ -100,6 +104,36 @@ local function mkleaf(kind, leafId, fb)
 				if r == r then return r end
 			end
 			return fb(a0, a1, a2, ...)
+		end
+	elseif kind == 9 then
+		return function(self, a0, ...)
+			if nat_select("#", ...) == 0 and nat_type(self) == "userdata" and nat_type(a0) == "number" then
+				if c_leaf_v1d(leafId, self, a0) >= 0 then return end
+			end
+			return fb(self, a0, ...)
+		end
+	elseif kind == 10 then
+		return function(self, a0, a1, ...)
+			if nat_select("#", ...) == 0 and nat_type(self) == "userdata"
+				and nat_type(a0) == "number" and nat_type(a1) == "number" then
+				if c_leaf_v2d(leafId, self, a0, a1) >= 0 then return end
+			end
+			return fb(self, a0, a1, ...)
+		end
+	elseif kind == 11 then
+		return function(self, a0, a1, a2, ...)
+			if nat_select("#", ...) == 0 and nat_type(self) == "userdata"
+				and nat_type(a0) == "number" and nat_type(a1) == "number" and nat_type(a2) == "number" then
+				if c_leaf_v3d(leafId, self, a0, a1, a2) >= 0 then return end
+			end
+			return fb(self, a0, a1, a2, ...)
+		end
+	elseif kind == 12 then
+		return function(self, a0, ...)
+			if nat_select("#", ...) == 0 and nat_type(self) == "userdata" and nat_type(a0) == "boolean" then
+				if c_leaf_v1b(leafId, self, a0 and 1 or 0) >= 0 then return end
+			end
+			return fb(self, a0, ...)
 		end
 	end
 	return fb

@@ -35,7 +35,7 @@ final class LuaBridge {
         try {
             MethodHandles.Lookup lookup = MethodHandles.lookup();
             MethodType cfn = MethodType.methodType(int.class, MemorySegment.class);
-            MethodType pzDispatch = MethodType.methodType(int.class, MemorySegment.class, int.class, int.class, MemorySegment.class);
+            MethodType pzDispatch = MethodType.methodType(int.class, int.class, int.class, int.class, long.class);
             DISPATCH_STUB = LuaJit.createDispatchUpcallStub(lookup.findStatic(LuaBridge.class, "upcallDispatch", pzDispatch));
             GC_STUB = LuaJit.createUpcallStub(lookup.findStatic(LuaBridge.class, "upcallGc", cfn));
             CLASSIDX_STUB = LuaJit.createUpcallStub(lookup.findStatic(LuaBridge.class, "upcallClassIndex", cfn));
@@ -54,6 +54,8 @@ final class LuaBridge {
 
     private final LuaState state;
     private BridgeRefs refs;
+    private MemorySegment[] frameSegs;
+    private LuaCallFrame[] framePool;
 
     LuaBridge(LuaState state) {
         this.state = state;
@@ -76,7 +78,17 @@ final class LuaBridge {
         try (LuaState.LuaScope scope = state.enter()) {
             MemorySegment l = scope.l;
             LeafRegistry.ensureStubsInstalled();
-            LuaJit.pzInit(l, DISPATCH_STUB);
+            LuaJit.pzInit(l, DISPATCH_STUB, state.stateId);
+            MemorySegment framesBase = LuaJit.pzFramesBase(l).reinterpret((long) LuaJit.PZ_MAX_CALL_DEPTH * LuaJit.PZ_CF_SIZE);
+            MemorySegment[] segs = new MemorySegment[LuaJit.PZ_MAX_CALL_DEPTH];
+            LuaCallFrame[] pool = new LuaCallFrame[LuaJit.PZ_MAX_CALL_DEPTH];
+            for (int i = 0; i < LuaJit.PZ_MAX_CALL_DEPTH; i++) {
+                segs[i] = framesBase.asSlice((long) i * LuaJit.PZ_CF_SIZE, LuaJit.PZ_CF_SIZE);
+                pool[i] = new LuaCallFrame(state, null, segs[i], 1, 0, null);
+            }
+            this.frameSegs = segs;
+            this.framePool = pool;
+            state.initGcGen(LuaJit.pzGcGenPtr(l).reinterpret(4L));
             int status = LuaJit.loadBuffer(l, src, "@bridge.lua");
             if (status != LUA_OK) {
                 throw new IllegalStateException("pz-luajit: bridge.lua failed to load");
@@ -266,6 +278,7 @@ final class LuaBridge {
                 LuaJit.pushString(l, "__gc");
                 LuaJit.pushRegistryRef(l, refs.gcFn);
                 LuaJit.rawSet(l, -3);
+                state.bumpMutationGen();
             } else {
                 LuaJit.pop(l, 1);
             }
@@ -307,7 +320,14 @@ final class LuaBridge {
             for (Object arg : args) {
                 s.push(arg);
             }
-            int status = LuaJit.pcall(s.l, args.length, 1, 0);
+            int status;
+            boolean mainScope = state.beginMainCall(s.ts, s.l);
+            try {
+                status = LuaJit.pcall(s.l, args.length, 1, 0);
+            } finally {
+                state.bumpMutationGen();
+                if (mainScope) state.endMainCall(s.ts);
+            }
             if (status != LUA_OK) {
                 String msg = LuaJit.toUtf8String(s.l, s.base + 1);
                 throw new RuntimeException(msg != null ? msg : "pz-luajit: error value is not a string");
@@ -352,6 +372,7 @@ final class LuaBridge {
             if (s == null) {
                 return 0;
             }
+            s.bumpMutationGen();
             return body.run(l, s);
         } catch (Throwable t) {
             if (s != null) {
@@ -364,19 +385,35 @@ final class LuaBridge {
     /**
      * Native C-trampoline dispatch upcall invoked directly by {@code pz_c_dispatch} in lj_pzbridge.c.
      * Name kept as {@code upcallDispatch} so {@code KahluaThread.isLuaMainloop} matches it.
+     * Takes primitive {@code stateAndDepth} = {@code (stateId << 8) | (cfDepth + 1)} and {@code childL}
+     * (0 on mainthread) so Panama's upcall stub allocates zero MemorySegments and main-thread upcalls
+     * skip {@code ThreadLocal.get()} and scope save/restore completely.
      * Returns {@code >= 0} on success (with inline results in {@code cf}), or {@code -1} with error pushed on {@code l}.
      */
-    private static int upcallDispatch(MemorySegment l, int handleId, int nargs, MemorySegment cfPtr) {
+    private static int upcallDispatch(int stateAndDepth, int handleId, int nargs, long childL) {
         // Never let a Throwable escape a Panama upcall: the JVM aborts instead of raising a Lua error.
         try {
-            return upcallDispatchScoped(l, handleId, nargs, cfPtr);
+            int cfDepth = (stateAndDepth & 0xFF) - 1;
+            LuaState s = LuaState.byId(stateAndDepth >>> 8);
+            if (childL == 0L && s != null && s.inMainCall) {
+                s.bumpMutationGen();
+                return upcallDispatchMainFast(s, handleId, nargs, cfDepth);
+            }
+            return upcallDispatchScoped(s, handleId, nargs, cfDepth, childL);
         } catch (Throwable t) {
             try {
-                LuaState s = LuaState.threadState().entered;
+                LuaState s = LuaState.byId(stateAndDepth >>> 8);
+                if (s == null) {
+                    s = LuaState.threadState().entered;
+                }
                 if (s != null) {
                     s.lastJavaThrowable = t;
                 }
-                LuaJit.pushString(l, String.valueOf(t));
+                MemorySegment l = (childL == 0L && s != null) ? s.mainL()
+                        : (childL != 0L ? MemorySegment.ofAddress(childL) : null);
+                if (l != null) {
+                    LuaJit.pushString(l, String.valueOf(t));
+                }
             } catch (Throwable ignored) {
                 return 0;
             }
@@ -384,18 +421,91 @@ final class LuaBridge {
         }
     }
 
-    private static int upcallDispatchScoped(MemorySegment l, int handleId, int nargs, MemorySegment cfPtr) {
-        LuaState.ThreadState ts = LuaState.threadState();
-        LuaState s = ts.entered;
-        if (s == null) {
-            s = LuaState.stateForUpcall(l);
-            if (s == null) {
-                return 0;
+    private static int upcallDispatchMainFast(LuaState s, int handleId, int nargs, int cfDepth) {
+        s.lastJavaThrowable = null;
+        LuaCallFrame pooled = null;
+        try {
+            Object fn = s.registry.getHandle(handleId);
+            if (!(fn instanceof JavaFunction jf)) {
+                return handleNotJavaFunction(s.mainL(), handleId);
+            }
+            LuaCallFrame frame;
+            if (cfDepth >= 0 && s.bridge.framePool != null) {
+                pooled = s.bridge.framePool[cfDepth];
+                pooled.resetPooledMain(s.mainL(), nargs, s.cachedGlobals(), s.activeCoroutine);
+                frame = pooled;
+            } else {
+                frame = fallbackNewFrame(s, s.mainL(), nargs);
+            }
+            int rc = invokeJavaFunction(jf, frame, nargs);
+            return frame.finishReturn(rc);
+        } catch (Throwable t) {
+            return handleUpcallError(s, s.mainL(), t);
+        } finally {
+            if (pooled != null) {
+                pooled.clearPooledArgs();
             }
         }
+    }
+
+    private static int invokeJavaFunction(JavaFunction jf, LuaCallFrame frame, int nargs) {
+        if (jf instanceof se.krka.kahlua.integration.expose.LuaJavaInvoker lji) {
+            // Direct FastInvoker dispatch ahead of LuaJavaInvoker.call so mods patching call() cannot shadow it.
+            int rc = FastInvoker.tryCall(lji, frame, nargs);
+            return rc >= 0 ? rc : lji.call(frame, nargs);
+        }
+        if (jf instanceof se.krka.kahlua.integration.expose.MultiLuaJavaInvoker mlji) {
+            int rc = FastInvoker.tryCallMulti(mlji, frame, nargs);
+            return rc >= 0 ? rc : mlji.call(frame, nargs);
+        }
+        return jf.call(frame, nargs);
+    }
+
+    private static LuaCallFrame fallbackNewFrame(LuaState s, MemorySegment l, int nargs) {
+        LuaCallFrame frame = new LuaCallFrame(s, l, null, 1, nargs, null);
+        frame.environment = s.cachedGlobals();
+        return frame;
+    }
+
+    private static int handleNotJavaFunction(MemorySegment l, int handleId) {
+        LuaJit.pushString(l, "pz-luajit: handle " + handleId + " is not a JavaFunction");
+        return -1;
+    }
+
+    private static int handleUpcallError(LuaState s, MemorySegment l, Throwable t) {
+        s.lastJavaThrowable = t;
+        try {
+            LuaJit.pushString(l, String.valueOf(t));
+        } catch (Throwable ignored) {
+            LuaJit.pushString(l, "pz-luajit: java error");
+        }
+        return -1;
+    }
+
+    private static int upcallDispatchScoped(LuaState s, int handleId, int nargs, int cfDepth, long childL) {
+        LuaState.ThreadState ts = LuaState.threadState();
+        if (s == null) {
+            s = ts.entered;
+        }
+        MemorySegment l;
+        boolean isMainL = (childL == 0L);
+        if (isMainL && s != null) {
+            l = s.mainL();
+        } else {
+            l = MemorySegment.ofAddress(childL);
+            if (s == null) {
+                s = LuaState.stateForUpcall(l);
+                if (s == null) {
+                    return 0;
+                }
+            }
+            isMainL = (childL == s.mainLAddress());
+        }
+        s.bumpMutationGen();
         LuaState prev = ts.current;
         MemorySegment prevL = s.activeL;
         Coroutine prevActiveCo = s.activeCoroutine;
+        boolean prevInMain = s.inMainCall;
         KahluaThread kt = s.currentKahluaThread;
         Coroutine prevThreadCo = kt != null ? kt.currentCoroutine : null;
         Coroutine childCo = null;
@@ -405,8 +515,9 @@ final class LuaBridge {
             ts.current = s;
         }
         s.activeL = l;
+        s.inMainCall = false;
         try {
-            if (l.address() != s.mainLAddress()) {
+            if (!isMainL) {
                 childCo = s.coroutineForThread(l);
                 s.activeCoroutine = childCo;
                 Coroutine parentCo = prevActiveCo != null ? prevActiveCo : prevThreadCo;
@@ -421,7 +532,7 @@ final class LuaBridge {
             } else {
                 s.activeCoroutine = prevThreadCo != null ? prevThreadCo : s.rootCoroutine();
             }
-            return upcallDispatchInner(l, s, handleId, nargs, cfPtr);
+            return upcallDispatchInner(l, s, handleId, nargs, cfDepth);
         } finally {
             if (linkedParent && childCo != null) {
                 childCo.parent = prevParent;
@@ -429,6 +540,7 @@ final class LuaBridge {
             if (kt != null && childCo != null) {
                 kt.currentCoroutine = prevThreadCo;
             }
+            s.inMainCall = prevInMain;
             s.activeCoroutine = prevActiveCo;
             s.activeL = prevL;
             if (prev != s) {
@@ -437,18 +549,39 @@ final class LuaBridge {
         }
     }
 
-    private static int upcallDispatchInner(MemorySegment l, LuaState s, int handleId, int nargs, MemorySegment cfPtr) {
+    private static int upcallDispatchInner(MemorySegment l, LuaState s, int handleId, int nargs, int cfDepth) {
         s.lastJavaThrowable = null;
+        LuaCallFrame pooled = null;
         try {
             Object fn = s.registry.getHandle(handleId);
             if (!(fn instanceof JavaFunction jf)) {
                 LuaJit.pushString(l, "pz-luajit: handle " + handleId + " is not a JavaFunction");
                 return -1;
             }
-            MemorySegment cf = cfPtr.address() != 0 ? cfPtr.reinterpret(LuaJit.PZ_CF_SIZE) : null;
-            LuaCallFrame frame = new LuaCallFrame(s, l, cf, 1, nargs, null);
-            frame.environment = s.cachedGlobals();
-            int rc = jf.call(frame, nargs);
+            LuaCallFrame frame;
+            if (cfDepth >= 0 && s.bridge.framePool != null) {
+                pooled = s.bridge.framePool[cfDepth];
+                pooled.resetPooled(l, s.bridge.frameSegs[cfDepth], nargs, s.cachedGlobals(), s.activeCoroutine);
+                frame = pooled;
+            } else {
+                frame = new LuaCallFrame(s, l, null, 1, nargs, null);
+                frame.environment = s.cachedGlobals();
+            }
+            int rc;
+            if (jf instanceof se.krka.kahlua.integration.expose.LuaJavaInvoker lji) {
+                // Direct FastInvoker dispatch ahead of LuaJavaInvoker.call so mods patching call() cannot shadow it.
+                rc = FastInvoker.tryCall(lji, frame, nargs);
+                if (rc < 0) {
+                    rc = lji.call(frame, nargs);
+                }
+            } else if (jf instanceof se.krka.kahlua.integration.expose.MultiLuaJavaInvoker mlji) {
+                rc = FastInvoker.tryCallMulti(mlji, frame, nargs);
+                if (rc < 0) {
+                    rc = mlji.call(frame, nargs);
+                }
+            } else {
+                rc = jf.call(frame, nargs);
+            }
             return frame.finishReturn(rc);
         } catch (Throwable t) {
             s.lastJavaThrowable = t;
@@ -458,6 +591,10 @@ final class LuaBridge {
                 LuaJit.pushString(l, "pz-luajit: java error");
             }
             return -1;
+        } finally {
+            if (pooled != null) {
+                pooled.clearPooled();
+            }
         }
     }
 

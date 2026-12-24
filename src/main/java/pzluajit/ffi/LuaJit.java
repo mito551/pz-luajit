@@ -53,6 +53,7 @@ public final class LuaJit {
     public static final int PZ_TAG_SLOW = 14;
 
     public static final int PZ_MAX_INLINE_ARGS = 16;
+    public static final int PZ_MAX_CALL_DEPTH = 128;
     public static final int PZ_VAL_SIZE = 16;
     public static final long PZ_VAL_TAG_OFF = 0L;
     public static final long PZ_VAL_AUX_OFF = 4L;
@@ -89,6 +90,7 @@ public final class LuaJit {
     public static final int PZ_CALL_ABSENT = 0;
     public static final int PZ_CALL_OK = 1;
     public static final int PZ_CALL_ERROR = 2;
+    public static final int PZ_CALL_SKIPPED = 3;
     public static final int PZ_BOOL_FALSE = 0;
     public static final int PZ_BOOL_TRUE = 1;
     public static final int PZ_BOOL_OTHER = 2;
@@ -102,7 +104,7 @@ public final class LuaJit {
     private static final FunctionDescriptor CFUNCTION_DESC =
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS);
     private static final FunctionDescriptor PZ_DISPATCH_DESC =
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS);
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG);
 
     // ---- Stock Lua C API downcalls ----
     private static final MethodHandle LUA_L_NEWSTATE = down("luaL_newstate",
@@ -182,7 +184,11 @@ public final class LuaJit {
 
     // ---- lj_pzbridge.c native bridge downcalls ----
     private static final MethodHandle PZ_INIT = down("pz_init",
-            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+    private static final MethodHandle PZ_FRAMES_BASE = downCrit("pz_frames_base",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_GC_GEN_PTR = downCrit("pz_gc_gen_ptr",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_PUSH_JFID_HELPER = down("pz_push_jfid_helper",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
     private static final MethodHandle PZ_SET_ERRCAP = downCrit("pz_set_errcap",
@@ -218,6 +224,9 @@ public final class LuaJit {
             FunctionDescriptor.ofVoid(
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+    private static final MethodHandle PZ_SET_LEAF_VOID_STUBS = down("pz_set_leaf_void_stubs",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_PUSH_LEAF_PTRS = down("pz_push_leaf_ptrs",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
     private static final MethodHandle PZ_CACHE_JAVAFUNC_AT = down("pz_cache_javafunc_at",
@@ -229,6 +238,8 @@ public final class LuaJit {
     private static final MethodHandle PZ_NEW_USERDATA_CACHED = down("pz_new_userdata_cached",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
 
+    private static final MethodHandle PZ_GET_METATABLE = downCrit("pz_get_metatable",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_RAWGET_STR_DIRECT = downCrit("pz_rawget_str_direct",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle PZ_RAWGET_STR_MT = downCrit("pz_rawget_str_mt",
@@ -360,9 +371,25 @@ public final class LuaJit {
 
     // ---- Native bridge lifecycle ----
 
-    public static MemorySegment pzInit(MemorySegment l, MemorySegment dispatchStub) {
+    public static MemorySegment pzInit(MemorySegment l, MemorySegment dispatchStub, int stateId) {
         try {
-            return (MemorySegment) PZ_INIT.invokeExact(l, dispatchStub);
+            return (MemorySegment) PZ_INIT.invokeExact(l, dispatchStub, stateId);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static MemorySegment pzFramesBase(MemorySegment l) {
+        try {
+            return (MemorySegment) PZ_FRAMES_BASE.invokeExact(l);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static MemorySegment pzGcGenPtr(MemorySegment l) {
+        try {
+            return (MemorySegment) PZ_GC_GEN_PTR.invokeExact(l);
         } catch (Throwable t) {
             throw wrap(t);
         }
@@ -746,6 +773,15 @@ public final class LuaJit {
         }
     }
 
+    public static void pzSetLeafVoidStubs(MemorySegment sv1d, MemorySegment sv2d,
+                                          MemorySegment sv3d, MemorySegment sv1b) {
+        try {
+            PZ_SET_LEAF_VOID_STUBS.invokeExact(sv1d, sv2d, sv3d, sv1b);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
     public static void pzPushLeafPtrs(MemorySegment l) {
         try {
             PZ_PUSH_LEAF_PTRS.invokeExact(l);
@@ -804,6 +840,14 @@ public final class LuaJit {
                 MemorySegment alloc = arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes);
                 return (int) PZ_INTERN_STR_REF.invokeExact(l, alloc, bytes.length);
             }
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    public static int pzGetMetatable(MemorySegment l, int tableRef, MemorySegment outVal) {
+        try {
+            return (int) PZ_GET_METATABLE.invokeExact(l, tableRef, outVal);
         } catch (Throwable t) {
             throw wrap(t);
         }

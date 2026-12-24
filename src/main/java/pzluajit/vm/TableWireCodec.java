@@ -148,6 +148,7 @@ public final class TableWireCodec {
         LuaState.ThreadState ts = LuaState.threadState();
         LuaState prev = st.enterFast(ts);
         try {
+            st.bumpMutationGen();
             MemorySegment l = st.activeOrMainL();
             int consumed;
             if (bb.isDirect()) {
