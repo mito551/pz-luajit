@@ -8,6 +8,28 @@ per Kahlua environment through Panama FFM.
 Ported to Build 42.23 (Kahlua now carries a `ChunkOrigin` per chunk; see `src/test/resources/consumed-kahlua-api.md`). Last full in-game verification: Build 42.21, single-player and dedicated server, Windows client
 under Proton and Linux dedicated server.
 
+## How fast is it?
+
+Synthetic benchmarks of single operations, ns per operation, lower is better. They measure the cost of
+that operation, not frame rate. Lua execution, exposed getters/setters and table save/load are faster;
+plain `JavaFunction` calls are on par; single Java-side table reads and writes are slower.
+
+| Operation | Stock Kahlua | pz-luajit | |
+|---|---:|---:|---|
+| `pairs` loop (Lua) | 1064 | 51 | 21x faster |
+| `tostring` (Lua) | 1170 | 136 | 8.6x faster |
+| `entity:sum4(4 nums)` (exposed method) | 240 | 36 | 6.7x faster |
+| `entity:getX()` (exposed getter) | 164 | 32 | 5.1x faster |
+| Table wire save (50 entries, nested) | 3054 | 735 | 4.2x faster |
+| Table wire load (50 entries, nested) | 4117 | 1572 | 2.6x faster |
+| `entity:overload(1, 2)` (overloaded method) | 254 | 165 | 1.5x faster |
+| Lua calls `JavaFunction`, two numbers | 88 | 89 | ~1.0x (on par) |
+| Java `rawget`, string key hit (cached / cold) | 11 | 25 / ~45 | 2.2x / ~4x slower |
+| Java `rawset`, string key | 10 | 48 | 4.8x slower |
+
+Measured 2026-12-22 on a quiet machine (load average about 1.1 on 12 threads), best of two runs; treat the
+figures as approximate. `scripts/bench.sh` covers the first two rows, `tools/BoundaryBench.java` the rest.
+
 ## Install (client)
 
 `./scripts/build.sh` produces `build/pz-luajit.jar` and a ready-to-share
