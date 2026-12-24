@@ -1,0 +1,42 @@
+--- a/src/lj_bcwrite.c
++++ b/src/lj_bcwrite.c
+@@ -9,6 +9,7 @@
+ #include "lj_obj.h"
+ #include "lj_gc.h"
+ #include "lj_buf.h"
++#include "lj_tab.h"
+ #include "lj_bc.h"
+ #if LJ_HASFFI
+ #include "lj_ctype.h"
+@@ -178,19 +179,16 @@
+     for (i = 0; i < narray; i++, o++)
+       bcwrite_ktabk(ctx, o, 1);
+   }
+-  if (nhash) {  /* Write hash entries. */
+-    Node *node = noderef(t->node) + t->hmask;
+-    if ((ctx->flags & BCDUMP_F_DETERMINISTIC) && nhash > 1) {
+-      if (ctx->heapsz < nhash)
+-	bcwrite_heap_resize(ctx, t->hmask + 1);
+-      bcwrite_ktab_sorted_hash(ctx, node, nhash);
+-    } else {
+-      MSize i = nhash;
+-      for (;; node--)
+-	if (!tvisnil(&node->val)) {
+-	  bcwrite_ktabk(ctx, &node->key, 0);
+-	  bcwrite_ktabk(ctx, &node->val, 1);
+-	  if (--i == 0) break;
+-	}
++  if (nhash) {  /* Write hash entries in insertion order (pz-luajit D1). */
++    uint32_t count = tabcount(t);
++    uint32_t *ord = tabord(t);
++    Node *node = noderef(t->node);
++    uint32_t i;
++    for (i = 0; i < count; i++) {
++      Node *n = &node[ord[i]];
++      if (!tvisnil(&n->val)) {
++        bcwrite_ktabk(ctx, &n->key, 0);
++        bcwrite_ktabk(ctx, &n->val, 1);
++      }
+     }
+   }
+ }

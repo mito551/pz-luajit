@@ -1,5 +1,6 @@
 package pzluajit.ffi;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -7,6 +8,8 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
@@ -105,6 +108,8 @@ public final class LuaJit {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS);
     private static final FunctionDescriptor PZ_DISPATCH_DESC =
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG);
+    private static final FunctionDescriptor LUA_WRITER_DESC =
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS);
 
     // ---- Stock Lua C API downcalls ----
     private static final MethodHandle LUA_L_NEWSTATE = down("luaL_newstate",
@@ -113,6 +118,10 @@ public final class LuaJit {
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
     private static final MethodHandle LUA_L_LOADBUFFER = down("luaL_loadbuffer",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+    private static final MethodHandle LUA_L_LOADBUFFERX = down("luaL_loadbufferx",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+    private static final MethodHandle LUA_DUMP = down("lua_dump",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
     private static final MethodHandle LUA_PCALL = down("lua_pcall",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
     private static final MethodHandle LUA_GETTOP = downCrit("lua_gettop",
@@ -331,9 +340,44 @@ public final class LuaJit {
         public final MemorySegment frameBuf = arena.allocate((long) PZ_FRAME_BUF_CAP * PZ_FRAME_SIZE, 8);
         public final MemorySegment wireBuf = arena.allocate(PZ_WIRE_SCRATCH_CAP, 8);
         final byte[] strBuf = new byte[SCRATCH_CAP];
+        final ByteArrayOutputStream dumpBuf = new ByteArrayOutputStream(2048);
     }
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
+    private static final MemorySegment DUMP_WRITER_STUB = createDumpWriterStub();
+
+    private static MemorySegment createDumpWriterStub() {
+        try {
+            MethodHandle mh = MethodHandles.lookup().findStatic(
+                    LuaJit.class,
+                    "dumpWriter",
+                    MethodType.methodType(int.class, MemorySegment.class, MemorySegment.class, long.class, MemorySegment.class));
+            return LINKER.upcallStub(mh, LUA_WRITER_DESC, Arena.global());
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static int dumpWriter(MemorySegment l, MemorySegment p, long sz, MemorySegment ud) {
+        if (sz <= 0) {
+            return 0;
+        }
+        try {
+            Scratch sc = SCRATCH.get();
+            MemorySegment view = p.reinterpret(sz);
+            if (sz <= SCRATCH_CAP) {
+                int len = (int) sz;
+                MemorySegment.copy(view, ValueLayout.JAVA_BYTE, 0, sc.strBuf, 0, len);
+                sc.dumpBuf.write(sc.strBuf, 0, len);
+            } else {
+                sc.dumpBuf.write(view.toArray(ValueLayout.JAVA_BYTE));
+            }
+            return 0;
+        } catch (Throwable t) {
+            return 1;
+        }
+    }
 
     public static Scratch scratch() {
         return SCRATCH.get();
@@ -1347,6 +1391,39 @@ public final class LuaJit {
             return (int) LUA_L_LOADBUFFER.invokeExact(l, source, (long) src.length, name);
         } catch (Throwable t) {
             throw wrap(t);
+        }
+    }
+
+    /** Loads a buffer with explicit LuaJIT mode ({@code "t"}, {@code "b"}, or {@code "bt"}). */
+    public static int loadBufferX(MemorySegment l, byte[] data, String chunkName, String mode) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment name = cstr(arena, chunkName.getBytes(StandardCharsets.UTF_8));
+            MemorySegment buf = data.length == 0
+                    ? arena.allocate(1)
+                    : arena.allocateFrom(ValueLayout.JAVA_BYTE, data);
+            MemorySegment modeSeg = mode == null
+                    ? MemorySegment.NULL
+                    : cstr(arena, mode.getBytes(StandardCharsets.UTF_8));
+            return (int) LUA_L_LOADBUFFERX.invokeExact(l, buf, (long) data.length, name, modeSeg);
+        } catch (Throwable t) {
+            throw wrap(t);
+        }
+    }
+
+    /** Dumps the Lua function at the top of the stack to LuaJIT bytecode (with debug info preserved). */
+    public static byte[] dumpTop(MemorySegment l) {
+        Scratch sc = SCRATCH.get();
+        sc.dumpBuf.reset();
+        try {
+            int rc = (int) LUA_DUMP.invokeExact(l, DUMP_WRITER_STUB, MemorySegment.NULL);
+            if (rc != 0 || sc.dumpBuf.size() == 0) {
+                return null;
+            }
+            return sc.dumpBuf.toByteArray();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            sc.dumpBuf.reset();
         }
     }
 

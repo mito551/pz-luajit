@@ -36,6 +36,7 @@ public final class PreMain {
     }
 
     private static void install(Instrumentation inst) throws Exception {
+        System.setProperty("pzluajit.bakedCapable", "1");
         AgentConfig config = AgentConfig.loadDefault();
         List<String> jvmArgs = collectJvmArgs();
         Map<String, String> index = config.enabled() ? ShadowIndex.read() : Collections.emptyMap();
@@ -44,15 +45,22 @@ public final class PreMain {
         for (Class<?> c : inst.getAllLoadedClasses()) {
             loaded.add(c.getName().replace('.', '/'));
         }
-        String abort = AgentGates.abortReason(new AgentGates.Inputs(
-                config.enabled(), jvmArgs, index, PreMain::readSystemResource, shadowBytes::get, loaded));
-        if (abort != null) {
-            AgentLog.log(abort);
-            mark(false, abort);
+        AgentGates.Decision decision = AgentGates.evaluate(new AgentGates.Inputs(
+                config.enabled(), jvmArgs, index, PreMain::readSystemResource, shadowBytes::get, loaded, ShadowIndex.stockJarLookup()));
+        if (decision.mode() == AgentGates.Mode.STOCK) {
+            AgentLog.log(decision.reason());
+            mark(false, decision.reason());
+            System.setProperty("pzluajit.mode", "stock");
             return;
         }
-        inst.addTransformer(new ClassSwapper(shadowBytes), false);
-        AgentLog.log("registered: " + index.size() + " classes");
+        if (decision.mode() == AgentGates.Mode.BAKED) {
+            AgentLog.log("baked: " + index.size() + " classes served from classpath (AOT compatible)");
+            System.setProperty("pzluajit.mode", "baked");
+        } else {
+            inst.addTransformer(new ClassSwapper(shadowBytes), false);
+            AgentLog.log("registered: " + index.size() + " classes");
+            System.setProperty("pzluajit.mode", "live");
+        }
         mark(true, null);
         Thread t = new Thread(() -> verifyLater(inst), "pz-luajit-verifier");
         t.setDaemon(true);

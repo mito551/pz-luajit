@@ -108,9 +108,59 @@ class AgentGatesTest {
         assertFalse(cfg.enabled());
         assertTrue(cfg.statsEnabled());
 
-        Files.writeString(props, "enabled=true\nstats=false\n");
+        Files.writeString(props, "enabled=true\nstats=false\nbytecodeCache=false\n");
         AgentConfig cfg2 = AgentConfig.load(props);
         assertTrue(cfg2.enabled());
         assertFalse(cfg2.statsEnabled());
+        assertFalse(cfg2.bytecodeCache());
+    }
+
+    @Test
+    void bakedModeAllowsAotFlagsWhenShadowAndStockMatch() {
+        byte[] stock = "stock-bytecode".getBytes(StandardCharsets.UTF_8);
+        String cls = "se/krka/kahlua/vm/KahluaThread";
+        AgentGates.Decision decision = AgentGates.evaluate(new AgentGates.Inputs(
+                true,
+                List.of("-Xmx4g", "-XX:AOTCache=client.aot", "-XX:AOTMode=on"),
+                indexOf(cls, stock),
+                res -> (cls + ".class").equals(res) ? SHADOW : null,
+                name -> cls.equals(name) ? SHADOW : null,
+                List.of("java/lang/Object"),
+                res -> (cls + ".class").equals(res) ? stock : null));
+        assertEquals(AgentGates.Mode.BAKED, decision.mode());
+        assertNull(decision.reason());
+    }
+
+    @Test
+    void bakedModeAbortsWhenStockGameJarChanged() {
+        byte[] stock = "stock-bytecode".getBytes(StandardCharsets.UTF_8);
+        byte[] patchedStock = "newer-game-build".getBytes(StandardCharsets.UTF_8);
+        String cls = "se/krka/kahlua/vm/KahluaThread";
+        AgentGates.Decision decision = AgentGates.evaluate(new AgentGates.Inputs(
+                true,
+                List.of("-XX:AOTCache=client.aot"),
+                indexOf(cls, stock),
+                res -> (cls + ".class").equals(res) ? SHADOW : null,
+                name -> cls.equals(name) ? SHADOW : null,
+                List.of(),
+                res -> (cls + ".class").equals(res) ? patchedStock : null));
+        assertEquals(AgentGates.Mode.STOCK, decision.mode());
+        assertTrue(decision.reason().contains("game jar changed while baked shadow present: " + cls), decision.reason());
+    }
+
+    @Test
+    void liveSwapBlocksAotModeFlag() {
+        byte[] stock = "stock-bytecode".getBytes(StandardCharsets.UTF_8);
+        String cls = "se/krka/kahlua/vm/KahluaThread";
+        AgentGates.Decision decision = AgentGates.evaluate(new AgentGates.Inputs(
+                true,
+                List.of("-XX:AOTMode=record"),
+                indexOf(cls, stock),
+                res -> (cls + ".class").equals(res) ? stock : null,
+                name -> cls.equals(name) ? SHADOW : null,
+                List.of(),
+                res -> (cls + ".class").equals(res) ? stock : null));
+        assertEquals(AgentGates.Mode.STOCK, decision.mode());
+        assertTrue(decision.reason().contains("AOT argument present (-XX:AOTMode=record)"), decision.reason());
     }
 }

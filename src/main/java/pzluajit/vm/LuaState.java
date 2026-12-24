@@ -70,6 +70,11 @@ public final class LuaState implements AutoCloseable {
     final LuaTraces traces = new LuaTraces(this);
     final LuaBridge bridge = new LuaBridge(this);
     private final ChunkOrigins origins = new ChunkOrigins();
+    private BytecodeCache bytecodeCache = BytecodeCache.shared();
+
+    void setBytecodeCache(BytecodeCache cache) {
+        this.bytecodeCache = cache;
+    }
 
     private MemorySegment L;
     /** Currently executing lua_State* during an upcall (may be a child coroutine); null outside upcalls. */
@@ -1269,10 +1274,32 @@ public final class LuaState implements AutoCloseable {
         }
         try (LuaScope s = enter()) {
             String name = "@" + chunkName;
+            BytecodeCache cache = this.bytecodeCache;
+            BytecodeCache.Key cacheKey = (cache != null && cache.isEnabled())
+                    ? BytecodeCache.keyOf(src, name) : null;
+            if (cacheKey != null) {
+                byte[] cached = cache.get(cacheKey);
+                if (cached != null) {
+                    int rc = LuaJit.loadBufferX(s.l, cached, name, "b");
+                    if (rc == LuaJit.LUA_OK) {
+                        s.push(env);
+                        LuaJit.setFenv(s.l, -2);
+                        return (LuaClosure) registry.wrapAt(s.l, -1);
+                    }
+                    LuaJit.setTop(s.l, s.base);
+                    cache.evict(cacheKey);
+                }
+            }
             byte[] current = src;
             for (int attempt = 0; attempt < 3; attempt++) {
-                int r = LuaJit.loadBuffer(s.l, current, name);
+                int r = LuaJit.loadBufferX(s.l, current, name, "t");
                 if (r == LuaJit.LUA_OK) {
+                    if (cacheKey != null) {
+                        byte[] dumped = LuaJit.dumpTop(s.l);
+                        if (dumped != null) {
+                            cache.put(cacheKey, dumped);
+                        }
+                    }
                     s.push(env);
                     LuaJit.setFenv(s.l, -2);
                     return (LuaClosure) registry.wrapAt(s.l, -1);

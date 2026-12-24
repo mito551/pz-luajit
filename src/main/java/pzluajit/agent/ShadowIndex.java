@@ -57,4 +57,30 @@ public final class ShadowIndex {
             throw new AssertionError("SHA-256 missing from JCA", e);
         }
     }
+
+    /**
+     * Reads raw class bytes directly from the stock projectzomboid.jar on disk (bypassing the classpath
+     * so a woven/unified jar ahead of it does not mask stock-hash verification in baked-shadow mode).
+     */
+    public static java.util.function.Function<String, byte[]> stockJarLookup() {
+        String prop = System.getProperty("pzluajit.stockJar");
+        if (prop == null || prop.isBlank()) prop = System.getProperty("pz.game.jar");
+        java.nio.file.Path jarPath = (prop != null && !prop.isBlank())
+                ? java.nio.file.Path.of(prop)
+                : java.nio.file.Path.of("projectzomboid.jar");
+        return stockJarLookup(jarPath);
+    }
+
+    public static java.util.function.Function<String, byte[]> stockJarLookup(java.nio.file.Path jarPath) {
+        if (jarPath == null || !java.nio.file.Files.isRegularFile(jarPath)) return name -> null;
+        return entryName -> {
+            try (var zf = new java.util.zip.ZipFile(jarPath.toFile())) {
+                var e = zf.getEntry(entryName);
+                if (e == null) return null;
+                try (InputStream in = zf.getInputStream(e)) { return in.readAllBytes(); }
+            } catch (Exception ex) {
+                return null;
+            }
+        };
+    }
 }

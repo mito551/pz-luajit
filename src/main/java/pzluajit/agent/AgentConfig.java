@@ -10,8 +10,12 @@ import java.util.Properties;
  * Reader for {@code ~/Zomboid/pz-luajit.properties}.
  * Zero {@code pzluajit.vm}/{@code ffi} references so it is safe to call from {@code PreMain}.
  */
-public record AgentConfig(boolean enabled, boolean statsEnabled) {
-    public static final AgentConfig DEFAULTS = new AgentConfig(true, false);
+public record AgentConfig(boolean enabled, boolean statsEnabled, boolean bytecodeCache) {
+    public static final AgentConfig DEFAULTS = new AgentConfig(true, false, true);
+
+    public AgentConfig(boolean enabled, boolean statsEnabled) {
+        this(enabled, statsEnabled, true);
+    }
 
     public static Path defaultPath() {
         return Paths.get(System.getProperty("user.home"), "Zomboid", "pz-luajit.properties");
@@ -34,6 +38,7 @@ public record AgentConfig(boolean enabled, boolean statsEnabled) {
         }
         boolean enabled = !"false".equalsIgnoreCase(String.valueOf(p.getProperty("enabled")).trim());
         boolean stats = "true".equalsIgnoreCase(String.valueOf(p.getProperty("stats")).trim());
-        return new AgentConfig(enabled, stats);
+        boolean bcCache = !"false".equalsIgnoreCase(String.valueOf(p.getProperty("bytecodeCache")).trim());
+        return new AgentConfig(enabled, stats, bcCache);
     }
 }
