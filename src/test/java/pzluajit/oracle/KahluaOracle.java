@@ -72,14 +72,14 @@ public final class KahluaOracle {
         return (Object[]) pcall.invoke(thread, closure, new Object[0]);
     }
 
-    /** Run a stock pcall of error('x') and return the stock errorCount delta. */
-    public static int pcallErrorRunErrorCountDelta() throws Exception {
+    /** Run a stock pcall of the chunk (null: of nil) and return the stock errorCount delta. */
+    public static int pcallErrorCountDelta(String lua) throws Exception {
         Class<?> platformClass = stock("se.krka.kahlua.j2se.J2SEPlatform");
         Object platform = platformClass.getConstructor().newInstance();
         Object env = platformClass.getMethod("newEnvironment").invoke(platform);
-        Object closure = stock("se.krka.kahlua.luaj.compiler.LuaCompiler")
+        Object closure = lua == null ? null : stock("se.krka.kahlua.luaj.compiler.LuaCompiler")
                 .getMethod("loadstring", String.class, String.class, stock("se.krka.kahlua.vm.KahluaTable"))
-                .invoke(null, "error('x')", "e.lua", env);
+                .invoke(null, lua, "e.lua", env);
         Object thread = stock("se.krka.kahlua.vm.KahluaThread")
                 .getConstructor(stock("se.krka.kahlua.vm.Platform"), stock("se.krka.kahlua.vm.KahluaTable"))
                 .newInstance(platform, env);

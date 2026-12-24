@@ -66,8 +66,20 @@ class ThreadTest {
         int before = KahluaThread.errorCount;
         e.thread.pcall(closure, new Object[0]);
         int mineDelta = KahluaThread.errorCount - before;
-        int stockDelta = pzluajit.oracle.KahluaOracle.pcallErrorRunErrorCountDelta();
+        int stockDelta = pzluajit.oracle.KahluaOracle.pcallErrorCountDelta("error('x')");
         assertEquals(stockDelta, mineDelta);
+    }
+
+    /** The game pcalls table.rawget("complete") of timed actions that have none. */
+    @Test
+    void pcallOfNilFailsWithoutLoggingLikeStock() throws Exception {
+        Env e = init();
+        int before = KahluaThread.errorCount;
+        assertEquals(Boolean.FALSE, e.thread.pcall(null, new Object[] {1.0})[0]);
+        assertEquals(Boolean.FALSE, e.caller.pcall(e.thread, null, 1.0)[0]);
+        e.thread.pcallvoid(null, 1.0);
+        assertNull(e.thread.pcallBoolean(null, 1.0));
+        assertEquals(pzluajit.oracle.KahluaOracle.pcallErrorCountDelta(null), KahluaThread.errorCount - before);
     }
 
     @Test

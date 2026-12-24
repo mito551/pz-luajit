@@ -255,7 +255,7 @@ class TraceTest {
         int before = KahluaThread.errorCount;
         caller.pcallvoid(thread, load("error('x')", "e.lua"), new Object[0]);
         int delta = KahluaThread.errorCount - before;
-        int oracleDelta = pzluajit.oracle.KahluaOracle.pcallErrorRunErrorCountDelta();
+        int oracleDelta = pzluajit.oracle.KahluaOracle.pcallErrorCountDelta("error('x')");
         assertEquals(oracleDelta, delta);
     }
 

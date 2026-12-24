@@ -223,49 +223,49 @@ public class KahluaThread {
 
     public void pcallvoid(Object function, Object[] arguments) {
         Object err = state.pcallVoid(function, arguments);
-        if (err != null) countErrorMsg(err);
+        if (err != null) countErrorMsg(function, err);
     }
 
     public void pcallvoid(Object function) {
         Object err = state.pcallVoid(function);
-        if (err != null) countErrorMsg(err);
+        if (err != null) countErrorMsg(function, err);
     }
 
     public void pcallvoid(Object function, Object arg1) {
         Object err = state.pcallVoid(function, arg1);
-        if (err != null) countErrorMsg(err);
+        if (err != null) countErrorMsg(function, err);
     }
 
     public void pcallvoid(Object function, Object arg1, Object arg2) {
         Object err = state.pcallVoid(function, arg1, arg2);
-        if (err != null) countErrorMsg(err);
+        if (err != null) countErrorMsg(function, err);
     }
 
     public void pcallvoid(Object function, Object arg1, Object arg2, Object arg3) {
         Object err = state.pcallVoid(function, arg1, arg2, arg3);
-        if (err != null) countErrorMsg(err);
+        if (err != null) countErrorMsg(function, err);
     }
 
     public Boolean pcallBoolean(Object function, Object arg1) {
-        return unwrapPcallBoolean(state.pcallBooleanRaw(function, arg1));
+        return unwrapPcallBoolean(function, state.pcallBooleanRaw(function, arg1));
     }
 
     public Boolean pcallBoolean(Object function, Object arg1, Object arg2) {
-        return unwrapPcallBoolean(state.pcallBooleanRaw(function, arg1, arg2));
+        return unwrapPcallBoolean(function, state.pcallBooleanRaw(function, arg1, arg2));
     }
 
     public Boolean pcallBoolean(Object function, Object arg1, Object arg2, Object arg3) {
-        return unwrapPcallBoolean(state.pcallBooleanRaw(function, arg1, arg2, arg3));
+        return unwrapPcallBoolean(function, state.pcallBooleanRaw(function, arg1, arg2, arg3));
     }
 
     public Boolean pcallBoolean(Object function, Object[] arguments) {
-        return unwrapPcallBoolean(state.pcallBooleanRaw(function, arguments));
+        return unwrapPcallBoolean(function, state.pcallBooleanRaw(function, arguments));
     }
 
-    private Boolean unwrapPcallBoolean(Object r) {
+    private Boolean unwrapPcallBoolean(Object function, Object r) {
         if (r == LuaState.PCALL_ERROR_MARKER) {
             LuaFailure f = state.lastFailure();
-            countErrorMsg(f != null ? f.message() : null);
+            countErrorMsg(function, f != null ? f.message() : null);
             return null;
         }
         return r instanceof Boolean b ? b : null;
@@ -274,13 +274,18 @@ public class KahluaThread {
     private Object[] pcallCounted(Object function, Object[] arguments) {
         Object[] r = state.pcall(function, arguments);
         if (r[0] == Boolean.FALSE) {
-            countErrorMsg(r.length > 1 ? r[1] : null);
+            countErrorMsg(function, r.length > 1 ? r[1] : null);
         }
         return r;
     }
 
     public void reportLuaError(Object errMsg) {
         countErrorMsg(errMsg);
+    }
+
+    /** Stock fails a pcall of nil without logging it, and the game relies on that (LuaTimedActionNew.complete). */
+    private void countErrorMsg(Object function, Object errMsg) {
+        if (function != null) countErrorMsg(errMsg);
     }
 
     private void countErrorMsg(Object errMsg) {
