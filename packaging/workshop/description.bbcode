@@ -8,7 +8,16 @@ The risks:
 [*] It is not an ordinary Lua mod. It runs a Java agent and native code with the same access to your computer as the game, and adds one line to ProjectZomboid64.json (the original is backed up). Source code: https://github.com/mito551/pz-luajit
 [*] A few script behaviours differ from the standard game, so a mod that depends on one may misbehave. I am running it on my modlist that you can find above, those mods have run without problems (so far).
 [*] While other Java mods do not commonly touch these components, I can't guarantee that there are no Java mods that would conflict with it. I just think it's highly unlikely.
-[*] This is a release candidate. It should be safe for your save files, regardless of whether you install it mid-playthrough or on a fresh save, but as a good practice - keep a copy of saves you care about. 
+[*] This is a release candidate. It should be safe for your save files, regardless of whether you install it mid-playthrough or on a fresh save, but as a good practice - keep a copy of saves you care about.
+[/list]
+
+[h2]Compatibility[/h2]
+[list]
+[*] [b]Lua mods:[/b] most should work as they are, because the mod aims to make scripts behave as they do in the standard game. It is not identical: a mod that relies on one of the remaining differences (for example, the exact wording of error messages) may misbehave.
+[*] [b]Java mods:[/b] a Java mod that changes the same parts of the game (the Lua engine) can clash with this one. Most Java mods don't touch them.
+[*] [b]Tested:[/b] my own large mod list, plus the Java mods ZombieBuddy, PZ Butter and Viewpoint, which this mod has specific handling for. Testing is not a guarantee: other versions or combinations may behave differently.
+[*] [b]Startup cache settings:[/b] the installer removes Java startup cache (AOT) options from ProjectZomboid64.json, so a tool that relies on them loses that effect while this mod is installed.
+[*] [b]Untested clashes:[/b] I can't test every mod or combination, so conflicts I don't know about may exist. If you suspect one, set enabled=false (see below) and check whether the problem goes away. If it does, please report it with your mod list and logs.
 [/list]
 
 [h2]What can you expect?[/h2]
