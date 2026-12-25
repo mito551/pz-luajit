@@ -1,6 +1,6 @@
-[b]Your mod list: heavy. Your game: light.[/b]
+[img]https://raw.githubusercontent.com/mito551/pz-luajit/main/packaging/workshop/art/header.gif[/img]
 
-[h2]What is it?[/h2]
+[img]https://raw.githubusercontent.com/mito551/pz-luajit/main/packaging/workshop/art/heading-what-is-it.gif[/img]
 Light as Lightning runs the game's scripts, including your mods', on LuaJIT, a much faster engine than the game's own (Kahlua).
 
 The risks:
@@ -20,41 +20,33 @@ The risks:
 [*] [b]Untested clashes:[/b] I can't test every mod or combination, so conflicts I don't know about may exist. If you suspect one, set enabled=false (see below) and check whether the problem goes away. If it does, please report it with your mod list and logs.
 [/list]
 
-[h2]What can you expect?[/h2]
+[img]https://raw.githubusercontent.com/mito551/pz-luajit/main/packaging/workshop/art/heading-what-can-you-expect.gif[/img]
 [list]
 [*] Mod scripts take less time each frame. How much depends on your mods. Lighter modlists would benefit less than heavier ones.
 [*] A higher frame rate is not guaranteed. If you're GPU-bound, you will see little change.
 [/list]
 
-[h2]How fast is it?[/h2]
+[img]https://raw.githubusercontent.com/mito551/pz-luajit/main/packaging/workshop/art/heading-how-fast-is-it.gif[/img]
 Lab tests of single operations, in nanoseconds (lower is better). [b]This doesn't represent a framerate increase![/b]
-[table]
-[tr][th]Operation[/th][th]Game alone[/th][th]With this mod[/th][th]Faster by[/th][/tr]
-[tr][td]Walking a list[/td][td]1064[/td][td]51[/td][td]21x[/td][/tr]
-[tr][td]Turning values into text[/td][td]1170[/td][td]136[/td][td]8.6x[/td][/tr]
-[tr][td]Reading four values from a game object[/td][td]240[/td][td]36[/td][td]6.7x[/td][/tr]
-[tr][td]Reading one value from a game object[/td][td]164[/td][td]32[/td][td]5.1x[/td][/tr]
-[tr][td]Saving mod data[/td][td]3054[/td][td]735[/td][td]4.2x[/td][/tr]
-[tr][td]Loading mod data[/td][td]4117[/td][td]1572[/td][td]2.6x[/td][/tr]
-[tr][td]Calling a game function that has several forms[/td][td]254[/td][td]165[/td][td]1.5x[/td][/tr]
-[/table]
+[img]https://raw.githubusercontent.com/mito551/pz-luajit/main/packaging/workshop/art/chart.gif[/img]
 
-[h2]How do you install it? (Build 42.23)[/h2]
+[img]https://raw.githubusercontent.com/mito551/pz-luajit/main/packaging/workshop/art/heading-how-do-you-install-it.gif[/img]
+For Build 42.23.
 [list]
 [*] With ZombieBuddy 2.3.0 or newer: enable the mod, approve its jar, start the game, then restart it once.
 [*] Without ZombieBuddy: before starting the game run install-pz-luajit.bat (Windows) or install-pz-luajit.sh (Linux, Proton, macOS) from the mod's folder.
 [*] Dedicated server: see INSTALL.txt. Players joining the server do not need it, but they do want it ;)
 [/list]
 
-[h2]How do you switch it off or remove it?[/h2]
+[img]https://raw.githubusercontent.com/mito551/pz-luajit/main/packaging/workshop/art/heading-how-do-you-remove-it.gif[/img]
 [list]
 [*] Off: put enabled=false in Zomboid/pz-luajit.properties and restart.
 [*] Remove: close the game and run the installer with /remove (Windows) or --remove. Unsubscribing alone does not remove the line from ProjectZomboid64.json.
 [/list]
 
-[h2]Found a problem?[/h2]
+[img]https://raw.githubusercontent.com/mito551/pz-luajit/main/packaging/workshop/art/heading-found-a-problem.gif[/img]
 Please report it with your mod list and both logs: Zomboid/pz-luajit.log and Zomboid/console.txt
 I can't really address "The mod isn't working" or "my game crashed pls help".
 
-[h2]Was AI used?[/h2]
+[img]https://raw.githubusercontent.com/mito551/pz-luajit/main/packaging/workshop/art/heading-was-ai-used.gif[/img]
 Yes. I work as a software developer, and I find AI extremely helpful to write code but extremely dumb to make decisions. So I'm telling it what to do and then I check its work :)
