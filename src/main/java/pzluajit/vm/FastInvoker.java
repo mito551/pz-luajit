@@ -6,6 +6,7 @@ import se.krka.kahlua.integration.expose.LuaJavaInvoker;
 import se.krka.kahlua.integration.expose.MultiLuaJavaInvoker;
 import se.krka.kahlua.integration.expose.caller.ConstructorCaller;
 import se.krka.kahlua.integration.expose.caller.MethodCaller;
+import se.krka.kahlua.vm.JavaFunction;
 import se.krka.kahlua.vm.KahluaTable;
 import se.krka.kahlua.vm.LuaCallFrame;
 
@@ -41,6 +42,8 @@ import static java.lang.classfile.ClassFile.*;
  */
 public final class FastInvoker {
     private static final int SENTINEL_FALLBACK = -1;
+    /** {@link #callCompiled} has nothing compiled for the handle, or only for an older set of converters. */
+    static final int NOT_COMPILED = -2;
     private static final FastCall UNSUPPORTED = (frame, nargs) -> SENTINEL_FALLBACK;
 
     /** Calls before an invoker is compiled (spec §3.1). */
@@ -149,7 +152,7 @@ public final class FastInvoker {
     }
 
     /** Compiled overloads in the invoker list's (stock-sorted) order. */
-    private record MultiEntry(int size, int version, CompiledInvoker[] invokers) {
+    private record MultiEntry(List<LuaJavaInvoker> list, int size, int version, CompiledInvoker[] invokers) {
     }
 
     /** Public nestmate contract implemented by every generated hidden invoker class. */
@@ -315,6 +318,26 @@ public final class FastInvoker {
         return ci;
     }
 
+    /** Runs what {@link #keepCompiled} stored for the handle: a warm call from Lua needs no lookup by identity. */
+    static int callCompiled(CrossHeapRegistry registry, int handleId, LuaCallFrame frame, int nargs) {
+        Object compiled = registry.compiledCall(handleId);
+        if (compiled instanceof CompiledInvoker ci && ci.version == converterVersion) {
+            return ci.call.call(frame, nargs);
+        }
+        if (compiled instanceof MultiEntry m && m.version == converterVersion && m.size == m.list.size()) {
+            return callOverload(m, frame, nargs);
+        }
+        return NOT_COMPILED;
+    }
+
+    static void keepCompiled(CrossHeapRegistry registry, int handleId, JavaFunction fn) {
+        Object cached = fn instanceof LuaJavaInvoker one ? CACHE.get(one)
+                : fn instanceof MultiLuaJavaInvoker multi ? MULTI_CACHE.get(multi) : null;
+        if (cached != null && !(cached instanceof Warmup) && registry.getHandle(handleId) == fn) {
+            registry.keepCompiledCall(handleId, cached);
+        }
+    }
+
     /** Hook invoked at the start of {@code LuaJavaInvoker.call(LuaCallFrame, int)}. */
     public static int tryCall(LuaJavaInvoker invoker, LuaCallFrame frame, int nargs) {
         if (CALLER_FIELD == null || customLuaConverters) {
@@ -358,6 +381,16 @@ public final class FastInvoker {
                 entry = buildMultiEntry(list, size, ver);
                 MULTI_CACHE.put(multi, entry);
             }
+            return callOverload(entry, frame, nargs);
+        } catch (Throwable ignored) {
+            return SENTINEL_FALLBACK;
+        }
+    }
+
+    private static int callOverload(MultiEntry entry, LuaCallFrame frame, int nargs) {
+        try {
+            List<LuaJavaInvoker> list = entry.list;
+            int size = entry.size;
             int chosen = -1;
             for (int i = 0; i < size && chosen < 0; i++) {
                 if (list.get(i).matchesArgumentTypes(frame, nargs)) {
@@ -384,7 +417,7 @@ public final class FastInvoker {
         for (int i = 0; i < size; i++) {
             invokers[i] = compiledFor(list.get(i), ver);
         }
-        return new MultiEntry(size, ver, invokers);
+        return new MultiEntry(list, size, ver, invokers);
     }
 
     private static CompiledInvoker compile(LuaJavaInvoker invoker, int ver) {

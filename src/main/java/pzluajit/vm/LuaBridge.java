@@ -426,10 +426,6 @@ final class LuaBridge {
         s.lastJavaThrowable = null;
         LuaCallFrame pooled = null;
         try {
-            Object fn = s.registry.getHandle(handleId);
-            if (!(fn instanceof JavaFunction jf)) {
-                return handleNotJavaFunction(s.mainL(), handleId);
-            }
             LuaCallFrame frame;
             if (cfDepth >= 0 && s.bridge.framePool != null) {
                 pooled = s.bridge.framePool[cfDepth];
@@ -438,7 +434,7 @@ final class LuaBridge {
             } else {
                 frame = fallbackNewFrame(s, s.mainL(), nargs);
             }
-            int rc = invokeJavaFunction(jf, frame, nargs);
+            int rc = invokeJavaFunction(s, handleId, frame, nargs);
             return frame.finishReturn(rc);
         } catch (Throwable t) {
             return handleUpcallError(s, s.mainL(), t);
@@ -449,40 +445,43 @@ final class LuaBridge {
         }
     }
 
-    private static int invokeJavaFunction(JavaFunction jf, LuaCallFrame frame, int nargs) {
+    private static int invokeJavaFunction(LuaState s, int handleId, LuaCallFrame frame, int nargs) {
         if (BuildKind.DEV && LuaProfiler.on) {
+            Object fn = s.registry.getHandle(handleId);
             long start = System.nanoTime();
             try {
-                return invokeDirect(jf, frame, nargs);
+                return invokeDirect(s, handleId, frame, nargs);
             } finally {
-                LuaProfiler.javaCall(jf, System.nanoTime() - start);
+                LuaProfiler.javaCall(fn, System.nanoTime() - start);
             }
         }
-        return invokeDirect(jf, frame, nargs);
+        return invokeDirect(s, handleId, frame, nargs);
     }
 
-    private static int invokeDirect(JavaFunction jf, LuaCallFrame frame, int nargs) {
-        if (jf instanceof se.krka.kahlua.integration.expose.LuaJavaInvoker lji) {
+    private static int invokeDirect(LuaState s, int handleId, LuaCallFrame frame, int nargs) {
+        int rc = FastInvoker.callCompiled(s.registry, handleId, frame, nargs);
+        if (rc >= 0) {
+            return rc;
+        }
+        if (!(s.registry.getHandle(handleId) instanceof JavaFunction fn)) {
+            throw new IllegalStateException("pz-luajit: handle " + handleId + " is not a JavaFunction");
+        }
+        if (rc == FastInvoker.NOT_COMPILED) {
             // Direct FastInvoker dispatch ahead of LuaJavaInvoker.call so mods patching call() cannot shadow it.
-            int rc = FastInvoker.tryCall(lji, frame, nargs);
-            return rc >= 0 ? rc : lji.call(frame, nargs);
+            if (fn instanceof se.krka.kahlua.integration.expose.LuaJavaInvoker one) {
+                rc = FastInvoker.tryCall(one, frame, nargs);
+            } else if (fn instanceof se.krka.kahlua.integration.expose.MultiLuaJavaInvoker multi) {
+                rc = FastInvoker.tryCallMulti(multi, frame, nargs);
+            }
+            FastInvoker.keepCompiled(s.registry, handleId, fn);
         }
-        if (jf instanceof se.krka.kahlua.integration.expose.MultiLuaJavaInvoker mlji) {
-            int rc = FastInvoker.tryCallMulti(mlji, frame, nargs);
-            return rc >= 0 ? rc : mlji.call(frame, nargs);
-        }
-        return jf.call(frame, nargs);
+        return rc >= 0 ? rc : fn.call(frame, nargs);
     }
 
     private static LuaCallFrame fallbackNewFrame(LuaState s, MemorySegment l, int nargs) {
         LuaCallFrame frame = new LuaCallFrame(s, l, null, 1, nargs, null);
         frame.environment = s.cachedGlobals();
         return frame;
-    }
-
-    private static int handleNotJavaFunction(MemorySegment l, int handleId) {
-        LuaJit.pushString(l, "pz-luajit: handle " + handleId + " is not a JavaFunction");
-        return -1;
     }
 
     private static int handleUpcallError(LuaState s, MemorySegment l, Throwable t) {
@@ -566,11 +565,6 @@ final class LuaBridge {
         s.lastJavaThrowable = null;
         LuaCallFrame pooled = null;
         try {
-            Object fn = s.registry.getHandle(handleId);
-            if (!(fn instanceof JavaFunction jf)) {
-                LuaJit.pushString(l, "pz-luajit: handle " + handleId + " is not a JavaFunction");
-                return -1;
-            }
             LuaCallFrame frame;
             if (cfDepth >= 0 && s.bridge.framePool != null) {
                 pooled = s.bridge.framePool[cfDepth];
@@ -580,7 +574,7 @@ final class LuaBridge {
                 frame = new LuaCallFrame(s, l, null, 1, nargs, null);
                 frame.environment = s.cachedGlobals();
             }
-            int rc = invokeJavaFunction(jf, frame, nargs);
+            int rc = invokeJavaFunction(s, handleId, frame, nargs);
             return frame.finishReturn(rc);
         } catch (Throwable t) {
             s.lastJavaThrowable = t;

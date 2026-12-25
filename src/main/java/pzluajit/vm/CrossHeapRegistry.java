@@ -42,6 +42,8 @@ final class CrossHeapRegistry {
     private int[] idVals = new int[INITIAL_MAP_CAP];
     private int liveHandles;
     private Object[] idToObject = new Object[256];
+    /** By handle id, so that a call from Lua finds its compiled form without a lookup by identity. */
+    private Object[] compiledCalls = new Object[0];
     private int idCount;
     private int[] handleGenerations = new int[256];
     private int[] handleFreeIds = new int[64];
@@ -195,6 +197,19 @@ final class CrossHeapRegistry {
         return new UserdataHandle(id, next);
     }
 
+    /** What {@link FastInvoker} compiled for the JavaFunction behind {@code id}, or null. */
+    Object compiledCall(int id) {
+        Object[] calls = compiledCalls;
+        return id >= 0 && id < calls.length ? calls[id] : null;
+    }
+
+    void keepCompiledCall(int id, Object call) {
+        if (id >= compiledCalls.length) {
+            compiledCalls = Arrays.copyOf(compiledCalls, idToObject.length);
+        }
+        compiledCalls[id] = call;
+    }
+
     Object getHandle(int id) {
         return (id >= 0 && id < idCount) ? idToObject[id] : null;
     }
@@ -223,6 +238,9 @@ final class CrossHeapRegistry {
         handleGenerations[id] = gen + 1;
         removeHandleId(o, id);
         idToObject[id] = null;
+        if (id < compiledCalls.length) {
+            compiledCalls[id] = null;
+        }
         if (handleFreeTop == handleFreeIds.length) {
             handleFreeIds = Arrays.copyOf(handleFreeIds, handleFreeIds.length * 2);
         }
