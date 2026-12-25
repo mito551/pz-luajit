@@ -1,4 +1,4 @@
-name=Light as Lightning
+name=Light as Lightning (Replace Kahlua with LuaJIT)
 id=PZLuaJIT
 description=Your mod list: heavy. Your game: light. Runs your mods' scripts faster. With ZombieBuddy: enable, approve, restart once. Without it: run the installer in this mod's folder. Off switch: enabled=false in Zomboid/pz-luajit.properties.
 modversion=1.0-rc1

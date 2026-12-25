@@ -21,7 +21,7 @@ class WorkshopPackageTest {
 
         assertEquals(0, run(dest, good));
         String first = Files.readString(txt);
-        assertTrue(first.contains("title=[B42] Light as Lightning (Performance Boost for Heavy Mod Lists)\n"), first);
+        assertTrue(first.contains("title=Light as Lightning (Replace Kahlua with LuaJIT)\n"), first);
         assertTrue(first.contains("visibility=private\n"), first);
         assertTrue(Files.exists(dest.resolve("preview.png")));
 
@@ -48,6 +48,7 @@ class WorkshopPackageTest {
         var pb = new ProcessBuilder("bash", PreMainTest.ROOT + "/scripts/workshop-package.sh", "--zip", zip.toString())
                 .redirectErrorStream(true);
         pb.environment().put("PZ_WORKSHOP", dest.toString());
+        pb.environment().put("ZBS_KEY", "/nonexistent");   // the fake jar is not signed with the real key
         Process p = pb.start();
         p.getInputStream().readAllBytes();
         return p.waitFor();

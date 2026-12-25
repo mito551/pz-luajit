@@ -6,7 +6,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="${PZ_WORKSHOP:-$HOME/Zomboid/Workshop/pz-luajit}"
-TITLE='[B42] Light as Lightning (Performance Boost for Heavy Mod Lists)'
+TITLE='Light as Lightning (Replace Kahlua with LuaJIT)'
 ZIP="" TAG=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -38,6 +38,7 @@ if [ -f "$DEST/workshop.txt" ]; then
 fi
 rm -rf "$DEST/Contents/mods"
 cp -r "$WORK/x/mods" "$DEST/Contents/mods"
+"$ROOT/scripts/zbs-sign.sh" "$DEST/Contents/mods/PZLuaJIT/42/media/java/pz-luajit.jar"   # release zips come from CI, which has no key
 cp "$ROOT/packaging/workshop/preview.png" "$DEST/preview.png"
 {
   echo "version=1"

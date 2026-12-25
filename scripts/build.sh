@@ -87,6 +87,7 @@ if [ -z "${PZ_OUT:-}" ] && [ "$DEV" = 0 ]; then
   rm -rf "$DIST"
   mkdir -p "$DIST/mods/PZLuaJIT/42/media/java"
   cp "$ROOT/build/pz-luajit.jar" "$DIST/mods/PZLuaJIT/42/media/java/pz-luajit.jar"
+  "$ROOT/scripts/zbs-sign.sh" "$DIST/mods/PZLuaJIT/42/media/java/pz-luajit.jar"
   cp "$ROOT/packaging/mod.info" "$DIST/mods/PZLuaJIT/42/mod.info"
   # Inside the mod folder: the Workshop uploads nothing else.
   cp "$ROOT/scripts/install-pz-luajit.sh" "$ROOT/scripts/install-pz-luajit.bat" "$ROOT/packaging/INSTALL.txt" "$DIST/mods/PZLuaJIT/"
