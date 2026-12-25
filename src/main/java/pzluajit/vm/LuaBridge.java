@@ -449,6 +449,18 @@ final class LuaBridge {
     }
 
     private static int invokeJavaFunction(JavaFunction jf, LuaCallFrame frame, int nargs) {
+        if (!LuaProfiler.on) {
+            return invokeDirect(jf, frame, nargs);
+        }
+        long start = System.nanoTime();
+        try {
+            return invokeDirect(jf, frame, nargs);
+        } finally {
+            LuaProfiler.javaCall(jf, System.nanoTime() - start);
+        }
+    }
+
+    private static int invokeDirect(JavaFunction jf, LuaCallFrame frame, int nargs) {
         if (jf instanceof se.krka.kahlua.integration.expose.LuaJavaInvoker lji) {
             // Direct FastInvoker dispatch ahead of LuaJavaInvoker.call so mods patching call() cannot shadow it.
             int rc = FastInvoker.tryCall(lji, frame, nargs);
@@ -567,21 +579,7 @@ final class LuaBridge {
                 frame = new LuaCallFrame(s, l, null, 1, nargs, null);
                 frame.environment = s.cachedGlobals();
             }
-            int rc;
-            if (jf instanceof se.krka.kahlua.integration.expose.LuaJavaInvoker lji) {
-                // Direct FastInvoker dispatch ahead of LuaJavaInvoker.call so mods patching call() cannot shadow it.
-                rc = FastInvoker.tryCall(lji, frame, nargs);
-                if (rc < 0) {
-                    rc = lji.call(frame, nargs);
-                }
-            } else if (jf instanceof se.krka.kahlua.integration.expose.MultiLuaJavaInvoker mlji) {
-                rc = FastInvoker.tryCallMulti(mlji, frame, nargs);
-                if (rc < 0) {
-                    rc = mlji.call(frame, nargs);
-                }
-            } else {
-                rc = jf.call(frame, nargs);
-            }
+            int rc = invokeJavaFunction(jf, frame, nargs);
             return frame.finishReturn(rc);
         } catch (Throwable t) {
             s.lastJavaThrowable = t;

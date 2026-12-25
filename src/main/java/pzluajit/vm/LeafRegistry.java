@@ -598,6 +598,14 @@ final class LeafRegistry {
     // ---- Static Panama upcalls (NEVER touch lua_State* L) ----
     // Every body runs inside try/catch(Throwable): an exception escaping a Panama upcall aborts the JVM.
 
+    private static LeafEntry entry(int leafId) {
+        LeafEntry e = ENTRIES.get(leafId);
+        if (LuaProfiler.on && e != null) {
+            LuaProfiler.javaCall(e.spec.method, 0);
+        }
+        return e;
+    }
+
     /** Returns the verified leaf receiver for {@code selfId}, or null to deopt. */
     private static Object receiver(LeafEntry e, int selfId) {
         Object self = e.registry.getHandle(selfId);
@@ -606,7 +614,7 @@ final class LeafRegistry {
 
     private static double upcall0d(int leafId, int selfId) {
         try {
-            LeafEntry e = ENTRIES.get(leafId);
+            LeafEntry e = entry(leafId);
             Object self = e == null ? null : receiver(e, selfId);
             return self == null ? Double.NaN : (double) e.mh.invokeExact(self);
         } catch (Throwable ignored) {
@@ -616,7 +624,7 @@ final class LeafRegistry {
 
     private static double upcall1d(int leafId, int selfId, double a0) {
         try {
-            LeafEntry e = ENTRIES.get(leafId);
+            LeafEntry e = entry(leafId);
             Object self = e == null ? null : receiver(e, selfId);
             return self == null ? Double.NaN : (double) e.mh.invokeExact(self, a0);
         } catch (Throwable ignored) {
@@ -626,7 +634,7 @@ final class LeafRegistry {
 
     private static double upcall2d(int leafId, int selfId, double a0, double a1) {
         try {
-            LeafEntry e = ENTRIES.get(leafId);
+            LeafEntry e = entry(leafId);
             Object self = e == null ? null : receiver(e, selfId);
             return self == null ? Double.NaN : (double) e.mh.invokeExact(self, a0, a1);
         } catch (Throwable ignored) {
@@ -636,7 +644,7 @@ final class LeafRegistry {
 
     private static double upcall4d(int leafId, int selfId, double a0, double a1, double a2, double a3) {
         try {
-            LeafEntry e = ENTRIES.get(leafId);
+            LeafEntry e = entry(leafId);
             Object self = e == null ? null : receiver(e, selfId);
             return self == null ? Double.NaN : (double) e.mh.invokeExact(self, a0, a1, a2, a3);
         } catch (Throwable ignored) {
@@ -646,7 +654,7 @@ final class LeafRegistry {
 
     private static int upcall0b(int leafId, int selfId) {
         try {
-            LeafEntry e = ENTRIES.get(leafId);
+            LeafEntry e = entry(leafId);
             Object self = e == null ? null : receiver(e, selfId);
             return self == null ? -1 : (int) e.mh.invokeExact(self);
         } catch (Throwable ignored) {
@@ -656,7 +664,7 @@ final class LeafRegistry {
 
     private static double upcallS1d(int leafId, double a0) {
         try {
-            LeafEntry e = ENTRIES.get(leafId);
+            LeafEntry e = entry(leafId);
             return e == null ? Double.NaN : (double) e.mh.invokeExact(a0);
         } catch (Throwable ignored) {
             return Double.NaN;
@@ -665,7 +673,7 @@ final class LeafRegistry {
 
     private static double upcallS2d(int leafId, double a0, double a1) {
         try {
-            LeafEntry e = ENTRIES.get(leafId);
+            LeafEntry e = entry(leafId);
             return e == null ? Double.NaN : (double) e.mh.invokeExact(a0, a1);
         } catch (Throwable ignored) {
             return Double.NaN;
@@ -674,7 +682,7 @@ final class LeafRegistry {
 
     private static double upcallS3d(int leafId, double a0, double a1, double a2) {
         try {
-            LeafEntry e = ENTRIES.get(leafId);
+            LeafEntry e = entry(leafId);
             return e == null ? Double.NaN : (double) e.mh.invokeExact(a0, a1, a2);
         } catch (Throwable ignored) {
             return Double.NaN;
@@ -694,7 +702,7 @@ final class LeafRegistry {
         Object self;
         LeafEntry e;
         try {
-            e = ENTRIES.get(leafId);
+            e = entry(leafId);
             self = e == null ? null : receiver(e, selfId);
         } catch (Throwable ignored) {
             return -1;
@@ -715,7 +723,7 @@ final class LeafRegistry {
         Object self;
         LeafEntry e;
         try {
-            e = ENTRIES.get(leafId);
+            e = entry(leafId);
             self = e == null ? null : receiver(e, selfId);
         } catch (Throwable ignored) {
             return -1;
@@ -736,7 +744,7 @@ final class LeafRegistry {
         Object self;
         LeafEntry e;
         try {
-            e = ENTRIES.get(leafId);
+            e = entry(leafId);
             self = e == null ? null : receiver(e, selfId);
         } catch (Throwable ignored) {
             return -1;
@@ -757,7 +765,7 @@ final class LeafRegistry {
         Object self;
         LeafEntry e;
         try {
-            e = ENTRIES.get(leafId);
+            e = entry(leafId);
             self = e == null ? null : receiver(e, selfId);
         } catch (Throwable ignored) {
             return -1;

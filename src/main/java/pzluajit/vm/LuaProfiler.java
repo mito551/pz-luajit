@@ -10,16 +10,22 @@ import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.locks.LockSupport;
+
+import se.krka.kahlua.integration.expose.LuaJavaInvoker;
+import se.krka.kahlua.integration.expose.MultiLuaJavaInvoker;
 
 /**
  * profile=true in pz-luajit.properties: which Lua lines take the time, and whether they run compiled.
@@ -28,8 +34,9 @@ import java.util.concurrent.locks.LockSupport;
  * process and interrupts any thread. So a thread here sends SIGPROF instead, every {@link #STEP_NS}, only to
  * the thread that is inside a Lua call of the game's state and only during that call.
  *
- * <p>Writes to {@code ~/Zomboid/pz-luajit/}: profile.txt (totals since the Lua state was made) and
- * profile.collapsed (every call path per 10 s, readable by flame graph tools).
+ * <p>Writes to {@code ~/Zomboid/pz-luajit/}: profile.txt (totals since the Lua state was made),
+ * profile.collapsed (every call path per 10 s, readable by flame graph tools) and profile-java.txt (the Java
+ * functions Lua called per 10 s).
  * ponytail: Linux only (gettid/tgkill); on Windows LuaJIT's own timer thread would have to do.
  */
 final class LuaProfiler {
@@ -51,6 +58,8 @@ final class LuaProfiler {
     private static Map<String, long[]> lines = new HashMap<>();
     /** One line per window: its end and what LuaJIT's compiler did in it. */
     private static StringBuilder traceEvents = new StringBuilder();
+    /** Calls from Lua in this window and the nanoseconds in them, by LuaJavaInvoker etc., or Method for a leaf. */
+    private static final Map<Object, long[]> javaCalls = new IdentityHashMap<>();
     private static long ticks;
     private static long ticksInLua;
 
@@ -201,6 +210,49 @@ final class LuaProfiler {
                 += (long) Double.parseDouble(line.substring(count + 1));
     }
 
+    /** Has its own lock: attach() waits for the thread that runs Lua while it holds the class's. */
+    static void javaCall(Object fn, long ns) {
+        synchronized (javaCalls) {
+            long[] c = javaCalls.computeIfAbsent(fn, k -> new long[2]);
+            c[0]++;
+            c[1] += ns;
+        }
+    }
+
+    /** The Java functions Lua called since the last call, the most time first, one "calls ms name" per line. */
+    static String takeJava() {
+        Map<String, long[]> byName = new HashMap<>();
+        synchronized (javaCalls) {
+            javaCalls.forEach((fn, c) -> byName.merge(javaName(fn), c, (a, b) -> new long[]{a[0] + b[0], a[1] + b[1]}));
+            javaCalls.clear();
+        }
+        StringBuilder sb = new StringBuilder();
+        byName.entrySet().stream()
+                .sorted((a, b) -> Long.compare(b.getValue()[1], a.getValue()[1]))
+                .forEach(e -> sb.append(String.format(Locale.ROOT, "%d %.3f %s\n",
+                        e.getValue()[0], e.getValue()[1] / 1e6, e.getKey())));
+        return sb.toString();
+    }
+
+    private static String javaName(Object fn) {
+        if (fn instanceof Method m) {
+            return m.getDeclaringClass().getSimpleName() + "." + m.getName() + " (leaf)";
+        }
+        if (fn instanceof MultiLuaJavaInvoker multi && !multi.getInvokers().isEmpty()) {
+            return javaName(multi.getInvokers().getFirst());
+        }
+        if (fn instanceof LuaJavaInvoker) {
+            try {
+                Field owner = LuaJavaInvoker.class.getDeclaredField("clazz");
+                owner.setAccessible(true);
+                return ((Class<?>) owner.get(fn)).getSimpleName() + "." + fn;
+            } catch (ReflectiveOperationException e) {
+                return fn.toString();
+            }
+        }
+        return fn.getClass().getName() + " " + fn;
+    }
+
     private static void write(String raw, boolean fresh) throws IOException {
         Files.createDirectories(dir());
         Files.writeString(dir().resolve("profile.txt"), summary());
@@ -212,8 +264,11 @@ final class LuaProfiler {
             sb.append(root).append(';').append(l, 2, count).append(";[").append(l.charAt(0)).append(']')
                     .append(l, count, l.length()).append('\n');
         });
-        Files.writeString(dir().resolve("profile.collapsed"), sb, StandardOpenOption.CREATE,
-                fresh ? StandardOpenOption.TRUNCATE_EXISTING : StandardOpenOption.APPEND, StandardOpenOption.WRITE);
+        StandardOpenOption how = fresh ? StandardOpenOption.TRUNCATE_EXISTING : StandardOpenOption.APPEND;
+        Files.writeString(dir().resolve("profile.collapsed"), sb,
+                StandardOpenOption.CREATE, how, StandardOpenOption.WRITE);
+        Files.writeString(dir().resolve("profile-java.txt"), takeJava().replaceAll("(?m)^(?=.)", root + " "),
+                StandardOpenOption.CREATE, how, StandardOpenOption.WRITE);
     }
 
     static synchronized String summary() {

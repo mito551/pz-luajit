@@ -131,7 +131,7 @@ remove the `-javaagent` line from `ProjectZomboid64.json`.
 
 Put `profile=true` in `~/Zomboid/pz-luajit.properties` (or start with
 `-Dpzluajit.profile=true`) and restart. While Lua runs, LuaJIT's own profiler
-takes a sample every 5 ms; every 10 s two files in `~/Zomboid/pz-luajit/` are
+takes a sample every 5 ms; every 10 s three files in `~/Zomboid/pz-luajit/` are
 updated:
 
 - `profile.txt`: how much of the time a Lua call was running, and the 40 Lua lines
@@ -143,6 +143,10 @@ updated:
 - `profile.collapsed`: every call path, for flame graph tools. The root frame is
   the time (epoch ms) the 10 s window ended, the leaf the state: `[N]` compiled,
   `[I]` interpreted, `[C]` Java or C function, `[G]` garbage collection, `[J]` JIT.
+- `profile-java.txt`: the Java functions Lua called in each 10 s window, as window
+  end, calls, milliseconds and name. The time includes Lua that the function calls
+  back, but not the way from Lua to Java. `(leaf)` marks simple getters and setters
+  on the direct path: only their calls are counted, not their time.
 
 Turning it on recompiles all traces with a check per line, so compare its shares,
 not its frame times. It uses SIGPROF: don't combine it with another profiler that
