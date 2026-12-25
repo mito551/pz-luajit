@@ -2,12 +2,14 @@ package pzluajit.vm;
 
 import pzluajit.agent.AgentConfig;
 import pzluajit.agent.AgentLog;
+import pzluajit.ffi.NativeLib;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -16,12 +18,16 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.CRC32;
 
 /**
  * Single-pack LuaJIT bytecode cache ({@code ~/Zomboid/pz-luajit/bccache.pack}).
@@ -29,8 +35,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * chunks hit directly on warm boots without re-running LuaSourceSanitizer or LuaJIT's lexer/parser.
  */
 public final class BytecodeCache {
-    private static final byte[] MAGIC = "PZLJBC01".getBytes(StandardCharsets.US_ASCII);
-    private static final String FORMAT_TAG = "luajit21-d1ord-" + System.getProperty("os.arch", "unknown");
+    private static final byte[] MAGIC = "PZLJBC02".getBytes(StandardCharsets.US_ASCII);
     private static final int MAX_ENTRIES = 16_384;
     private static final long MAX_TOTAL_BYTES = 64L * 1024 * 1024;
     private static final int MAX_ENTRY_BYTES = 8 * 1024 * 1024;
@@ -62,13 +67,22 @@ public final class BytecodeCache {
 
     private final Path packPath;
     private final boolean enabled;
+    private final String tag;
+    private final long maxTotalBytes;
     private final ConcurrentHashMap<Key, byte[]> entries = new ConcurrentHashMap<>(2048);
-    private final AtomicLong totalBytes = new AtomicLong();
+    /** Loaded or compiled in this session: these stay when the file is full. */
+    private final Set<Key> used = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean dirty = new AtomicBoolean(false);
     private final AtomicInteger hits = new AtomicInteger();
     private final AtomicInteger misses = new AtomicInteger();
 
     public BytecodeCache(Path dir, boolean enabled) {
+        this(dir, enabled, enabled ? compilerId() : "", MAX_TOTAL_BYTES);
+    }
+
+    BytecodeCache(Path dir, boolean enabled, String tag, long maxTotalBytes) {
+        this.tag = tag;
+        this.maxTotalBytes = maxTotalBytes;
         this.packPath = dir == null ? null : dir.resolve("bccache.pack");
         this.enabled = enabled && this.packPath != null;
         if (this.enabled) {
@@ -96,6 +110,22 @@ public final class BytecodeCache {
                 sharedInstance = cache;
             }
             return sharedInstance;
+        }
+    }
+
+    /**
+     * What the bytecode depends on besides the source: the LuaJIT library and the fix-ups made before compiling. LuaJIT does not
+     * check bytecode from another build, so a change of either starts the file afresh.
+     */
+    private static String compilerId() {
+        try (InputStream in = BytecodeCache.class.getResourceAsStream("LuaSourceSanitizer.class")) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(Files.readAllBytes(NativeLib.resolve()));
+            md.update(in.readAllBytes());
+            return HexFormat.of().formatHex(md.digest());
+        } catch (Exception e) {
+            AgentLog.log("bccache starts afresh: " + e);
+            return "unknown-" + System.nanoTime();
         }
     }
 
@@ -134,6 +164,7 @@ public final class BytecodeCache {
         byte[] bc = entries.get(key);
         if (bc != null) {
             hits.incrementAndGet();
+            used.add(key);
         } else {
             misses.incrementAndGet();
         }
@@ -144,18 +175,8 @@ public final class BytecodeCache {
         if (!enabled || key == null || bc == null || bc.length == 0 || bc.length > MAX_ENTRY_BYTES) {
             return;
         }
-        if (entries.size() >= MAX_ENTRIES) {
-            return;
-        }
-        long after = totalBytes.addAndGet(bc.length);
-        if (after > MAX_TOTAL_BYTES) {
-            totalBytes.addAndGet(-bc.length);
-            return;
-        }
-        byte[] prev = entries.put(key, bc);
-        if (prev != null) {
-            totalBytes.addAndGet(-prev.length);
-        }
+        entries.put(key, bc);
+        used.add(key);
         dirty.set(true);
     }
 
@@ -163,9 +184,8 @@ public final class BytecodeCache {
         if (!enabled || key == null) {
             return;
         }
-        byte[] removed = entries.remove(key);
-        if (removed != null) {
-            totalBytes.addAndGet(-removed.length);
+        used.remove(key);
+        if (entries.remove(key) != null) {
             dirty.set(true);
         }
     }
@@ -186,7 +206,7 @@ public final class BytecodeCache {
             }
             byte[] tagBytes = new byte[tagLen];
             in.readFully(tagBytes);
-            if (!FORMAT_TAG.equals(new String(tagBytes, StandardCharsets.UTF_8))) {
+            if (!tag.equals(new String(tagBytes, StandardCharsets.UTF_8))) {
                 return;
             }
             int count = in.readInt();
@@ -198,25 +218,48 @@ public final class BytecodeCache {
                 byte[] digest = new byte[32];
                 in.readFully(digest);
                 int len = in.readInt();
+                int crc = in.readInt();
                 if (len <= 0 || len > MAX_ENTRY_BYTES) {
                     entries.clear();
-                    totalBytes.set(0);
                     return;
                 }
                 bytes += len;
-                if (bytes > MAX_TOTAL_BYTES) {
+                if (bytes > maxTotalBytes) {
                     break;
                 }
                 byte[] bc = new byte[len];
                 in.readFully(bc);
-                entries.put(new Key(digest), bc);
+                if (crc == crc(bc)) {   // a damaged one is compiled from its source again
+                    entries.put(new Key(digest), bc);
+                }
             }
-            totalBytes.set(bytes);
         } catch (IOException e) {
             entries.clear();
-            totalBytes.set(0);
             AgentLog.log("bccache load skipped: " + e);
         }
+    }
+
+    private static int crc(byte[] b) {
+        CRC32 c = new CRC32();
+        c.update(b);
+        return (int) c.getValue();
+    }
+
+    /** This session's entries, then older ones while there is room: a full file drops the Lua of removed and updated mods. */
+    private List<Map.Entry<Key, byte[]>> toKeep() {
+        List<Map.Entry<Key, byte[]>> keep = new ArrayList<>();
+        long bytes = 0;
+        for (boolean now : new boolean[] {true, false}) {
+            for (Map.Entry<Key, byte[]> e : entries.entrySet()) {
+                int len = e.getValue().length;
+                if (used.contains(e.getKey()) != now || keep.size() >= MAX_ENTRIES || bytes + len > maxTotalBytes) {
+                    continue;
+                }
+                bytes += len;
+                keep.add(e);
+            }
+        }
+        return keep;
     }
 
     public void flush() {
@@ -229,18 +272,18 @@ public final class BytecodeCache {
                 Files.createDirectories(parent);
             }
             Path part = packPath.resolveSibling(packPath.getFileName() + ".part");
-            byte[] tagBytes = FORMAT_TAG.getBytes(StandardCharsets.UTF_8);
-            // Snapshot count + entries cleanly
-            Map.Entry<Key, byte[]>[] snap = entries.entrySet().toArray(Map.Entry[]::new);
+            byte[] tagBytes = tag.getBytes(StandardCharsets.UTF_8);
+            List<Map.Entry<Key, byte[]>> snap = toKeep();
             try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(part), 65536))) {
                 out.write(MAGIC);
                 out.writeInt(tagBytes.length);
                 out.write(tagBytes);
-                out.writeInt(snap.length);
+                out.writeInt(snap.size());
                 for (Map.Entry<Key, byte[]> e : snap) {
                     out.write(e.getKey().digest);
                     byte[] bc = e.getValue();
                     out.writeInt(bc.length);
+                    out.writeInt(crc(bc));
                     out.write(bc);
                 }
             }

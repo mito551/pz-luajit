@@ -106,4 +106,45 @@ class BytecodeCacheTest {
         LuaClosure c = state.loadAndWrap(src, "corrupt.lua", env);
         assertEquals(42.0, ((Number) thread.call(c, null)).doubleValue());
     }
+
+    private static BytecodeCache.Key key(int n) {
+        return BytecodeCache.keyOf(new byte[] {(byte) n}, "k");
+    }
+
+    @Test
+    void anotherCompilerStartsAfresh(@TempDir Path tmp) {
+        BytecodeCache a = new BytecodeCache(tmp, true, "library a", 100);
+        a.put(key(1), new byte[] {1, 2, 3});
+        a.flush();
+        assertEquals(1, new BytecodeCache(tmp, true, "library a", 100).size());
+        assertEquals(0, new BytecodeCache(tmp, true, "library b", 100).size());
+    }
+
+    @Test
+    void aDamagedEntryIsLeftOutAloneAndTheRestStay(@TempDir Path tmp) throws Exception {
+        BytecodeCache a = new BytecodeCache(tmp, true, "t", 1000);
+        a.put(key(1), new byte[] {11, 11, 11, 11});
+        a.put(key(2), new byte[] {22, 22, 22, 22});
+        a.flush();
+        Path pack = tmp.resolve("bccache.pack");
+        byte[] all = Files.readAllBytes(pack);
+        all[all.length - 1] ^= 1;   // the last body
+        Files.write(pack, all);
+        assertEquals(1, new BytecodeCache(tmp, true, "t", 1000).size());
+    }
+
+    @Test
+    void aFullFileKeepsWhatThisSessionLoaded(@TempDir Path tmp) {
+        BytecodeCache first = new BytecodeCache(tmp, true, "t", 30);
+        for (int i = 0; i < 3; i++) first.put(key(i), new byte[10]);
+        first.flush();
+        BytecodeCache second = new BytecodeCache(tmp, true, "t", 30);
+        assertNotNull(second.get(key(0)));
+        second.put(key(8), new byte[10]);   // the file is full: one that nobody asked for goes
+        second.flush();
+        BytecodeCache third = new BytecodeCache(tmp, true, "t", 30);
+        assertEquals(3, third.size());
+        assertNotNull(third.get(key(0)));
+        assertNotNull(third.get(key(8)));
+    }
 }
