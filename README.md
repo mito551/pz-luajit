@@ -137,7 +137,9 @@ updated:
 - `profile.txt`: how much of the time a Lua call was running, and the 40 Lua lines
   with the most samples, split into compiled, interpreted, Java functions called
   from that line, Lua garbage collection and JIT compiling. Totals since the Lua
-  state was made, so loading is included.
+  state was made, so loading is included. Below them, what LuaJIT's compiler did in
+  each 10 s: `flush` counts how often it threw away all compiled code, which should
+  not happen while playing.
 - `profile.collapsed`: every call path, for flame graph tools. The root frame is
   the time (epoch ms) the 10 s window ended, the leaf the state: `[N]` compiled,
   `[I]` interpreted, `[C]` Java or C function, `[G]` garbage collection, `[J]` JIT.

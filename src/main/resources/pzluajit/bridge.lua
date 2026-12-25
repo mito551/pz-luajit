@@ -19,6 +19,8 @@ local nat_select = nat.select
 local tabclear = require("table.clear")
 -- Private FFI handle captured BEFORE sandbox rebuild strips ffi from _G (Priority 5).
 local ffi = require("ffi")
+-- The defaults (1000 traces, 2 MB) overflow with many mods, and each overflow throws away all compiled code.
+require("jit").opt.start("maxtrace=20000", "maxmcode=65536")
 local c_leaf_0d  = ffi.cast("double (*)(int32_t, const int32_t *)", leafPtrs[1])
 local c_leaf_1d  = ffi.cast("double (*)(int32_t, const int32_t *, double)", leafPtrs[2])
 local c_leaf_2d  = ffi.cast("double (*)(int32_t, const int32_t *, double, double)", leafPtrs[3])

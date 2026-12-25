@@ -49,6 +49,8 @@ final class LuaProfiler {
     private static Thread sampler;
     /** Samples per Lua line since the state was made, one count per letter of {@link #STATES}. */
     private static Map<String, long[]> lines = new HashMap<>();
+    /** One line per window: its end and what LuaJIT's compiler did in it. */
+    private static StringBuilder traceEvents = new StringBuilder();
     private static long ticks;
     private static long ticksInLua;
 
@@ -114,6 +116,7 @@ final class LuaProfiler {
         }
         target = s;
         lines = new HashMap<>();
+        traceEvents = new StringBuilder();
         ticks = 0;
         ticksInLua = 0;
         if (sampler == null) {
@@ -185,6 +188,7 @@ final class LuaProfiler {
         synchronized (LuaProfiler.class) {
             if (s == target) {
                 raw.lines().forEach(LuaProfiler::add);
+                traceEvents.append(System.currentTimeMillis()).append(' ').append(r[2]).append('\n');
             }
         }
         return raw;
@@ -232,6 +236,7 @@ final class LuaProfiler {
         for (Map.Entry<String, long[]> e : top.subList(0, Math.min(TOP_LINES, top.size()))) {
             row(sb, e.getValue(), all, e.getKey());
         }
+        sb.append("\nTrace events per window (flush: all compiled code thrown away)\n").append(traceEvents);
         return sb.toString();
     }
 

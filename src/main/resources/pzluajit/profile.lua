@@ -3,6 +3,13 @@ local profile = require("jit.profile")
 local pcall, pairs, concat, gsub = pcall, pairs, table.concat, string.gsub
 local MAX_PATHS = 20000
 local counts, paths = {}, 0
+local events = {}
+
+-- "flush" is LuaJIT throwing away all compiled code; "abort7" an attempt it gave up, by lj_traceerr.h's number.
+jit.attach(function(what, _, _, _, code)
+	local k = what == "abort" and what .. tostring(code) or what
+	events[k] = (events[k] or 0) + 1
+end, "trace")
 
 local function sample(th, n, vm)
 	local k = vm .. " " .. profile.dumpstack(th, "plZ;", -32)
@@ -28,6 +35,8 @@ return function() profile.start("li1000000000", callback) end,
 			i = i + 1
 			out[i] = gsub(k, "[\r\n]", " ") .. " " .. n -- one line per path
 		end
-		counts, paths = {}, 0
-		return concat(out, "\n")
+		local ev = {}
+		for k, n in pairs(events) do ev[#ev + 1] = k .. "=" .. n end
+		counts, paths, events = {}, 0, {}
+		return concat(out, "\n"), concat(ev, " ")
 	end

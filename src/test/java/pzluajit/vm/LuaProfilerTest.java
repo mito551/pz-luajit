@@ -47,6 +47,7 @@ class LuaProfilerTest {
             assertTrue(raw.lines().anyMatch(l -> l.matches("N .*hot\\.lua:10;hot\\.lua:[345] \\d+(\\.0)?")), raw);
             String first = summary.lines().skip(5).findFirst().orElse("");
             assertTrue(first.matches(".*hot\\.lua:[345]"), summary);
+            assertTrue(summary.matches("(?s).*\\d+ .*stop=\\d+.*"), summary);
             assertFalse(LuaProfiler.take().contains("hot.lua"), "taking the samples starts a new window");
         } finally {
             LuaProfiler.on = false;
