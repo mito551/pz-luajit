@@ -21,7 +21,9 @@ local tabclear = require("table.clear")
 local ffi = require("ffi")
 -- The defaults (1000 traces, 2 MB) overflow with many mods, and each overflow throws away all compiled code.
 -- 20000 still filled up after 3 minutes in game; LuaJIT allows 65535.
-require("jit").opt.start("maxtrace=60000", "maxmcode=196608")
+-- Machine code must lie within 1 GB of libluajit, where a modded game leaves few gaps. LuaJIT gives up after 16
+-- random tries and flushes, so it asks for 256 KB at a time, not 64; from 512 KB on, compiling gets slower.
+require("jit").opt.start("maxtrace=60000", "maxmcode=196608", "sizemcode=256")
 local c_leaf_0d  = ffi.cast("double (*)(int32_t, const int32_t *)", leafPtrs[1])
 local c_leaf_1d  = ffi.cast("double (*)(int32_t, const int32_t *, double)", leafPtrs[2])
 local c_leaf_2d  = ffi.cast("double (*)(int32_t, const int32_t *, double, double)", leafPtrs[3])
