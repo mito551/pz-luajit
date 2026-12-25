@@ -1,5 +1,6 @@
 package pzluajit.vm;
 
+import pzluajit.BuildKind;
 import pzluajit.ffi.LuaJit;
 import se.krka.kahlua.integration.expose.LuaJavaInvoker;
 import se.krka.kahlua.integration.expose.caller.MethodCaller;
@@ -600,7 +601,7 @@ final class LeafRegistry {
 
     private static LeafEntry entry(int leafId) {
         LeafEntry e = ENTRIES.get(leafId);
-        if (LuaProfiler.on && e != null) {
+        if (BuildKind.DEV && LuaProfiler.on && e != null) {
             LuaProfiler.javaCall(e.spec.method, 0);
         }
         return e;

@@ -1,5 +1,6 @@
 package pzluajit.agent;
 
+import pzluajit.BuildKind;
 import java.lang.instrument.Instrumentation;
 
 
@@ -40,7 +41,7 @@ public final class Verifier {
                 Runtime.getRuntime().halt(70);
             }
             String version = readVersion();
-            AgentLog.log("active: 9 classes, LuaJIT " + version);
+            AgentLog.log("active: 9 classes, LuaJIT " + version + (BuildKind.DEV ? ", developer build" : ""));
         } catch (Throwable t) {
             AgentLog.log("verifier: " + t + (t.getCause() != null ? " caused by: " + t.getCause() : ""));
             Runtime.getRuntime().halt(70);

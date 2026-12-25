@@ -1,6 +1,6 @@
 package pzluajit.vm;
 
-import pzluajit.agent.AgentLog;
+import pzluajit.BuildKind;
 import pzluajit.ffi.LuaJit;
 import se.krka.kahlua.j2se.KahluaTableImpl;
 import se.krka.kahlua.vm.ChunkOrigin;
@@ -16,7 +16,6 @@ import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -30,7 +29,6 @@ import java.util.concurrent.locks.ReentrantLock;
  * chunk-origin attribution lives in {@link ChunkOrigins}.
  */
 public final class LuaState implements AutoCloseable {
-    private static final boolean THREADCHECK = Boolean.getBoolean("pzluajit.threadcheck");
     private static final long CROSS_STATE_WAIT_MS = 5_000;
     private static final int AUTO_DRAIN_PROXY_BUDGET = 64;
     private static final Cleaner CLEANER = Cleaner.create();
@@ -95,7 +93,6 @@ public final class LuaState implements AutoCloseable {
             new java.util.IdentityHashMap<>();
     private Cleaner.Cleanable cleanable;
     private boolean draining;
-    private final Set<String> loggedThreads = ConcurrentHashMap.newKeySet();
     Throwable lastJavaThrowable;
 
     // GC-generation-validated direct-mapped cache for interned LuaJIT GCstr* -> Java String (locked by state.lock).
@@ -204,7 +201,7 @@ public final class LuaState implements AutoCloseable {
         activeL = L;
         activeCoroutine = mainCo;
         inMainCall = true;
-        if (LuaProfiler.on) {
+        if (BuildKind.DEV && LuaProfiler.on) {
             profTid = LuaProfiler.tid(ts);
         }
         return true;
@@ -212,7 +209,7 @@ public final class LuaState implements AutoCloseable {
 
     void endMainCall(ThreadState ts) {
         inMainCall = false;
-        if (LuaProfiler.on) {
+        if (BuildKind.DEV && LuaProfiler.on) {
             profTid = 0;
         }
         activeCoroutine = prevMainCo;
@@ -295,8 +292,8 @@ public final class LuaState implements AutoCloseable {
     }
 
     private LuaState enterFast(ThreadState ts, boolean drain) {
-        if (THREADCHECK) {
-            checkThreadAccess();
+        if (BuildKind.DEV && ThreadCheck.ON) {
+            ThreadCheck.enter();
         }
         LuaState prevEntered = ts.entered;
         if (prevEntered == this) {
@@ -350,8 +347,8 @@ public final class LuaState implements AutoCloseable {
     }
 
     private LuaScope enter(boolean drain) {
-        if (THREADCHECK) {
-            checkThreadAccess();
+        if (BuildKind.DEV && ThreadCheck.ON) {
+            ThreadCheck.enter();
         }
         ThreadState ts = TLS.get();
         LuaState prevEntered = ts.entered;
@@ -440,7 +437,9 @@ public final class LuaState implements AutoCloseable {
     /** Marks the state of the most recent newEnvironment() as the one threads without their own use. */
     public static void setPrimary(LuaState s) {
         PRIMARY = s;
-        LuaProfiler.attach(s);
+        if (BuildKind.DEV) {
+            LuaProfiler.attach(s);
+        }
     }
 
     public static LuaState create() {
@@ -460,9 +459,11 @@ public final class LuaState implements AutoCloseable {
             BY_ID.set(s.stateId, wr);
         }
         s.cleanable = CLEANER.register(s, new StateFinalizer(s.lock, s.L, s.closed, s.leafIds, s.stateId));
-        Stats.maybeStart();
         s.bridge.install();
-        s.profile = LuaProfiler.load(s);
+        if (BuildKind.DEV) {
+            Stats.maybeStart();
+            s.profile = LuaProfiler.load(s);
+        }
         if (bindToThread) {
             TLS.get().current = s;
         }
@@ -1379,21 +1380,6 @@ public final class LuaState implements AutoCloseable {
         }
         throw new IllegalStateException("pz-luajit: timed out reaching a table of another Lua state"
                 + " (another thread holds that state and may be waiting on this one)");
-    }
-
-    /** Logs the first entry of each distinct thread when {@code -Dpzluajit.threadcheck=true} is set. */
-    private void checkThreadAccess() {
-        if (THREADCHECK && loggedThreads.add(Thread.currentThread().getName())) {
-            logThreadCheck();
-        }
-    }
-
-    private void logThreadCheck() {
-        StringBuilder sb = new StringBuilder("pz-luajit: thread takes Lua lock: ").append(Thread.currentThread());
-        for (StackTraceElement e : Thread.currentThread().getStackTrace()) {
-            sb.append("\n\tat ").append(e);
-        }
-        AgentLog.log(sb.toString());
     }
 
     private void checkOpen() {

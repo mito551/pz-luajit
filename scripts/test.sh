@@ -22,8 +22,13 @@ if [ ! -f "$STAMP" ] || [ "$STAMP" -ot "$PZ_GAME/projectzomboid.jar" ]; then
   unzip -o -q "$PZ_GAME/projectzomboid.jar" '*.class' -x 'META-INF/*' -d "$GAME_CLASSES"
   touch "$STAMP"
 fi
+rm -rf "$ROOT/build/test-classes"
 mkdir -p "$ROOT/build/test-classes"
 find "$ROOT/src/test/java" -name '*.java' > "$ROOT/build/test-sources.txt"
+if [ ! -f "$ROOT/build/classes/pzluajit/vm/LuaProfiler.class" ]; then
+  echo "pz-luajit: player build, so the tests of the developer code are left out (scripts/build.sh --dev has them)"
+  sed -i '/\/\(LuaProfiler\|Stats\)Test\.java$/d' "$ROOT/build/test-sources.txt"
+fi
 javac --release 25 -cp "$ROOT/build/classes:$LIB:$PZ_GAME/projectzomboid.jar" \
   -d "$ROOT/build/test-classes" @"$ROOT/build/test-sources.txt"
 

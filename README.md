@@ -33,7 +33,8 @@ figures as approximate. `scripts/bench.sh` covers the first two rows, `tools/Bou
 ## Install (client)
 
 `./scripts/build.sh` produces `build/pz-luajit.jar` and a ready-to-share
-bundle under `build/dist/pz-luajit/`.
+bundle under `build/dist/pz-luajit/`. This is the player build; see
+[Developer build](#developer-build) for the one with the profiler.
 
 `pz-luajit` must be the **first** agent in `ProjectZomboid64.json`'s `vmArgs`
 (ahead of ZombieBuddy's `-agentlib:zbNative` entry) because ZombieBuddy triggers
@@ -127,7 +128,23 @@ after ZombieBuddy, AOT cache arguments) also logs its reason and leaves the game
 stock. Run `install-pz-luajit.bat /remove` or `install-pz-luajit.sh --remove` to
 remove the `-javaagent` line from `ProjectZomboid64.json`.
 
-## Profiling Lua (Linux)
+## Developer build
+
+`./scripts/build.sh --dev` builds the same jar with three more tools, each off until you switch it on:
+
+- the Lua profiler (`profile=true`), below
+- memory statistics (`stats=true` in `~/Zomboid/pz-luajit.properties`): Java handles, table proxies
+  and the size of the Lua heap in `~/Zomboid/pz-luajit.log`, every 10 s
+- the thread check (`-Dpzluajit.threadcheck=true`): logs where each thread first enters Lua
+
+The player build leaves their code out. It logs a line if `profile` or `stats` is set. The developer
+build says `developer build` in the `active: 9 classes` log line and leaves `build/dist/` alone.
+
+Code for developers only goes behind `if (BuildKind.DEV)`; list its classes under `DEV_ONLY` in
+`scripts/build.sh`, which fails if the player build still uses them. `scripts/test.sh` tests whichever
+build was made last.
+
+### Profiling Lua (Linux)
 
 Put `profile=true` in `~/Zomboid/pz-luajit.properties` (or start with
 `-Dpzluajit.profile=true`) and restart. While Lua runs, LuaJIT's own profiler

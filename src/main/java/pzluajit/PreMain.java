@@ -38,6 +38,9 @@ public final class PreMain {
     private static void install(Instrumentation inst) throws Exception {
         System.setProperty("pzluajit.bakedCapable", "1");
         AgentConfig config = AgentConfig.loadDefault();
+        if (!BuildKind.DEV && (config.profile() || config.statsEnabled() || Boolean.getBoolean("pzluajit.profile"))) {
+            AgentLog.log("profile and stats do nothing here: they need the developer build (scripts/build.sh --dev)");
+        }
         List<String> jvmArgs = collectJvmArgs();
         Map<String, String> index = config.enabled() ? ShadowIndex.read() : Collections.emptyMap();
         Map<String, byte[]> shadowBytes = config.enabled() ? ShadowIndex.loadAll(index) : Collections.emptyMap();

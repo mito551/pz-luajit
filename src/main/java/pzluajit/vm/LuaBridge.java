@@ -1,5 +1,6 @@
 package pzluajit.vm;
 
+import pzluajit.BuildKind;
 import pzluajit.ffi.LuaJit;
 import pzluajit.ffi.LuaJit.UserdataHandle;
 import se.krka.kahlua.Version;
@@ -449,15 +450,15 @@ final class LuaBridge {
     }
 
     private static int invokeJavaFunction(JavaFunction jf, LuaCallFrame frame, int nargs) {
-        if (!LuaProfiler.on) {
-            return invokeDirect(jf, frame, nargs);
+        if (BuildKind.DEV && LuaProfiler.on) {
+            long start = System.nanoTime();
+            try {
+                return invokeDirect(jf, frame, nargs);
+            } finally {
+                LuaProfiler.javaCall(jf, System.nanoTime() - start);
+            }
         }
-        long start = System.nanoTime();
-        try {
-            return invokeDirect(jf, frame, nargs);
-        } finally {
-            LuaProfiler.javaCall(jf, System.nanoTime() - start);
-        }
+        return invokeDirect(jf, frame, nargs);
     }
 
     private static int invokeDirect(JavaFunction jf, LuaCallFrame frame, int nargs) {
