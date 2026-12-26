@@ -335,13 +335,25 @@ public final class LauncherJson {
         return sb.toString();
     }
 
+    /** The rename step; the test swaps it to refuse, as Windows does. */
+    interface Mover { void move(Path from, Path to) throws IOException; }
+    static Mover mover = (from, to) -> Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+
     private static void writeAtomically(Path target, String content) throws IOException {
         Path tmp = target.resolveSibling(target.getFileName().toString() + ".tmp-pzluajit");
-        Files.writeString(tmp, content, StandardCharsets.UTF_8);
         try {
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException e) {
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            Files.writeString(tmp, content, StandardCharsets.UTF_8);
+            try {
+                mover.move(tmp, target);
+            } catch (IOException e) {
+                // Windows: the running launcher holds the JSON open, so it can be written but not replaced (the backup is the safety net)
+                Files.writeString(target, content, StandardCharsets.UTF_8);
+                if (!Files.readString(target, StandardCharsets.UTF_8).equals(content)) {
+                    throw new IOException(target + " does not hold what was written");
+                }
+            }
+        } finally {
+            Files.deleteIfExists(tmp);
         }
     }
 }
