@@ -6,7 +6,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="${PZ_WORKSHOP:-$HOME/Zomboid/Workshop/pz-luajit}"
-TITLE='Light as Lightning (Replace Kahlua with LuaJIT)'
+TITLE='Light as Lightning (Optimization mod: Replace Kahlua with LuaJIT)'
 ZIP="" TAG=""
 while [ $# -gt 0 ]; do
   case "$1" in

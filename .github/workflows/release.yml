@@ -141,7 +141,7 @@ jobs:
           # steamcmd does not unescape: line breaks stay real, and a double quote would end the value. No preview: the item keeps its picture.
           esc = lambda v: v.replace("\\", "\\\\").replace('"', "'").replace("\r", "")
           fields = [("appid", "108600"), ("publishedfileid", item), ("contentfolder", os.path.abspath("item")),
-                    ("title", info["name"]), ("description", open("packaging/workshop/description.bbcode", encoding="utf-8").read().strip()),
+                    ("title", "Light as Lightning (Optimization mod: Replace Kahlua with LuaJIT)"), ("description", open("packaging/workshop/description.bbcode", encoding="utf-8").read().strip()),
                     ("changenote", note)]
           open("item.vdf", "w", encoding="utf-8").write('workshopitem\n{\n' + "".join('\t"%s"\t\t"%s"\n' % (k, esc(v)) for k, v in fields) + "}\n")
           PY

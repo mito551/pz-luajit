@@ -21,7 +21,7 @@ class WorkshopPackageTest {
 
         assertEquals(0, run(dest, good));
         String first = Files.readString(txt);
-        assertTrue(first.contains("title=Light as Lightning (Replace Kahlua with LuaJIT)\n"), first);
+        assertTrue(first.contains("title=Light as Lightning (Optimization mod: Replace Kahlua with LuaJIT)\n"), first);
         assertTrue(first.contains("visibility=private\n"), first);
         assertTrue(Files.exists(dest.resolve("preview.png")));
 
