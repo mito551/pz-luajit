@@ -1,6 +1,6 @@
 # Builds and tests pz-luajit against the public dedicated server: every push to main, a v* tag (publishes a release), a manual run.
 # Workshop: a green push to main also updates the Workshop item, while the repo variable WORKSHOP_AUTO is "true" (set it to anything else to
-# stop). A push to main is then a release to players, and the first line of its newest commit is the public change note. Needs the repo
+# stop). A push to main is then a release to players, and the texts of all its commits since the last upload are the public change note. Needs the repo
 # variable WORKSHOP_ID and, in the environment "workshop" (main only), the secrets STEAM_USERNAME, STEAM_CONFIG_VDF (base64 of the config.vdf
 # steamcmd wrote after one login by hand; it expires after a while, then the upload fails), ZBS_KEY_B64 and ZBS_STEAMID (ZombieBuddy signature).
 # The game server is downloaded on every run: never cache or upload anything under $RUNNER_TEMP/pz.
@@ -130,12 +130,19 @@ jobs:
           item = os.environ["WORKSHOP_ID"]
           assert item.isdigit() and int(item), "set the WORKSHOP_ID repo variable"
           info = dict(re.findall(r"(?m)^(\w+)=(.*?)\r?$", open("packaging/mod.info", encoding="utf-8").read()))
-          note = subprocess.run(["git", "log", "-1", "--format=%s (%h)"], capture_output=True, text=True, check=True).stdout.strip()
+          # the change note: every commit since the last upload, newest first and with its full text, without the AI credit lines
+          git = lambda *a, **k: subprocess.run(["git", *a], capture_output=True, text=True, **k)
+          last = git("rev-parse", "-q", "--verify", "refs/tags/workshop/last").returncode == 0
+          note = info["modversion"] + ": " + git("log", "--no-merges", "--format=%s (%h)%n%n%b", "workshop/last..HEAD" if last else "HEAD~1..HEAD", check=True).stdout
+          note = re.sub(r"(?im)^(co-authored-by:.*(claude|anthropic)|.*generated with \[claude code\]).*$\n?", "", note)
+          note = re.sub(r"\n{3,}", "\n\n", note).strip()
+          if len(note.encode()) > 8000:   # Steam's limit: whole lines only, the oldest commits fall off
+              note = note.encode()[:7996].decode(errors="ignore").rsplit("\n", 1)[0] + "\n..."
           # steamcmd does not unescape: line breaks stay real, and a double quote would end the value. No preview: the item keeps its picture.
           esc = lambda v: v.replace("\\", "\\\\").replace('"', "'").replace("\r", "")
           fields = [("appid", "108600"), ("publishedfileid", item), ("contentfolder", os.path.abspath("item")),
                     ("title", info["name"]), ("description", open("packaging/workshop/description.bbcode", encoding="utf-8").read().strip()),
-                    ("changenote", info["modversion"] + ": " + note)]
+                    ("changenote", note)]
           open("item.vdf", "w", encoding="utf-8").write('workshopitem\n{\n' + "".join('\t"%s"\t\t"%s"\n' % (k, esc(v)) for k, v in fields) + "}\n")
           PY
 
