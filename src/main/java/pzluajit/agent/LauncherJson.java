@@ -114,13 +114,59 @@ public final class LauncherJson {
             if (in == null) throw new IOException("pz-luajit: " + LOADER + " missing from pz-luajit.jar");
             dll = in.readAllBytes();
         }
-        Path target = jsonPath.resolveSibling(LOADER);
-        // ponytail: a loaded (in-use) older DLL cannot be overwritten on Windows; the write then fails loudly.
-        if (!Files.exists(target) || !java.util.Arrays.equals(Files.readAllBytes(target), dll)) {
-            Files.write(target, dll);
-        }
+        String loader = place(dll, jsonPath.resolveSibling(LOADER)).at().getFileName().toString();
         int cut = Math.max(jarPath.lastIndexOf('/'), jarPath.lastIndexOf('\\')) + 1;
-        return "-agentpath:" + jarPath.substring(0, cut) + LOADER + "=" + jarPath;
+        return "-agentpath:" + jarPath.substring(0, cut) + loader + "=" + jarPath;
+    }
+
+    public record Placed(Path at, boolean written) {}
+
+    /**
+     * Puts {@code content} at {@code target}, or under its second name (x-2.jar) while that file is in use: Windows refuses to replace
+     * what the running game holds open. Only one of the two names is ever in use, so the updates take turns. The caller points the launcher
+     * at the returned path.
+     */
+    public static Placed place(byte[] content, Path target) throws IOException {
+        String name = target.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        List<Path> names = List.of(target, target.resolveSibling(name.substring(0, dot) + "-2" + name.substring(dot)));
+        for (Path p : names) {
+            if (Files.isRegularFile(p) && java.util.Arrays.equals(Files.readAllBytes(p), content)) return new Placed(p, false);
+        }
+        Path tmp = target.resolveSibling(name + ".tmp");
+        IOException refused = null;
+        try {
+            Files.write(tmp, content);
+            for (Path p : names) {
+                try {
+                    mover.move(tmp, p);
+                    return new Placed(p, true);
+                } catch (IOException e) {
+                    if (refused == null) refused = e;
+                }
+            }
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+        throw refused;
+    }
+
+    /** Lets the installed agent entry start {@code jar}; false when it already does or the launcher has no such entry. */
+    public static boolean pointAt(Path jsonPath, Path jar) throws IOException {
+        if (!Files.isRegularFile(jsonPath)) {
+            return false;
+        }
+        String json = Files.readString(jsonPath, StandardCharsets.UTF_8);
+        int start = findTopLevelVmArgsArrayStart(json), end = start < 0 ? -1 : findMatchingBracket(json, start);
+        if (end < 0) {
+            return false;
+        }
+        for (String arg : parseStringArray(json, start + 1, end)) {
+            if (isPzLuaJitAgentArg(arg)) {
+                return !arg.endsWith(jar.getFileName().toString()) && install(jsonPath, jar.toString()).changed();
+            }
+        }
+        return false;
     }
 
     public static Path backupPath(Path jsonPath) {

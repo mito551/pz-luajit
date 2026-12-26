@@ -8,7 +8,6 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 
 /**
  * Optional ZombieBuddy mod entry point ({@code javaPkgName=pzluajit.zb}).
@@ -38,6 +37,7 @@ public final class Main {
             if ("0".equals(marker)) {
                 logBoth("[pz-luajit] installed but NOT active this launch: " + System.getProperty("pzluajit.reason", "no reason given")
                         + ". The game runs stock Kahlua; details in Zomboid/pz-luajit.log");
+                refreshInstalledJar();   // a newer version may be the one that runs with this game again
                 return;
             }
             if (!AgentConfig.loadDefault().enabled()) {
@@ -58,7 +58,7 @@ public final class Main {
             // Reference a stable copy next to the launcher JSON instead of the (movable) Workshop path.
             Path stableJar = launcherJson.resolveSibling("pz-luajit.jar");
             if (!sameFile(jarPath, stableJar)) {
-                Files.copy(jarPath, stableJar, StandardCopyOption.REPLACE_EXISTING);
+                stableJar = LauncherJson.place(Files.readAllBytes(jarPath), stableJar).at();
             }
             LauncherJson.EditResult res = LauncherJson.install(launcherJson, stableJar.toString());
             if (res.changed()) {
@@ -95,19 +95,16 @@ public final class Main {
         }
     }
 
-    /** Replaces an existing, different {@code gameJar} by rename: the running JVM keeps reading the old file. */
+    /**
+     * Brings an installed {@code gameJar} up to the mod's by rename, so the running JVM keeps reading the old file. On Windows, where that
+     * is refused, the new jar gets the second name and the launcher starts it from there; true when the next launch runs another jar.
+     */
     public static boolean refresh(Path modJar, Path gameJar) throws IOException {
-        if (!Files.isRegularFile(gameJar) || Files.mismatch(modJar, gameJar) < 0) {
+        if (!Files.isRegularFile(gameJar)) {
             return false;
         }
-        Path tmp = gameJar.resolveSibling(gameJar.getFileName() + ".tmp");
-        try {
-            Files.copy(modJar, tmp, StandardCopyOption.REPLACE_EXISTING);
-            Files.move(tmp, gameJar, StandardCopyOption.ATOMIC_MOVE);
-        } finally {
-            Files.deleteIfExists(tmp);
-        }
-        return true;
+        LauncherJson.Placed placed = LauncherJson.place(Files.readAllBytes(modJar), gameJar);
+        return LauncherJson.pointAt(gameJar.resolveSibling("ProjectZomboid64.json"), placed.at()) | placed.written();
     }
 
     private static boolean sameFile(Path a, Path b) {
