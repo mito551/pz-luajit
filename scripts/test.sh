@@ -9,7 +9,7 @@ JUNIT_VERSION=1.11.4
 LIB="$ROOT/lib/junit-platform-console-standalone-$JUNIT_VERSION.jar"
 if [ ! -f "$LIB" ]; then
   mkdir -p "$ROOT/lib"
-  curl -fL -o "$LIB" "https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/$JUNIT_VERSION/junit-platform-console-standalone-$JUNIT_VERSION.jar"
+  curl -fL --retry 6 --retry-all-errors -o "$LIB" "https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/$JUNIT_VERSION/junit-platform-console-standalone-$JUNIT_VERSION.jar"
 fi
 # The game jar is signed; unsigned shadow classes (build/classes) in the same
 # packages get rejected against its signed classes. Tests use a local,
