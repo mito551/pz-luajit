@@ -43,7 +43,7 @@ class InUseUpdateTest {
         assertTrue(Main.refresh(mod, jar));
         assertEquals("v1", Files.readString(jar), "the running game's jar is left alone");
         assertEquals("v2", Files.readString(second));
-        assertTrue(Files.readString(json).contains("\"-javaagent:" + second + "\""), Files.readString(json));
+        assertTrue(Files.readString(json).contains("\"-javaagent:" + quoted(second) + "\""), Files.readString(json));
         assertFalse(Files.readString(json).contains("pz-luajit.jar"), "one agent only");
         assertFalse(Main.refresh(mod, jar), "already waiting for the next launch");
 
@@ -55,7 +55,7 @@ class InUseUpdateTest {
         Files.writeString(mod, "v3");
         assertTrue(Main.refresh(mod, jar));
         assertEquals("v3", Files.readString(jar));
-        assertTrue(Files.readString(json).contains("\"-javaagent:" + jar + "\""), Files.readString(json));
+        assertTrue(Files.readString(json).contains("\"-javaagent:" + quoted(jar) + "\""), Files.readString(json));
         try (var left = Files.list(game)) {
             assertEquals(0, left.filter(p -> p.toString().endsWith(".tmp")).count());
         }
@@ -72,7 +72,7 @@ class InUseUpdateTest {
         open.add("pz-luajit-agent.dll");
 
         assertTrue(Main.refresh(mod, jar));
-        assertTrue(Files.readString(json).contains("-agentpath:" + game.resolve("pz-luajit-agent-2.dll") + "=" + game.resolve("pz-luajit-2.jar")), Files.readString(json));
+        assertTrue(Files.readString(json).contains("-agentpath:" + quoted(game.resolve("pz-luajit-agent-2.dll")) + "=" + quoted(game.resolve("pz-luajit-2.jar"))), Files.readString(json));
         assertEquals("old loader", Files.readString(game.resolve("pz-luajit-agent.dll")));
         assertTrue(Files.size(game.resolve("pz-luajit-agent-2.dll")) > 1000);
     }
@@ -86,7 +86,12 @@ class InUseUpdateTest {
         assertEquals(before, Files.readString(json));
     }
 
+    /** A Windows path as it stands in the launcher file. */
+    private static String quoted(Object text) {
+        return text.toString().replace("\\", "\\\\");
+    }
+
     private Path json(String arg) throws Exception {
-        return Files.writeString(game.resolve("ProjectZomboid64.json"), "{\n\t\"vmArgs\": [\n\t\t\"" + arg + "\",\n\t\t\"-agentlib:zbNative\"\n\t]\n}\n");
+        return Files.writeString(game.resolve("ProjectZomboid64.json"), "{\n\t\"vmArgs\": [\n\t\t\"" + quoted(arg) + "\",\n\t\t\"-agentlib:zbNative\"\n\t]\n}\n");
     }
 }
