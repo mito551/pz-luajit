@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/pz-env.sh
 source "$ROOT/scripts/pz-env.sh"
-JAVA_EXE="$PZ_GAME/jre64/bin/java.exe"
+JAVA_EXE="${JAVA_EXE:-$PZ_GAME/jre64/bin/java.exe}"  # the native Linux game has none: set JAVA_EXE to a Windows JRE 25
 LIB="$ROOT/lib/junit-platform-console-standalone-1.11.4.jar"
 
 export WINEPREFIX="${WINEPREFIX:-$HOME/.wine-pzluajit}"
