@@ -334,6 +334,36 @@ public final class LuaState implements AutoCloseable {
         lock.unlock();
     }
 
+    /** What {@link #release} has to give back. */
+    record Released(int holds, int lockDepth, boolean draining) {
+    }
+
+    /**
+     * Gives up this thread's hold on the state in the middle of a Lua call, for a wait on another thread.
+     * What other threads do in Lua until {@link #retake} looks to Lua like calls nested in the waiting one,
+     * so it is allowed under the same rules: no pending releases are drained, as in any nested call.
+     * ponytail: a thread inside two states keeps the outer one locked; give up both if that ever freezes.
+     */
+    Released release(ThreadState ts) {
+        Released r = new Released(lock.getHoldCount(), ts.lockDepth, draining);
+        draining = true;
+        ts.entered = null;
+        ts.lockDepth -= r.holds;
+        for (int i = 0; i < r.holds; i++) {
+            lock.unlock();
+        }
+        return r;
+    }
+
+    void retake(ThreadState ts, Released r) {
+        for (int i = 0; i < r.holds; i++) {
+            lock.lock();
+        }
+        ts.entered = this;
+        ts.lockDepth = r.lockDepth;
+        draining = r.draining;
+    }
+
     MemorySegment activeOrMainL() {
         return activeL != null ? activeL : L;
     }

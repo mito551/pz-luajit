@@ -46,6 +46,7 @@ final class TierBTransformer {
     static final String ZOMBIE_EVENT = "zombie/Lua/Event";
     static final String ZOMBIE_UI_ELEMENT = "zombie/ui/UIElement";
     static final String ZOMBIE_LUA_BACKEND_CLASS = "zombie/Lua/LuaBackendClass";
+    static final String ZOMBIE_RENDER_QUEUE_ITEM = "zombie/core/opengl/RenderContextQueueItem";
 
     private static final ClassDesc FAST_INVOKER = ClassDesc.of("pzluajit.vm.FastInvoker");
     private static final ClassDesc EVENT_FAST_PATH = ClassDesc.of("pzluajit.vm.EventFastPath");
@@ -99,6 +100,7 @@ final class TierBTransformer {
             case ZOMBIE_EVENT -> transformEvent(internalName, classBytes);
             case ZOMBIE_UI_ELEMENT -> transformUiElement(internalName, classBytes);
             case ZOMBIE_LUA_BACKEND_CLASS -> transformLuaBackendClass(internalName, classBytes);
+            case ZOMBIE_RENDER_QUEUE_ITEM -> transformRenderQueueItem(internalName, classBytes);
             case KAHLUA_CONVERTER_MANAGER -> transformConverterManager(internalName, classBytes);
             case LUA_CALLER -> transformLuaCaller(internalName, classBytes);
             case LUA_JAVA_INVOKER -> transformInvoker(internalName, classBytes, "tryCall", TRY_CALL_DESC);
@@ -211,6 +213,17 @@ final class TierBTransformer {
                     cb.labelBinding(fallback);
                     cb.pop();
                 })), n -> n > 0);
+    }
+
+    private static byte[] transformRenderQueueItem(String internalName, byte[] classBytes) {
+        // if (RenderWait.tryWait(this, waitCallback)) return;
+        return transformMethods(internalName, classBytes, Map.of(
+                "waitUntilFinished(Ljava/util/function/BooleanSupplier;)V", prepend(guard(cb -> {
+                    cb.aload(0);
+                    cb.aload(1);
+                }, ClassDesc.of("pzluajit.vm.RenderWait"), "tryWait", MethodTypeDesc.of(ConstantDescs.CD_boolean,
+                        ClassDesc.ofInternalName(ZOMBIE_RENDER_QUEUE_ITEM),
+                        ClassDesc.of("java.util.function.BooleanSupplier")), CodeBuilder::return_))), n -> n == 1);
     }
 
     private static byte[] transformConverterManager(String internalName, byte[] classBytes) {
