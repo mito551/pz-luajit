@@ -102,7 +102,7 @@ public final class BytecodeCache {
                 String dirProp = System.getProperty("pzluajit.bccache.dir");
                 Path dir = (dirProp != null && !dirProp.isEmpty())
                         ? Paths.get(dirProp)
-                        : Paths.get(System.getProperty("user.home"), "Zomboid", "pz-luajit");
+                        : pzluajit.agent.GameDir.path("pz-luajit");
                 BytecodeCache cache = new BytecodeCache(dir, enabled);
                 if (enabled) {
                     Runtime.getRuntime().addShutdownHook(new Thread(cache::flush, "pz-luajit-bccache-flush"));

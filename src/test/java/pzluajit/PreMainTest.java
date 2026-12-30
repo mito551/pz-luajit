@@ -7,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.util.List;
 import java.util.jar.*;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -63,7 +64,7 @@ final class PreMainTest {
     }
 
     /** Runs the child JVM with the agent and returns combined stdout+stderr. */
-    static String child(String mainClass, String extraAgent, String classpath, java.nio.file.Path userHome) throws Exception {
+    static String child(String mainClass, String extraAgent, String classpath, java.nio.file.Path userHome, String... gameArgs) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(JAVA, "--enable-native-access=ALL-UNNAMED");
         if (extraAgent != null) {
             pb.command().add("-javaagent:" + extraAgent);
@@ -74,6 +75,7 @@ final class PreMainTest {
         pb.command().add("-Duser.home=" + userHome);
         pb.command().add("-Dpz.game.jar=" + PZ_GAME + "/projectzomboid.jar");
         pb.command().add(mainClass);
+        pb.command().addAll(List.of(gameArgs));
         pb.directory(Paths.get(PZ_GAME).toFile());
         pb.redirectErrorStream(true);
         Process p = pb.start();
@@ -145,6 +147,25 @@ final class PreMainTest {
         String out = child("pzluajit.probe.AgentMain", null, agentClasspath(), home4);
         assertFalse(out.contains("field=true"), out);
         assertTrue(logOf(home4).contains("disabled by pz-luajit.properties"), logOf(home4));
+    }
+
+    /** The game started with -cachedir=: log and switch are in that folder, a switch from ~/Zomboid counts until it has its own. */
+    @Test
+    void followsCacheDir() throws Exception {
+        Path own = Paths.get(home.toString() + "-cachedir"), games = own.resolve("my games");
+        Files.createDirectories(own.resolve("Zomboid"));
+        Files.createDirectories(games);
+        Files.writeString(own.resolve("Zomboid").resolve("pz-luajit.properties"), "enabled=false\n");
+        String out = child("pzluajit.probe.AgentMain", null, agentClasspath(), own, "-debug", "-cachedir=" + games);
+        assertFalse(out.contains("field=true"), out);
+        assertTrue(Files.readString(games.resolve("pz-luajit.log")).contains("disabled by pz-luajit.properties"));
+        assertFalse(Files.exists(own.resolve("Zomboid").resolve("pz-luajit.log")));
+
+        Files.writeString(games.resolve("pz-luajit.properties"), "enabled=true\n");
+        out = child("pzluajit.probe.AgentMain", null, agentClasspath(), own, "-cachedir=" + games);
+        assertTrue(out.contains("field=true"), out);
+        assertTrue(Files.isDirectory(games.resolve("pz-luajit")), "caches and the native library");
+        assertFalse(Files.exists(own.resolve("Zomboid").resolve("pz-luajit")));
     }
 
     static Path home4;

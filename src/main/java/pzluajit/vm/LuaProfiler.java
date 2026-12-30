@@ -14,7 +14,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -137,7 +136,7 @@ final class LuaProfiler {
     }
 
     private static Path dir() {
-        return Paths.get(System.getProperty("user.home"), "Zomboid", "pz-luajit");
+        return pzluajit.agent.GameDir.path("pz-luajit");
     }
 
     private static void loop() {

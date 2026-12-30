@@ -3,7 +3,6 @@ package pzluajit.agent;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.Properties;
 
 /**
@@ -18,7 +17,7 @@ public record AgentConfig(boolean enabled, boolean statsEnabled, boolean bytecod
     }
 
     public static Path defaultPath() {
-        return Paths.get(System.getProperty("user.home"), "Zomboid", "pz-luajit.properties");
+        return GameDir.settings("pz-luajit.properties");
     }
 
     public static AgentConfig loadDefault() {

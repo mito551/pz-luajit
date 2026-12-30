@@ -31,7 +31,7 @@ public final class NativeLib {
             }
             byte[] bytes = in.readAllBytes();
             String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-            Path dir = Path.of(System.getProperty("user.home"), "Zomboid", "pz-luajit", "native", hash.substring(0, 16));
+            Path dir = pzluajit.agent.GameDir.path("pz-luajit").resolve("native").resolve(hash.substring(0, 16));
             Files.createDirectories(dir);
             Path out = dir.resolve(fileName);
             if (!Files.exists(out) || Files.size(out) != bytes.length) {

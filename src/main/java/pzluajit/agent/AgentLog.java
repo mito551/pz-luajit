@@ -4,15 +4,14 @@ import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 
 /**
- * Synchronized file-only logger writing to {@code ~/Zomboid/pz-luajit.log}.
+ * Synchronized file-only logger writing to {@code pz-luajit.log} in the game's folder.
  * Never writes to stdout or stderr and carries zero {@code pzluajit.vm}/{@code ffi} references.
  */
 public final class AgentLog {
-    private static final Path LOG = Paths.get(System.getProperty("user.home"), "Zomboid", "pz-luajit.log");
+    private static final Path LOG = GameDir.path("pz-luajit.log");
 
     private AgentLog() {
     }
