@@ -3,6 +3,7 @@ package pzluajit.vm;
 import pzluajit.ffi.LuaJit;
 
 import java.lang.foreign.MemorySegment;
+import java.util.BitSet;
 
 import static pzluajit.ffi.LuaJit.LUA_REGISTRYINDEX;
 
@@ -27,11 +28,13 @@ final class BridgeRefs {
     final int foreignDispatch;
     final int newForeignFront;
     final int mkleaf;
+    private final int dead;
     private int foreignNext;
 
     private BridgeRefs(MemorySegment l, int bridgeIdx) {
         this.defaultMt = refMember(l, bridgeIdx, "defaultMt");
         this.gcFn = refMember(l, bridgeIdx, "gcfn");
+        this.dead = refMember(l, bridgeIdx, "dead");
         this.protofn = refMember(l, bridgeIdx, "protofn");
         this.tableget = refMember(l, bridgeIdx, "tableget");
         this.tableset = refMember(l, bridgeIdx, "tableset");
@@ -94,6 +97,32 @@ final class BridgeRefs {
 
     void pushMkleaf(MemorySegment l) {
         LuaJit.pushRegistryRef(l, mkleaf);
+    }
+
+    /** Puts the userdata at {@code idx} in the table of finalized userdata. */
+    void addDead(MemorySegment l, int idx) {
+        LuaJit.pushValue(l, idx);
+        LuaJit.pushRegistryRef(l, dead);
+        LuaJit.pushValue(l, -2);
+        LuaJit.pushBoolean(l, true);
+        LuaJit.rawSet(l, -3);
+        LuaJit.pop(l, 2);
+    }
+
+    /** The handle ids of the finalized userdata Lua can still reach. */
+    BitSet deadIds(MemorySegment l) {
+        BitSet ids = new BitSet();
+        LuaJit.pushRegistryRef(l, dead);
+        LuaJit.pushNil(l);
+        while (LuaJit.next(l, -2)) {
+            int id = LuaJit.readUserdataIntAt(l, -2);
+            if (id >= 0) {
+                ids.set(id);
+            }
+            LuaJit.pop(l, 1);
+        }
+        LuaJit.pop(l, 1);
+        return ids;
     }
 
     private static int refMember(MemorySegment l, int tableIdx, String name) {

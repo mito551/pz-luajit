@@ -97,6 +97,32 @@ class BridgeTest {
         assertTrue(s.liveHandleCount() < 100, "handles size " + s.liveHandleCount());
     }
 
+    /**
+     * A weak-keyed table still hands an object out after its finalizer ran (Lua's own rule), and the script may
+     * keep it again. Stock Kahlua never invalidates it, so its handle must last as long as Lua can reach it.
+     */
+    @Test
+    void weakKeyedTableKeepsHandle() throws Exception {
+        Object o = new Object();
+        s.setGlobal("isO", (JavaFunction) (frame, n) -> { frame.push(frame.get(0) == o); return 1; });
+        s.setGlobal("o", o);
+        s.doString("w.lua", "w = setmetatable({}, {__mode='k'}) w[o] = true o = nil collectgarbage()".getBytes());
+        s.drainReleases();
+        assertArrayEquals(new Object[]{true}, s.doString("w2.lua", "for k in pairs(w) do keep = k return isO(k) end".getBytes()));
+        for (int i = 0; i < 3; i++) {
+            s.doString("w3.lua", "collectgarbage()".getBytes());
+            s.drainReleases();
+        }
+        assertArrayEquals(new Object[]{true}, s.doString("w4.lua", "return isO(keep)".getBytes()));
+        int held = s.liveHandleCount();
+        s.doString("w5.lua", "keep = nil".getBytes());
+        for (int i = 0; i < 3; i++) {
+            s.doString("w6.lua", "collectgarbage()".getBytes());
+            s.drainReleases();
+        }
+        assertEquals(held - 1, s.liveHandleCount());
+    }
+
     @Test
     void resurrectionKeepsLiveHandle() throws Exception {
         Object o = new Object();

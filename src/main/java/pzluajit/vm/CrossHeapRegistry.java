@@ -11,6 +11,7 @@ import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -48,7 +49,13 @@ final class CrossHeapRegistry {
     private int[] handleGenerations = new int[256];
     private int[] handleFreeIds = new int[64];
     private int handleFreeTop;
-    private final List<UserdataHandle> pendingHandleReleases = new ArrayList<>();
+    private List<Finalized> pendingHandleReleases = new ArrayList<>();
+    /** The collection cycle at which {@link #releaseUnreachable} last looked. */
+    private int checkedGen;
+
+    /** A userdata whose __gc ran during collection cycle {@code gen}. */
+    private record Finalized(UserdataHandle handle, int gen) {
+    }
 
     private record ReleasedProxy(int ref, int id) {
     }
@@ -217,7 +224,7 @@ final class CrossHeapRegistry {
     void markHandleReleased(UserdataHandle handle) {
         int id = handle.id();
         if (id < idCount && handleGenerations[id] == handle.gen()) {
-            pendingHandleReleases.add(handle);
+            pendingHandleReleases.add(new Finalized(handle, state.gcGen()));
         }
     }
 
@@ -324,7 +331,7 @@ final class CrossHeapRegistry {
     }
 
     boolean hasPendingReleases() {
-        return !pendingHandleReleases.isEmpty() || !proxyReleaseQueue.isEmpty();
+        return !pendingHandleReleases.isEmpty() && state.gcGen() != checkedGen || !proxyReleaseQueue.isEmpty();
     }
 
     /** Releases every pending handle and collected proxy since the last drain. */
@@ -332,15 +339,9 @@ final class CrossHeapRegistry {
         return drainReleases(l, Integer.MAX_VALUE);
     }
 
-    /** Releases all pending handles (pure Java) and up to {@code maxProxies} collected proxies. */
+    /** Releases the handles Lua can no longer reach and up to {@code maxProxies} collected proxies. */
     int drainReleases(MemorySegment l, int maxProxies) {
-        int n = pendingHandleReleases.size();
-        if (n > 0) {
-            for (int i = 0; i < n; i++) {
-                releaseHandle(pendingHandleReleases.get(i));
-            }
-            pendingHandleReleases.clear();
-        }
+        int n = releaseUnreachable(l);
 
         if (maxProxies <= 0 || proxyReleaseQueue.isEmpty()) {
             return n;
@@ -364,6 +365,32 @@ final class CrossHeapRegistry {
             n++;
         }
         return n;
+    }
+
+    /**
+     * __gc is not the end of a userdata: a weak-keyed table keeps returning it until the next cycle, and a script
+     * may keep it from there. Released once a later cycle has cleared it from the table of finalized userdata.
+     * At most one look per cycle.
+     */
+    private int releaseUnreachable(MemorySegment l) {
+        int now = state.gcGen();
+        if (pendingHandleReleases.isEmpty() || now == checkedGen) {
+            return 0;
+        }
+        checkedGen = now;
+        BitSet reachable = state.bridge.deadIds(l);
+        List<Finalized> keep = new ArrayList<>();
+        int released = 0;
+        for (Finalized f : pendingHandleReleases) {
+            if (f.gen() == now || reachable.get(f.handle().id())) {
+                keep.add(f);
+            } else {
+                releaseHandle(f.handle());
+                released++;
+            }
+        }
+        pendingHandleReleases = keep;
+        return released;
     }
 
     private void registerCleanable(Object proxy, int ref, int id) {

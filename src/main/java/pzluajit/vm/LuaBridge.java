@@ -12,6 +12,7 @@ import se.krka.kahlua.vm.KahluaTableIterator;
 import se.krka.kahlua.vm.KahluaThread;
 import se.krka.kahlua.vm.LuaCallFrame;
 
+import java.util.BitSet;
 import java.lang.foreign.MemorySegment;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -591,6 +592,11 @@ final class LuaBridge {
         }
     }
 
+    /** The handle ids of the finalized userdata Lua can still reach. */
+    BitSet deadIds(MemorySegment l) {
+        return refs.deadIds(l);
+    }
+
     private static int upcallGc(MemorySegment l) {
         try {
             LuaState s = LuaState.stateForUpcall(l);
@@ -599,6 +605,7 @@ final class LuaBridge {
             }
             UserdataHandle handle = LuaJit.readUserdataHandleAt(l, 1);
             if (handle != null) {
+                s.bridge.refs.addDead(l, 1);
                 s.registry.markHandleReleased(handle);
             }
         } catch (Throwable ignored) {

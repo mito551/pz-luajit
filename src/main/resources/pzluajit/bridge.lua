@@ -603,9 +603,14 @@ defaultMt = classDefaultMt()
 -- stock Kahlua resolves (5):intValue() through __classmetatables[Double.class]; same dispatcher
 nat.debug.setmetatable(0, {__index = defaultMt.__index})
 
+-- Userdata whose __gc ran. A script can still get one out of a weak-keyed table (and keep it), so its Java
+-- object is released only once it has left this table too.
+local dead = nat.setmetatable({}, {__mode = "k"})
+
 return {
 	defaultMt = defaultMt,
 	gcfn = gcfn,
+	dead = dead,
 	protofn = protofn,
 	tableget = tableget,
 	tableset = tableset,

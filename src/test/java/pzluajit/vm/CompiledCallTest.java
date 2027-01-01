@@ -93,6 +93,7 @@ class CompiledCallTest {
         int id = s.registry.putHandle(new Object());
         s.registry.keepCompiledCall(id, "old");
         s.registry.markHandleReleased(s.registry.nextUserdataHandle(id));
+        lua("collectgarbage()");   // a handle is released a collection cycle after its __gc
         s.registry.drainReleases(s.mainL());
         assertNull(s.registry.compiledCall(id));
         assertEquals(id, s.registry.putHandle(new Object()));

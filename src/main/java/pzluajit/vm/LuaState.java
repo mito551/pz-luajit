@@ -522,6 +522,12 @@ public final class LuaState implements AutoCloseable {
         java.util.Arrays.fill(strCacheGen, -1);
     }
 
+    /** Bumped once by every Lua garbage collection cycle, when the weak tables are cleared. */
+    int gcGen() {
+        MemorySegment seg = gcGenSeg;
+        return seg == null ? 0 : seg.get(ValueLayout.JAVA_INT, 0L);
+    }
+
     /**
      * Decodes a LuaJIT {@code GCstr*} data pointer into a Java {@link String} using a per-state
      * direct-mapped cache invalidated whenever {@code pz_gc_clearweak} bumps {@code gc_gen}
